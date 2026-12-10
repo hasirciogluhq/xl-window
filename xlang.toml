@@ -1,0 +1,7 @@
+# The manifest of xl-window (https://hasirciogluhq.github.io/xlang/compiler/packages/).
+[package]
+name = "xl-window"
+root = "src"
+
+[dependencies]
+"github.com/hasirciogluhq/xl-std" = "v1.6.6"

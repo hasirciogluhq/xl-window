@@ -1,0 +1,62 @@
+from "std" import print
+
+@library("objc")
+declare fn objc_getClass(name: *u8) -> *void
+
+@library("appkit")
+declare fn NSCountWindows(count: *i64)
+
+@library("objc")
+declare fn sel_registerName(name: *u8) -> *void
+
+@library("objc")
+declare fn objc_msgSend(receiver: *void, selector: *void) -> *void
+
+fn c(s: str) -> *u8 {
+  return s.ptr
+}
+
+export fn createWindow(title: str, width: i32, height: i32) -> *void {
+  print("1. sharedApplication\n")
+  local NSApplication = objc_getClass(c("NSApplication"))
+  local sharedApp = objc_msgSend(NSApplication, sel_registerName(c("sharedApplication")))
+  print("   sharedApp = ")
+  print(sharedApp as i64)
+  print("\n")
+
+  print("2. NSWindow alloc\n")
+  local NSWindow = objc_getClass(c("NSWindow"))
+  local window = objc_msgSend(NSWindow, sel_registerName(c("alloc")))
+  print("   window = ")
+  print(window as i64)
+  print("\n")
+
+  print("3. init\n")
+  window = objc_msgSend(window, sel_registerName(c("init")))
+  print("   after init = ")
+  print(window as i64)
+  print("\n")
+
+  if window == nil {
+    print("window nil\n")
+    return nil
+  }
+
+  print("4. makeKeyAndOrderFront\n")
+  objc_msgSend(window, sel_registerName(c("makeKeyAndOrderFront:")))
+
+  print("5. activateIgnoringOtherApps\n")
+  objc_msgSend(sharedApp, sel_registerName(c("activateIgnoringOtherApps:")))
+
+  print("createWindow bitti\n")
+  return window
+}
+
+export fn runEventLoop() {
+  print("runEventLoop\n")
+  local nsApp = objc_msgSend(
+    objc_getClass(c("NSApplication")),
+    sel_registerName(c("sharedApplication"))
+  )
+  objc_msgSend(nsApp, sel_registerName(c("run")))
+}
