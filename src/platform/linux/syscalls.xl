@@ -1,0 +1,65 @@
+// Linux system calls the X11 backend uses beside Xlib: ppoll for the wait, an eventfd to wake
+// the wait from another thread, and the monotonic clock. Raw syscalls, so no libc is needed.
+
+#if arch == "x86_64"
+define SYS_READ = 0
+define SYS_WRITE = 1
+define SYS_CLOSE = 3
+define SYS_CLOCK_GETTIME = 228
+define SYS_PPOLL = 271
+define SYS_EVENTFD2 = 290
+#elif arch == "aarch64"
+define SYS_READ = 63
+define SYS_WRITE = 64
+define SYS_CLOSE = 57
+define SYS_CLOCK_GETTIME = 113
+define SYS_PPOLL = 73
+define SYS_EVENTFD2 = 19
+#else
+#error "xl-window: the X11 backend supports x86_64 and aarch64 Linux"
+#endif
+
+define CLOCK_MONOTONIC = 1
+define EFD_NONBLOCK_CLOEXEC = 0x80800
+
+/// Nanoseconds of the monotonic clock; 0 when the clock cannot be read.
+export fn sysMonotonicNanos() -> i64 {
+    local ts: [i64; 2] = [0; 2]
+    if syscall(SYS_CLOCK_GETTIME, CLOCK_MONOTONIC, &ts[0] as *void) < 0 { return 0 }
+    return ts[0] * 1000000000 + ts[1]
+}
+
+/// A non-blocking eventfd with counter 0, or -1 on failure.
+export fn sysEventFd() -> i32 {
+    return syscall(SYS_EVENTFD2, 0, EFD_NONBLOCK_CLOEXEC) as i32
+}
+
+/// Adds 1 to the eventfd counter; a poll on it then reports it readable. Safe from any thread.
+export fn sysEventFdSignal(fd: i32) {
+    local one: u64 = 1
+    syscall(SYS_WRITE, fd, &one as *void, 8)
+}
+
+/// Closes a file descriptor.
+export fn sysClose(fd: i32) {
+    syscall(SYS_CLOSE, fd)
+}
+
+/// Resets the eventfd counter (reads it once; a non-blocking read never waits).
+export fn sysEventFdDrain(fd: i32) {
+    local v: u64 = 0
+    syscall(SYS_READ, fd, &v as *void, 8)
+}
+
+/// Waits on the `n` struct pollfd entries at `fds`: each entry is 8 bytes, the fd as an i32 and
+/// then events (low 16 bits) and revents (high 16 bits) as one u32, little-endian. A negative
+/// `timeoutNanos` waits forever. Returns the number of ready entries, or a negative errno.
+export fn sysPoll(fds: *u32, n: usize, timeoutNanos: i64) -> i64 {
+    if timeoutNanos < 0 {
+        return syscall(SYS_PPOLL, fds as *void, n, nil, 0, 8)
+    }
+    local ts: [i64; 2] = [0; 2]
+    ts[0] = timeoutNanos / 1000000000
+    ts[1] = timeoutNanos % 1000000000
+    return syscall(SYS_PPOLL, fds as *void, n, &ts[0] as *void, 0, 8)
+}

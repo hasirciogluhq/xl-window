@@ -1,0 +1,150 @@
+// Sizes and positions in physical pixels and in logical (scale independent) units.
+//
+// A physical unit is one pixel of the screen. A logical unit is a physical unit divided by
+// the scale factor of the window (1.0 on a classic display, 2.0 on a macOS Retina display,
+// 1.25, 1.5 and so on under Windows and X11 scaling). Events report physical units; an
+// application that lays out text or widgets usually converts to logical units.
+
+/// A size in physical pixels.
+export struct PhysicalSize { width: u32, height: u32 }
+
+/// A size in logical units.
+export struct LogicalSize { width: f64, height: f64 }
+
+/// A window position in physical pixels, measured from the top-left corner of the desktop.
+export struct PhysicalPosition { x: i32, y: i32 }
+
+/// A position in physical pixels with a fractional part (the cursor position).
+export struct PhysicalPositionF64 { x: f64, y: f64 }
+
+/// A position in logical units.
+export struct LogicalPosition { x: f64, y: f64 }
+
+/// A size in either unit; the window converts it with its own scale factor.
+export enum Size {
+    Physical(PhysicalSize)
+    Logical(LogicalSize)
+}
+
+/// A position in either unit; the window converts it with its own scale factor.
+export enum Position {
+    Physical(PhysicalPosition)
+    Logical(LogicalPosition)
+}
+
+export fn physicalSize(width: u32, height: u32) -> PhysicalSize {
+    return PhysicalSize { width: width, height: height }
+}
+
+export fn logicalSize(width: f64, height: f64) -> LogicalSize {
+    return LogicalSize { width: width, height: height }
+}
+
+export fn physicalPosition(x: i32, y: i32) -> PhysicalPosition {
+    return PhysicalPosition { x: x, y: y }
+}
+
+export fn logicalPosition(x: f64, y: f64) -> LogicalPosition {
+    return LogicalPosition { x: x, y: y }
+}
+
+/// `Size.Logical` of `width` x `height` logical units.
+export fn logical(width: f64, height: f64) -> Size {
+    return Size.Logical(LogicalSize { width: width, height: height })
+}
+
+/// `Size.Physical` of `width` x `height` pixels.
+export fn physical(width: u32, height: u32) -> Size {
+    return Size.Physical(PhysicalSize { width: width, height: height })
+}
+
+/// True when `scale` is a usable scale factor: a normal, positive, finite number.
+export fn validateScaleFactor(scale: f64) -> bool {
+    return scale > 0.0 && scale < 1.0e9 && scale == scale
+}
+
+/// Rounds half away from zero, as winit's `Pixel::cast` does for physical units.
+export fn roundToI64(v: f64) -> i64 {
+    if v >= 0.0 { return (v + 0.5) as i64 }
+    return -((0.5 - v) as i64)
+}
+
+fn roundToU32(v: f64) -> u32 {
+    if v <= 0.0 { return 0 }
+    if v >= 4294967295.0 { return 4294967295 }
+    return (v + 0.5) as u32
+}
+
+fn roundToI32(v: f64) -> i32 {
+    local r = roundToI64(v)
+    if r > 2147483647 { return 2147483647 }
+    if r < -2147483648 { return -2147483648 }
+    return r as i32
+}
+
+impl PhysicalSize {
+    fn toLogical(self, scale: f64) -> LogicalSize {
+        if !validateScaleFactor(scale) { scale = 1.0 }
+        return LogicalSize { width: (self.width as f64) / scale, height: (self.height as f64) / scale }
+    }
+}
+
+impl LogicalSize {
+    fn toPhysical(self, scale: f64) -> PhysicalSize {
+        if !validateScaleFactor(scale) { scale = 1.0 }
+        return PhysicalSize { width: roundToU32(self.width * scale), height: roundToU32(self.height * scale) }
+    }
+}
+
+impl PhysicalPosition {
+    fn toLogical(self, scale: f64) -> LogicalPosition {
+        if !validateScaleFactor(scale) { scale = 1.0 }
+        return LogicalPosition { x: (self.x as f64) / scale, y: (self.y as f64) / scale }
+    }
+}
+
+impl PhysicalPositionF64 {
+    fn toLogical(self, scale: f64) -> LogicalPosition {
+        if !validateScaleFactor(scale) { scale = 1.0 }
+        return LogicalPosition { x: self.x / scale, y: self.y / scale }
+    }
+}
+
+impl LogicalPosition {
+    fn toPhysical(self, scale: f64) -> PhysicalPosition {
+        if !validateScaleFactor(scale) { scale = 1.0 }
+        return PhysicalPosition { x: roundToI32(self.x * scale), y: roundToI32(self.y * scale) }
+    }
+}
+
+/// `s` in physical pixels at `scale`.
+export fn sizeToPhysical(s: Size, scale: f64) -> PhysicalSize {
+    switch s {
+        case Size.Physical(p) { return p }
+        case Size.Logical(l) { return l.toPhysical(scale) }
+    }
+}
+
+/// `s` in logical units at `scale`.
+export fn sizeToLogical(s: Size, scale: f64) -> LogicalSize {
+    switch s {
+        case Size.Physical(p) { return p.toLogical(scale) }
+        case Size.Logical(l) { return l }
+    }
+}
+
+/// `p` in physical pixels at `scale`.
+export fn positionToPhysical(p: Position, scale: f64) -> PhysicalPosition {
+    switch p {
+        case Position.Physical(v) { return v }
+        case Position.Logical(l) { return l.toPhysical(scale) }
+    }
+}
+
+/// `p` in logical units at `scale`.
+export fn positionToLogical(p: Position, scale: f64) -> LogicalPosition {
+    switch p {
+        case Position.Physical(v) { return v.toLogical(scale) }
+        case Position.Logical(l) { return l }
+    }
+}

@@ -1,0 +1,408 @@
+// The X11 backend's state: the display record, one record per native window, the window list
+// and the helpers the event translation and the window functions share.
+
+from "std" import String
+from "../../dpi" import PhysicalSize, PhysicalPosition
+from "../../window" import MonitorInfo, WindowLevel, CursorIcon, CursorGrabMode
+from "xlib" import XSizeHints, XFree, XGetWindowProperty, XSendEvent, XFlush, XDefineCursor,
+    XFreeCursor, XCreateBitmapFromData, XCreatePixmapCursor, XFreePixmap, XCreateFontCursor,
+    XChangeProperty, XDisplayWidth, XDisplayHeight, XSetWMNormalHints, evClientMessage, evI64,
+    X_PROP_MODE_REPLACE, MWM_HINTS_DECORATIONS, SIZE_P_SIZE, SIZE_US_POSITION, SIZE_P_MIN_SIZE,
+    SIZE_P_MAX_SIZE, MASK_SUBSTRUCTURE_NOTIFY, MASK_SUBSTRUCTURE_REDIRECT
+
+/// Client messages to the root window go to the window manager: SubstructureNotify |
+/// SubstructureRedirect.
+export define MASK_ROOT_REQUESTS = 1572864
+
+/// The state of the X11 connection: one per process, made by `platformInit`.
+export class X11State {
+    display: *void
+    screen: i32
+    root: u64
+    /// The visual id of the root window: the visual of an opaque window.
+    rootVisualId: u64
+    /// Scale factor from Xft.dpi (dpi / 96); 1.0 when the resource is not set.
+    scale: f64
+    /// A window manager answers _NET_SUPPORTING_WM_CHECK on the root window.
+    wmPresent: bool
+    /// The X input method, nil when the server has none.
+    im: *void
+    /// Written from any thread by `platformWakeUp`; polled with the X connection.
+    wakeFd: i32
+    /// The windows the backend made and has not destroyed, most recent first.
+    first: *XWin
+
+    atomWmProtocols: u64
+    atomWmDelete: u64
+    atomWmPing: u64
+    atomNetWmName: u64
+    atomUtf8: u64
+    atomNetWmState: u64
+    atomStateFullscreen: u64
+    atomStateMaxVert: u64
+    atomStateMaxHorz: u64
+    atomStateAbove: u64
+    atomStateBelow: u64
+    atomStateHidden: u64
+    atomStateAttention: u64
+    atomNetActiveWindow: u64
+    atomMotifHints: u64
+    atomFrameExtents: u64
+    atomWmCheck: u64
+    /// _NET_MOVERESIZE_WINDOW: moves the window (the outer position) through the window manager.
+    atomMoveResize: u64
+    /// _NET_WM_MOVERESIZE: a drag started by the application.
+    atomWmMoveResize: u64
+
+    /// Keys held down, by X keycode (the server reports each physical key once per press).
+    keyDown: [u8; 256]
+    /// The modifier keys held down: the MODKEY_* side bits of keyboard.xl.
+    sidesDown: u32
+    /// The last ModifiersChanged that was sent.
+    lastMods: u32
+    lastPressed: u32
+
+    fn init(self) {
+        self.scale = 1.0
+    }
+}
+
+/// One native window. The core's id is kept for the events; the X window id is `win`.
+export class XWin {
+    win: u64
+    id: u64
+    next: *XWin
+    title: String
+    visualId: u64
+    colormap: u64
+    /// The X input context for Xutf8LookupString; nil without an input method.
+    ic: *void
+    /// The last known client area size (physical pixels).
+    width: u32
+    height: u32
+    /// Frame borders from _NET_FRAME_EXTENTS (left, right, top, bottom).
+    frameL: i32
+    frameR: i32
+    frameT: i32
+    frameB: i32
+    /// The last known outer position; `outerKnown` is false until the first configure.
+    outerKnown: bool
+    outerX: i32
+    outerY: i32
+    /// The window was created with a position (the hints then ask for it).
+    hasPos: bool
+    hasMin: bool
+    minW: u32
+    minH: u32
+    hasMax: bool
+    maxW: u32
+    maxH: u32
+    resizable: bool
+    decorated: bool
+    transparent: bool
+    /// What the application asked for with setVisible (MapNotify is asynchronous).
+    wantVisible: bool
+    focused: bool
+    occluded: bool
+    /// The server destroyed the window (DestroyNotify); pwDestroy still frees it.
+    dead: bool
+    cursorInside: bool
+    cursorVisible: bool
+    icon: CursorIcon
+    iconCursor: u64
+    iconShape: u32
+    invisCursor: u64
+    grabMode: CursorGrabMode
+    imeAllowed: bool
+    /// Root coordinates of the last button press (the start of a window drag).
+    pressRootX: i32
+    pressRootY: i32
+    level: WindowLevel
+
+    fn init(self, id: u64, title: str) {
+        self.id = id
+        self.title = String(title)
+        self.resizable = true
+        self.decorated = true
+        self.wantVisible = true
+        self.cursorVisible = true
+        self.level = WindowLevel.Normal
+    }
+}
+
+global gX: *X11State = nil
+
+/// The display state; nil before `platformInit`.
+export fn xs() -> *X11State {
+    return gX
+}
+
+export fn xsSet(s: *X11State) {
+    gX = s
+}
+
+/// The record of the native window `win`, nil when the backend does not hold it.
+export fn winOf(win: u64) -> *XWin {
+    local p = gX.first
+    while p != nil {
+        if p.win == win { return p }
+        p = p.next
+    }
+    return nil
+}
+
+/// Adds a record to the window list.
+export fn linkWin(x: *XWin) {
+    x.next = gX.first
+    gX.first = x
+}
+
+/// Removes a record from the window list (it stays allocated).
+export fn unlinkWin(x: *XWin) {
+    if gX.first == x {
+        gX.first = x.next
+        return
+    }
+    local p = gX.first
+    while p != nil {
+        if p.next == x {
+            p.next = x.next
+            return
+        }
+        p = p.next
+    }
+}
+
+/// The root monitor: the whole screen as one primary monitor.
+export fn rootMonitor() -> MonitorInfo {
+    local s = gX
+    local w = XDisplayWidth(s.display, s.screen)
+    local h = XDisplayHeight(s.display, s.screen)
+    return MonitorInfo {
+        position: PhysicalPosition { x: 0, y: 0 },
+        size: PhysicalSize { width: w as u32, height: h as u32 },
+        scaleFactor: s.scale,
+        refreshRateMillihertz: 0,
+        primary: true,
+        native: 0
+    }
+}
+
+/// Reads up to `max` longs of an atom-typed or cardinal property of `win` (format 32) into
+/// `out`; returns how many were read (0 when the property is absent).
+export fn propLongs(win: u64, atom: u64, out: *i64, max: usize) -> usize {
+    local actualType: u64 = 0
+    local actualFormat: i32 = 0
+    local nItems: u64 = 0
+    local after: u64 = 0
+    local data: *u8 = nil
+    if XGetWindowProperty(gX.display, win, atom, 0, 1024, 0, 0, &actualType, &actualFormat, &nItems, &after, &data) != 0 {
+        return 0
+    }
+    if data == nil { return 0 }
+    local n: usize = 0
+    if actualFormat == 32 {
+        local i: u64 = 0
+        while i < nItems && n < max {
+            out[n] = evI64(data, (i as usize) * 8)
+            n += 1
+            i += 1
+        }
+    }
+    XFree(data as *void)
+    return n
+}
+
+/// True when the `_NET_WM_STATE` list of `win` contains `atom`.
+export fn hasState(win: u64, atom: u64) -> bool {
+    local vals: [i64; 32] = [0; 32]
+    local n = propLongs(win, gX.atomNetWmState, &vals[0], 32)
+    local i: usize = 0
+    while i < n {
+        if (vals[i] as u64) == atom { return true }
+        i += 1
+    }
+    return false
+}
+
+/// Sends a client message to the root window (where the window manager receives the
+/// requests of `_NET_WM_STATE`, `_NET_ACTIVE_WINDOW` and the others).
+export fn sendRootMessage(win: u64, msgType: u64, l0: i64, l1: i64, l2: i64, l3: i64, l4: i64) {
+    local s = gX
+    local ev: [u64; 24] = [0; 24]
+    local p = &ev[0] as *u8
+    evClientMessage(p, win, msgType, l0, l1, l2, l3, l4)
+    XSendEvent(s.display, s.root, 0, MASK_ROOT_REQUESTS, &ev[0] as *void)
+    XFlush(s.display)
+}
+
+/// Adds (`NET_STATE_ADD`) or removes (`NET_STATE_REMOVE`) one or two `_NET_WM_STATE` atoms of `x`.
+export fn setWmState(x: *XWin, action: i64, a1: u64, a2: u64) {
+    sendRootMessage(x.win, gX.atomNetWmState, action, a1 as i64, a2 as i64, 1, 0)
+}
+
+/// Asks the window manager to activate `x`.
+export fn requestActivate(x: *XWin) {
+    sendRootMessage(x.win, gX.atomNetActiveWindow, 1, 0, 0, 0, 0)
+}
+
+/// The WM_NORMAL_HINTS of `x` for a client area of `w` x `h`: the position when one was asked
+/// for, and the size limits (a fixed size when not resizable).
+export fn applyHints(x: *XWin, w: u32, h: u32) {
+    local flags: i64 = SIZE_P_SIZE
+    if x.hasPos { flags = flags | SIZE_US_POSITION }
+    local hints: XSizeHints = XSizeHints {
+        flags: flags,
+        x: x.outerX, y: x.outerY,
+        width: w as i32, height: h as i32,
+        minWidth: 0, minHeight: 0, maxWidth: 0, maxHeight: 0,
+        widthInc: 0, heightInc: 0,
+        minAspectX: 0, minAspectY: 0, maxAspectX: 0, maxAspectY: 0,
+        baseWidth: 0, baseHeight: 0, winGravity: 0
+    }
+    if !x.resizable {
+        hints.flags = hints.flags | SIZE_P_MIN_SIZE | SIZE_P_MAX_SIZE
+        hints.minWidth = w as i32
+        hints.minHeight = h as i32
+        hints.maxWidth = w as i32
+        hints.maxHeight = h as i32
+    } else {
+        if x.hasMin {
+            hints.flags = hints.flags | SIZE_P_MIN_SIZE
+            hints.minWidth = x.minW as i32
+            hints.minHeight = x.minH as i32
+        }
+        if x.hasMax {
+            hints.flags = hints.flags | SIZE_P_MAX_SIZE
+            hints.maxWidth = x.maxW as i32
+            hints.maxHeight = x.maxH as i32
+        }
+    }
+    XSetWMNormalHints(gX.display, x.win, &hints)
+}
+
+/// The `_MOTIF_WM_HINTS` decorations bit: a window without a frame when `decorated` is false.
+export fn applyDecorations(x: *XWin) {
+    local hints: [i64; 5] = [0; 5]
+    hints[0] = MWM_HINTS_DECORATIONS
+    hints[2] = 0
+    if x.decorated { hints[2] = 1 }
+    XChangeProperty(gX.display, x.win, gX.atomMotifHints, gX.atomMotifHints, 32, X_PROP_MODE_REPLACE, &hints[0] as *void, 5)
+}
+
+/// The X11 cursor font glyph of a cursor icon (cursorfont.h).
+export fn cursorShape(icon: CursorIcon) -> u32 {
+    switch icon {
+        case CursorIcon.Help { return 92 }
+        case CursorIcon.Pointer { return 60 }
+        case CursorIcon.Progress { return 150 }
+        case CursorIcon.Wait { return 150 }
+        case CursorIcon.Cell { return 34 }
+        case CursorIcon.Crosshair { return 34 }
+        case CursorIcon.Text { return 152 }
+        case CursorIcon.VerticalText { return 152 }
+        case CursorIcon.Alias { return 60 }
+        case CursorIcon.Copy { return 60 }
+        case CursorIcon.Move { return 52 }
+        case CursorIcon.Grab { return 60 }
+        case CursorIcon.Grabbing { return 60 }
+        case CursorIcon.EResize { return 96 }
+        case CursorIcon.NResize { return 138 }
+        case CursorIcon.NeResize { return 136 }
+        case CursorIcon.NwResize { return 134 }
+        case CursorIcon.SResize { return 16 }
+        case CursorIcon.SeResize { return 14 }
+        case CursorIcon.SwResize { return 12 }
+        case CursorIcon.WResize { return 70 }
+        case CursorIcon.EwResize { return 108 }
+        case CursorIcon.NsResize { return 116 }
+        case CursorIcon.NeswResize { return 42 }
+        case CursorIcon.NwseResize { return 42 }
+        case CursorIcon.ColResize { return 108 }
+        case CursorIcon.RowResize { return 116 }
+        case CursorIcon.AllScroll { return 52 }
+        default { return 68 }
+    }
+}
+
+/// Makes the cursor of `x` follow its icon, or the invisible cursor when the cursor is hidden.
+export fn applyCursor(x: *XWin) {
+    local d = gX.display
+    if !x.cursorVisible {
+        if x.invisCursor == 0 {
+            x.invisCursor = invisibleCursor(x.win)
+        }
+        XDefineCursor(d, x.win, x.invisCursor)
+    } else {
+        local shape = cursorShape(x.icon)
+        if x.iconCursor == 0 || x.iconShape != shape {
+            if x.iconCursor != 0 { XFreeCursor(d, x.iconCursor) }
+            x.iconCursor = XCreateFontCursor(d, shape)
+            x.iconShape = shape
+        }
+        XDefineCursor(d, x.win, x.iconCursor)
+    }
+    XFlush(d)
+}
+
+/// A cursor that draws nothing: a 1 x 1 pixmap of zero bits.
+fn invisibleCursor(win: u64) -> u64 {
+    local bits: [u8; 8] = [0; 8]
+    local colors: [u64; 2] = [0; 2]
+    local pix = XCreateBitmapFromData(gX.display, win, &bits[0], 1, 1)
+    if pix == 0 { return 0 }
+    local c = XCreatePixmapCursor(gX.display, pix, pix, &colors[0] as *void, &colors[0] as *void, 0, 0)
+    XFreePixmap(gX.display, pix)
+    return c
+}
+
+/// Frees the cursors a window owns.
+export fn freeCursors(x: *XWin) {
+    if x.iconCursor != 0 { XFreeCursor(gX.display, x.iconCursor) }
+    if x.invisCursor != 0 { XFreeCursor(gX.display, x.invisCursor) }
+    x.iconCursor = 0
+    x.invisCursor = 0
+}
+
+fn matchAt(s: *u8, at: usize, key: str) -> bool {
+    local k: usize = 0
+    while k < key.len {
+        if s[at + k] != key[k] { return false }
+        k += 1
+    }
+    return true
+}
+
+/// The scale factor of an `Xft.dpi` line of the X resource database: dpi / 96. Returns 0.0
+/// when the database has no such line.
+export fn parseXftDpi(s: *u8) -> f64 {
+    if s == nil { return 0.0 }
+    local key: str = "Xft.dpi:"
+    local i: usize = 0
+    while s[i] != 0 {
+        if matchAt(s, i, key) {
+            local p: usize = i + key.len
+            while s[p] == b' ' || s[p] == 9 { p += 1 }
+            local any = false
+            local v: f64 = 0.0
+            while s[p] >= b'0' && s[p] <= b'9' {
+                v = v * 10.0 + ((s[p] - b'0') as f64)
+                any = true
+                p += 1
+            }
+            if s[p] == b'.' {
+                p += 1
+                local f: f64 = 0.1
+                while s[p] >= b'0' && s[p] <= b'9' {
+                    v = v + ((s[p] - b'0') as f64) * f
+                    f = f * 0.1
+                    p += 1
+                }
+            }
+            if !any || v <= 0.0 { return 0.0 }
+            return v / 96.0
+        }
+        i += 1
+    }
+    return 0.0
+}

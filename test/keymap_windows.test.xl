@@ -1,0 +1,137 @@
+// Unit test of the Windows key tables (src/platform/keymap/windows.xl). It runs on every host,
+// since the tables make no OS calls.
+
+from "std" import Option
+from "std/testing" import Suite, T, suiteInit, test, suiteRun, expectTrue
+from "../src/platform/keymap/windows" import windowsScanCodeToKey, windowsVirtualKeyToNamed
+from "../src/keyboard" import KeyCode, PhysicalKey, NamedKey
+
+/// True when the physical key is the code `k`.
+fn isCode(p: PhysicalKey, k: KeyCode) -> bool {
+    switch p {
+        case PhysicalKey.Code(c) { return c == k }
+        default { return false }
+    }
+    return false
+}
+
+/// True when the option holds the named key `k`.
+fn isNamed(o: Option<NamedKey>, k: NamedKey) -> bool {
+    switch o {
+        case Option.Some(n) { return n == k }
+        default { return false }
+    }
+    return false
+}
+
+fn letters(t: *T) {
+    expectTrue(t, isCode(windowsScanCodeToKey(0x10, false), KeyCode.KeyQ))
+    expectTrue(t, isCode(windowsScanCodeToKey(0x1E, false), KeyCode.KeyA))
+    expectTrue(t, isCode(windowsScanCodeToKey(0x2C, false), KeyCode.KeyZ))
+    expectTrue(t, isCode(windowsScanCodeToKey(0x32, false), KeyCode.KeyM))
+}
+
+fn digitsAndPunctuation(t: *T) {
+    expectTrue(t, isCode(windowsScanCodeToKey(0x02, false), KeyCode.Digit1))
+    expectTrue(t, isCode(windowsScanCodeToKey(0x0B, false), KeyCode.Digit0))
+    expectTrue(t, isCode(windowsScanCodeToKey(0x29, false), KeyCode.Backquote))
+    expectTrue(t, isCode(windowsScanCodeToKey(0x2B, false), KeyCode.Backslash))
+    expectTrue(t, isCode(windowsScanCodeToKey(0x35, false), KeyCode.Slash))
+    expectTrue(t, isCode(windowsScanCodeToKey(0x56, false), KeyCode.IntlBackslash))
+}
+
+fn modifiers(t: *T) {
+    expectTrue(t, isCode(windowsScanCodeToKey(0x2A, false), KeyCode.ShiftLeft))
+    expectTrue(t, isCode(windowsScanCodeToKey(0x36, false), KeyCode.ShiftRight))
+    expectTrue(t, isCode(windowsScanCodeToKey(0x1D, false), KeyCode.ControlLeft))
+    expectTrue(t, isCode(windowsScanCodeToKey(0x1D, true), KeyCode.ControlRight))
+    expectTrue(t, isCode(windowsScanCodeToKey(0x38, false), KeyCode.AltLeft))
+    expectTrue(t, isCode(windowsScanCodeToKey(0x38, true), KeyCode.AltRight))
+    expectTrue(t, isCode(windowsScanCodeToKey(0x5B, true), KeyCode.SuperLeft))
+    expectTrue(t, isCode(windowsScanCodeToKey(0x5C, true), KeyCode.SuperRight))
+}
+
+fn functionKeys(t: *T) {
+    expectTrue(t, isCode(windowsScanCodeToKey(0x01, false), KeyCode.Escape))
+    expectTrue(t, isCode(windowsScanCodeToKey(0x3B, false), KeyCode.F1))
+    expectTrue(t, isCode(windowsScanCodeToKey(0x44, false), KeyCode.F10))
+    expectTrue(t, isCode(windowsScanCodeToKey(0x57, false), KeyCode.F11))
+    expectTrue(t, isCode(windowsScanCodeToKey(0x58, false), KeyCode.F12))
+    expectTrue(t, isCode(windowsScanCodeToKey(0x64, false), KeyCode.F13))
+    expectTrue(t, isCode(windowsScanCodeToKey(0x6E, false), KeyCode.F23))
+    expectTrue(t, isCode(windowsScanCodeToKey(0x76, false), KeyCode.F24))
+}
+
+fn navigationAndNumpad(t: *T) {
+    expectTrue(t, isCode(windowsScanCodeToKey(0x48, true), KeyCode.ArrowUp))
+    expectTrue(t, isCode(windowsScanCodeToKey(0x4B, true), KeyCode.ArrowLeft))
+    expectTrue(t, isCode(windowsScanCodeToKey(0x47, true), KeyCode.Home))
+    expectTrue(t, isCode(windowsScanCodeToKey(0x4F, true), KeyCode.End))
+    expectTrue(t, isCode(windowsScanCodeToKey(0x52, true), KeyCode.Insert))
+    expectTrue(t, isCode(windowsScanCodeToKey(0x53, true), KeyCode.Delete))
+    expectTrue(t, isCode(windowsScanCodeToKey(0x49, true), KeyCode.PageUp))
+    expectTrue(t, isCode(windowsScanCodeToKey(0x51, true), KeyCode.PageDown))
+    expectTrue(t, isCode(windowsScanCodeToKey(0x48, false), KeyCode.Numpad8))
+    expectTrue(t, isCode(windowsScanCodeToKey(0x1C, false), KeyCode.Enter))
+    expectTrue(t, isCode(windowsScanCodeToKey(0x1C, true), KeyCode.NumpadEnter))
+    expectTrue(t, isCode(windowsScanCodeToKey(0x35, true), KeyCode.NumpadDivide))
+    expectTrue(t, isCode(windowsScanCodeToKey(0x37, false), KeyCode.NumpadMultiply))
+    expectTrue(t, isCode(windowsScanCodeToKey(0x4E, false), KeyCode.NumpadAdd))
+    expectTrue(t, isCode(windowsScanCodeToKey(0x52, false), KeyCode.Numpad0))
+    expectTrue(t, isCode(windowsScanCodeToKey(0x45, false), KeyCode.NumLock))
+    expectTrue(t, isCode(windowsScanCodeToKey(0x37, true), KeyCode.PrintScreen))
+}
+
+fn mediaKeys(t: *T) {
+    expectTrue(t, isCode(windowsScanCodeToKey(0x22, true), KeyCode.MediaPlayPause))
+    expectTrue(t, isCode(windowsScanCodeToKey(0x2E, true), KeyCode.AudioVolumeUp))
+    expectTrue(t, isCode(windowsScanCodeToKey(0x20, true), KeyCode.AudioVolumeMute))
+    expectTrue(t, isCode(windowsScanCodeToKey(0x6A, true), KeyCode.BrowserBack))
+}
+
+fn unknownCodes(t: *T) {
+    switch windowsScanCodeToKey(0x00, false) {
+        case PhysicalKey.Unidentified(sc) { expectTrue(t, sc == 0) }
+        default { expectTrue(t, false) }
+    }
+    switch windowsScanCodeToKey(0x7F, true) {
+        case PhysicalKey.Unidentified(sc) { expectTrue(t, sc == 0x7F) }
+        default { expectTrue(t, false) }
+    }
+}
+
+fn virtualKeys(t: *T) {
+    expectTrue(t, isNamed(windowsVirtualKeyToNamed(0x0D), NamedKey.Enter))
+    expectTrue(t, isNamed(windowsVirtualKeyToNamed(0x1B), NamedKey.Escape))
+    expectTrue(t, isNamed(windowsVirtualKeyToNamed(0x70), NamedKey.F1))
+    expectTrue(t, isNamed(windowsVirtualKeyToNamed(0x87), NamedKey.F24))
+    expectTrue(t, isNamed(windowsVirtualKeyToNamed(0x2E), NamedKey.Delete))
+    expectTrue(t, isNamed(windowsVirtualKeyToNamed(0x60), NamedKey.Insert))
+    expectTrue(t, isNamed(windowsVirtualKeyToNamed(0xA0), NamedKey.Shift))
+    expectTrue(t, isNamed(windowsVirtualKeyToNamed(0x5B), NamedKey.Super))
+    expectTrue(t, isNamed(windowsVirtualKeyToNamed(0xB3), NamedKey.MediaPlayPause))
+    expectTrue(t, isNamed(windowsVirtualKeyToNamed(0x90), NamedKey.NumLock))
+}
+
+fn virtualKeyLettersHaveNoName(t: *T) {
+    // Letters and digits depend on the layout: the table gives them no name.
+    switch windowsVirtualKeyToNamed(0x41) {
+        case Option.Some(n) { expectTrue(t, false) }
+        default { expectTrue(t, true) }
+    }
+}
+
+@entry fn main() -> i32 {
+    local s: Suite
+    suiteInit(&s)
+    test(&s, "letters", letters)
+    test(&s, "digits and punctuation", digitsAndPunctuation)
+    test(&s, "modifiers and their sides", modifiers)
+    test(&s, "function keys", functionKeys)
+    test(&s, "navigation and numpad", navigationAndNumpad)
+    test(&s, "media keys", mediaKeys)
+    test(&s, "unknown scan codes", unknownCodes)
+    test(&s, "virtual keys", virtualKeys)
+    test(&s, "letters have no named key", virtualKeyLettersHaveNoName)
+    return suiteRun(&s)
+}

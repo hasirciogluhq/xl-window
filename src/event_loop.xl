@@ -1,0 +1,219 @@
+// The event loop and the application handler, after winit 0.30's `EventLoop`,
+// `ActiveEventLoop` and `ApplicationHandler`.
+//
+//     class App : ApplicationHandler {
+//         window: *Window
+//         override fn resumed(self, el: *ActiveEventLoop) { ... el.createWindow(&attrs) ... }
+//         override fn windowEvent(self, el: *ActiveEventLoop, id: WindowId, ev: *WindowEvent) { ... }
+//     }
+//
+//     local el = EventLoop()
+//     local app = new App()
+//     return el.runApp(app as *ApplicationHandler)
+
+from "std" import Vec, Option, Result
+from "event" import WindowEvent, DeviceEvent, DeviceId, StartCause
+from "window" import Window, WindowId, WindowAttributes, MonitorInfo, Theme, OsError, RawDisplayHandle
+from "core" import coreState, coreEnter, coreLeave, coreAddWindow, coreRemoveWindow, coreLastError,
+    coreSetError, coreDeliverRedraws, coreEndIteration, coreRedrawPending, coreBeginIteration
+import "platform" as platform
+
+/// How the loop waits after `aboutToWait`.
+export enum ControlFlow {
+    /// Do not wait: start the next iteration at once (games, animations).
+    Poll
+    /// Sleep until an event arrives.
+    Wait
+    /// Sleep until an event arrives or until the time, in `ActiveEventLoop.nowNanos` units.
+    WaitUntil(i64)
+}
+
+/// The application. Derive from it and override the callbacks you need; every callback has
+/// an empty default.
+export class ApplicationHandler {
+    /// The start of a loop iteration, before its other callbacks.
+    virtual fn newEvents(self, el: *ActiveEventLoop, cause: StartCause) { }
+
+    /// The application may create its windows now. Called once at start-up (and, on mobile
+    /// platforms, after each suspension).
+    virtual fn resumed(self, el: *ActiveEventLoop) { }
+
+    /// An `EventLoopProxy` woke the loop.
+    virtual fn proxyWakeUp(self, el: *ActiveEventLoop) { }
+
+    /// An event of the window `id`.
+    virtual fn windowEvent(self, el: *ActiveEventLoop, id: WindowId, ev: *WindowEvent) { }
+
+    /// Raw device input.
+    virtual fn deviceEvent(self, el: *ActiveEventLoop, device: DeviceId, ev: *DeviceEvent) { }
+
+    /// The loop is about to sleep: the events of this iteration are delivered.
+    virtual fn aboutToWait(self, el: *ActiveEventLoop) { }
+
+    /// The application was suspended (mobile platforms; not sent on desktops).
+    virtual fn suspended(self, el: *ActiveEventLoop) { }
+
+    /// The loop is about to return from `runApp`.
+    virtual fn exiting(self, el: *ActiveEventLoop) { }
+
+    /// The system is low on memory.
+    virtual fn memoryWarning(self, el: *ActiveEventLoop) { }
+}
+
+/// The running event loop, passed to every callback. It creates windows and controls the
+/// loop.
+export class ActiveEventLoop {
+    started: bool
+
+    /// Creates a window. On failure the error tells why.
+    fn createWindow(self, attrs: *WindowAttributes) -> Result<*Window, OsError> {
+        local id = coreAddWindow()
+        local native = platform.pwCreate(attrs, id)
+        if native == nil {
+            coreRemoveWindow(id)
+            return Result.Err(coreLastError())
+        }
+        local w = new Window { wid: WindowId { id: id }, native: native }
+        return Result.Ok(w)
+    }
+
+    fn setControlFlow(self, flow: ControlFlow) {
+        coreState().controlFlow = flow
+    }
+
+    fn controlFlow(self) -> ControlFlow {
+        return coreState().controlFlow
+    }
+
+    /// Ends the loop after the current iteration; `exiting` is the last callback.
+    fn exit(self) {
+        coreState().exitRequested = true
+    }
+
+    fn exiting(self) -> bool {
+        return coreState().exitRequested
+    }
+
+    /// A monotonic clock in nanoseconds, the unit of `ControlFlow.WaitUntil`.
+    fn nowNanos(self) -> i64 {
+        return platform.platformNowNanos()
+    }
+
+    fn primaryMonitor(self) -> Option<MonitorInfo> {
+        return platform.platformPrimaryMonitor()
+    }
+
+    /// Appends every monitor to `out`.
+    fn availableMonitors(self, out: *Vec<MonitorInfo>) {
+        platform.platformMonitors(out)
+    }
+
+    /// The system theme, `None` when the platform does not tell.
+    fn systemTheme(self) -> Option<Theme> {
+        return platform.platformSystemTheme()
+    }
+
+    fn rawDisplayHandle(self) -> RawDisplayHandle {
+        return platform.platformRawDisplayHandle()
+    }
+
+    /// A handle that wakes this loop from another thread.
+    fn createProxy(self) -> EventLoopProxy {
+        return EventLoopProxy { valid: true }
+    }
+}
+
+/// Wakes the event loop from any thread; the loop then calls `proxyWakeUp`.
+export struct EventLoopProxy { valid: bool }
+
+impl EventLoopProxy {
+    fn wakeUp(self) {
+        if !self.valid { return }
+        local s = coreState()
+        __builtin_atomicStore(&s.proxyWake, 1, MemoryOrder.release)
+        platform.platformWakeUp()
+    }
+}
+
+/// The event loop. Make one on the main thread and call `runApp` once.
+export class EventLoop {
+    active: *ActiveEventLoop
+    ok: bool
+
+    fn init(self) {
+        local s = coreState()
+        if !s.initialized {
+            s.initialized = platform.platformInit()
+        }
+        self.ok = s.initialized
+        self.active = new ActiveEventLoop { started: false }
+    }
+
+    /// False when the platform could not start (no display, for example).
+    fn isAvailable(self) -> bool { return self.ok }
+
+    fn setControlFlow(self, flow: ControlFlow) {
+        coreState().controlFlow = flow
+    }
+
+    fn createProxy(self) -> EventLoopProxy {
+        return EventLoopProxy { valid: true }
+    }
+
+    /// Runs the loop until `ActiveEventLoop.exit` is called. Returns 0, or 1 when the platform
+    /// could not start or the loop already ran.
+    fn runApp(self, app: *ApplicationHandler) -> i32 {
+        local s = coreState()
+        if !self.ok || s.running || self.active.started { return 1 }
+        self.active.started = true
+        s.running = true
+        s.handler = app
+        s.active = self.active
+        s.pendingStart = true
+        s.startIsInit = true
+
+        if coreEnter() {
+            app.resumed(self.active)
+            coreLeave()
+        }
+        while !s.exitRequested {
+            coreDeliverRedraws()
+            if coreEnter() {
+                app.aboutToWait(self.active)
+                coreLeave()
+            }
+            if s.exitRequested { break }
+            coreEndIteration()
+
+            local timeout: i64 = -1
+            switch s.controlFlow {
+                case ControlFlow.Poll { timeout = 0 }
+                case ControlFlow.Wait { timeout = -1 }
+                case ControlFlow.WaitUntil(d) {
+                    timeout = d - platform.platformNowNanos()
+                    if timeout < 0 { timeout = 0 }
+                }
+            }
+            if coreRedrawPending() { timeout = 0 }
+            if __builtin_atomicLoad(&s.proxyWake, MemoryOrder.acquire) != 0 { timeout = 0 }
+            platform.platformPump(timeout)
+
+            if __builtin_atomicXchg(&s.proxyWake, 0, MemoryOrder.acq_rel) != 0 {
+                if coreEnter() {
+                    app.proxyWakeUp(self.active)
+                    coreLeave()
+                }
+            }
+            if coreEnter() { coreLeave() }
+        }
+        if coreEnter() {
+            app.exiting(self.active)
+            coreLeave()
+        }
+        coreEndIteration()
+        platform.platformShutdown()
+        s.handler = nil
+        s.running = false
+        return 0
+    }
+}

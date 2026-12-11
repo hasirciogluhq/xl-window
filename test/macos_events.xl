@@ -1,0 +1,247 @@
+// macOS end-to-end test: opens a real window, posts synthetic AppKit events to it and drives
+// window methods, then checks the events the handler received. Needs a logged-in GUI session.
+//
+//   scripts/build.sh test/macos_events.xl -o /tmp/macos_events && /tmp/macos_events
+//
+// Exit status 0 when every check passed.
+
+from "std" import println, Option, Result, String, Vec
+from "../src" import EventLoop, ActiveEventLoop, ApplicationHandler, Window, WindowId, WindowEvent,
+    DeviceEvent, DeviceId, windowAttributes, logical, Key, NamedKey, PhysicalKey, KeyCode, ElementState,
+    MouseButton, ControlFlow, RawWindowHandle, Position, LogicalPosition, PhysicalSize, CursorIcon,
+    Fullscreen, Theme, EventLoopProxy, Ime
+from "../src/platform/macos/objc" import NSPoint, cls, sel, send, msgRetI, msgPB, nsString, objc_autoreleasePoolPush,
+    objc_autoreleasePoolPop
+
+@library("objc") @mangle("objc_msgSend") declare fn msgKeyEvent(r: *void, s: *void, kind: u64, loc: NSPoint, flags: u64,
+    ts: f64, wn: i64, ctx: *void, chars: *void, plain: *void, rep: bool, code: u16) -> *void
+@library("objc") @mangle("objc_msgSend") declare fn msgMouseEvent(r: *void, s: *void, kind: u64, loc: NSPoint, flags: u64,
+    ts: f64, wn: i64, ctx: *void, num: i64, clicks: i64, pressure: f32) -> *void
+
+class Check : ApplicationHandler {
+    window: *Window
+    ns: *void
+    step: i32
+    waitSteps: i32
+    deadline: i64
+    failures: i32
+    // What arrived.
+    gotKeyDown: bool
+    gotKeyUp: bool
+    gotText: bool
+    gotNamedEnter: bool
+    gotMouseDown: bool
+    gotMouseUp: bool
+    gotRightDown: bool
+    gotResize: bool
+    resized: PhysicalSize
+    gotMoved: bool
+    gotRedraw: i32
+    gotDestroyed: bool
+    gotProxy: bool
+    gotModifiers: bool
+    gotImeEnabled: bool
+    gotImeText: bool
+    proxy: EventLoopProxy
+
+    fn check(self, ok: bool, what: str) {
+        if ok {
+            println("ok   {}", what)
+        } else {
+            println("FAIL {}", what)
+            self.failures += 1
+        }
+    }
+
+    override fn resumed(self, el: *ActiveEventLoop) {
+        local attrs = windowAttributes()
+        attrs.title = "xl-window e2e"
+        attrs.innerSize = Option.Some(logical(400.0, 300.0))
+        attrs.position = Option.Some(Position.Logical(LogicalPosition { x: 200.0, y: 200.0 }))
+        switch el.createWindow(&attrs) {
+            case Result.Ok(w) { self.window = w }
+            case Result.Err(e) {
+                println("FAIL createWindow: {}", e.message)
+                self.failures += 1
+                el.exit()
+                return
+            }
+        }
+        switch self.window.rawWindowHandle() {
+            case RawWindowHandle.AppKit(view, win) { self.ns = win }
+            default { }
+        }
+        self.check(self.ns != nil, "rawWindowHandle is AppKit")
+        local s = self.window.innerSize()
+        local scale = self.window.scaleFactor()
+        self.check(s.width as f64 == 400.0 * scale && s.height as f64 == 300.0 * scale, "innerSize is 400x300 logical")
+        self.check(self.window.title() == "xl-window e2e", "title")
+        self.window.setTitle("renamed")
+        self.check(self.window.title() == "renamed", "setTitle")
+        self.proxy = el.createProxy()
+        self.deadline = el.nowNanos() + 10000000000
+        el.setControlFlow(ControlFlow.Poll)
+    }
+
+    fn post(self, event: *void) {
+        msgPB(send(cls("NSApplication"), "sharedApplication"), sel("postEvent:atStart:"), event, false)
+    }
+
+    fn postKey(self, down: bool, code: u16, chars: str) {
+        local wn = msgRetI(self.ns, sel("windowNumber"))
+        local ch = nsString(chars)
+        local e = msgKeyEvent(cls("NSEvent"),
+            sel("keyEventWithType:location:modifierFlags:timestamp:windowNumber:context:characters:charactersIgnoringModifiers:isARepeat:keyCode:"),
+            down ? 10 : 11, NSPoint { x: 0.0, y: 0.0 }, 0, 0.0, wn, nil, ch, ch, false, code)
+        self.post(e)
+    }
+
+    fn postMouse(self, kind: u64, x: f64, y: f64) {
+        local wn = msgRetI(self.ns, sel("windowNumber"))
+        local e = msgMouseEvent(cls("NSEvent"),
+            sel("mouseEventWithType:location:modifierFlags:timestamp:windowNumber:context:eventNumber:clickCount:pressure:"),
+            kind, NSPoint { x: x, y: y }, 0, 0.0, wn, nil, 0, 1, 1.0)
+        self.post(e)
+    }
+
+    override fn aboutToWait(self, el: *ActiveEventLoop) {
+        if el.nowNanos() > self.deadline {
+            println("FAIL timeout at step {}", self.step)
+            self.failures += 1
+            el.exit()
+            return
+        }
+        if self.waitSteps > 0 {
+            self.waitSteps -= 1
+            return
+        }
+        local pool = objc_autoreleasePoolPush()
+        switch self.step {
+            case 0 {
+                self.window.focus()
+                self.waitSteps = 20
+            }
+            case 1 {
+                self.postKey(true, 0, "a")
+                self.postKey(false, 0, "a")
+                self.postKey(true, 0x24, "\r")
+                self.postKey(false, 0x24, "\r")
+                self.postMouse(1, 50.0, 50.0)
+                self.postMouse(2, 50.0, 50.0)
+                self.postMouse(3, 60.0, 60.0)
+                self.postMouse(4, 60.0, 60.0)
+                self.waitSteps = 10
+            }
+            case 2 {
+                self.window.setImeAllowed(true)
+                self.postKey(true, 0x0B, "b")
+                self.postKey(false, 0x0B, "b")
+                self.waitSteps = 10
+            }
+            case 3 {
+                self.window.setImeAllowed(false)
+                self.window.requestInnerSize(logical(500.0, 350.0))
+                self.window.setOuterPosition(Position.Logical(LogicalPosition { x: 260.0, y: 240.0 }))
+                self.window.setCursorIcon(CursorIcon.Pointer)
+                self.window.requestRedraw()
+                self.proxy.wakeUp()
+                self.waitSteps = 10
+            }
+            case 4 {
+                self.check(self.gotKeyDown, "KeyboardInput pressed KeyA")
+                self.check(self.gotKeyUp, "KeyboardInput released KeyA")
+                self.check(self.gotText, "key text 'a'")
+                self.check(self.gotNamedEnter, "logical key Named(Enter)")
+                self.check(self.gotMouseDown && self.gotMouseUp, "MouseInput Left pressed and released")
+                self.check(self.gotRightDown, "MouseInput Right pressed")
+                local scale = self.window.scaleFactor()
+                self.check(self.gotResize && self.resized.width as f64 == 500.0 * scale, "Resized to 500x350 logical")
+                self.check(self.gotMoved, "Moved")
+                self.check(self.gotRedraw > 0, "RedrawRequested")
+                self.check(self.gotProxy, "proxyWakeUp")
+                self.check(self.gotImeEnabled, "Ime Enabled after setImeAllowed(true)")
+                self.check(self.gotImeText, "key text through the input method")
+                self.window.close()
+                self.check(!self.window.isOpen(), "close")
+                self.waitSteps = 2
+            }
+            case 5 {
+                self.check(self.gotDestroyed, "Destroyed")
+                el.exit()
+            }
+            default { }
+        }
+        objc_autoreleasePoolPop(pool)
+        self.step += 1
+    }
+
+    override fn proxyWakeUp(self, el: *ActiveEventLoop) {
+        self.gotProxy = true
+    }
+
+    override fn windowEvent(self, el: *ActiveEventLoop, id: WindowId, ev: *WindowEvent) {
+        switch *ev {
+            case WindowEvent.KeyboardInput(_, k, _) {
+                switch k.physicalKey {
+                    case PhysicalKey.Code(c) {
+                        if c == KeyCode.KeyA && k.state == ElementState.Pressed { self.gotKeyDown = true }
+                        if c == KeyCode.KeyA && k.state == ElementState.Released { self.gotKeyUp = true }
+                        if c == KeyCode.KeyA && k.text == "a" { self.gotText = true }
+                        if c == KeyCode.KeyB && k.text == "b" { self.gotImeText = true }
+                    }
+                    default { }
+                }
+                switch k.logicalKey {
+                    case Key.Named(n) {
+                        if n == NamedKey.Enter { self.gotNamedEnter = true }
+                    }
+                    default { }
+                }
+            }
+            case WindowEvent.MouseInput(_, state, b) {
+                switch b {
+                    case MouseButton.Left {
+                        if state == ElementState.Pressed { self.gotMouseDown = true } else { self.gotMouseUp = true }
+                    }
+                    case MouseButton.Right {
+                        if state == ElementState.Pressed { self.gotRightDown = true }
+                    }
+                    default { }
+                }
+            }
+            case WindowEvent.Resized(s) {
+                self.gotResize = true
+                self.resized = s
+            }
+            case WindowEvent.Moved(_) { self.gotMoved = true }
+            case WindowEvent.RedrawRequested { self.gotRedraw += 1 }
+            case WindowEvent.Destroyed { self.gotDestroyed = true }
+            case WindowEvent.Ime(ime) {
+                switch ime {
+                    case Ime.Enabled { self.gotImeEnabled = true }
+                    default { }
+                }
+            }
+            default { }
+        }
+    }
+}
+
+@entry fn main() -> i32 {
+    local el = EventLoop()
+    if !el.isAvailable() {
+        println("FAIL no display")
+        return 1
+    }
+    local app = new Check()
+    el.runApp(app as *ApplicationHandler)
+    local failures = app.failures
+    if app.window != nil { delete app.window }
+    delete app
+    if failures > 0 {
+        println("{} check(s) failed", failures as i64)
+        return 1
+    }
+    println("all checks passed")
+    return 0
+}

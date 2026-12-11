@@ -1,0 +1,130 @@
+// Unit tests of the keyboard tables: src/keyboard.xl and the macOS key code table.
+
+from "std/testing" import Suite, T, suiteInit, test, suiteRun, expect, expectEq, expectEqStr, expectTrue, expectFalse
+from "std" import Option
+from "../src/keyboard" import KeyCode, NamedKey, PhysicalKey, KeyLocation, ModifiersState, keyCodeName, namedKeyName,
+    keyLocationOf, namedKeyOf, modifierBitOf, modifierSideOf, usLayoutText, MOD_SHIFT, MOD_CONTROL, MOD_ALT, MOD_SUPER,
+    MODKEY_RCONTROL, KEY_CODE_COUNT
+from "../src/platform/keymap/macos" import macosKeyCodeToKey, macosKeyCodeOf
+
+fn codeOf(k: PhysicalKey) -> i32 {
+    switch k {
+        case PhysicalKey.Code(c) { return c as i32 }
+        case PhysicalKey.Unidentified(_) { return -1 }
+    }
+}
+
+fn names(t: *T) {
+    expectEqStr(t, keyCodeName(KeyCode.KeyA), "KeyA")
+    expectEqStr(t, keyCodeName(KeyCode.NumpadEnter), "NumpadEnter")
+    expectEqStr(t, keyCodeName(KeyCode.F35), "F35")
+    expectEqStr(t, namedKeyName(NamedKey.ArrowLeft), "ArrowLeft")
+    expectEqStr(t, namedKeyName(NamedKey.F35), "F35")
+    expectEq(t, (KeyCode.F35 as i64) + 1, KEY_CODE_COUNT)
+    // Every key code has its own name.
+    for i in 0..KEY_CODE_COUNT {
+        expectFalse(t, keyCodeName(i as KeyCode) == "Unknown")
+    }
+}
+
+fn locations(t: *T) {
+    expectEq(t, keyLocationOf(KeyCode.ShiftLeft) as i64, KeyLocation.Left as i64)
+    expectEq(t, keyLocationOf(KeyCode.SuperRight) as i64, KeyLocation.Right as i64)
+    expectEq(t, keyLocationOf(KeyCode.Numpad7) as i64, KeyLocation.Numpad as i64)
+    expectEq(t, keyLocationOf(KeyCode.NumpadEnter) as i64, KeyLocation.Numpad as i64)
+    expectEq(t, keyLocationOf(KeyCode.KeyQ) as i64, KeyLocation.Standard as i64)
+}
+
+fn named(t: *T) {
+    switch namedKeyOf(KeyCode.Enter) {
+        case Option.Some(n) { expectEq(t, n as i64, NamedKey.Enter as i64) }
+        case Option.None { expect(t, false, "Enter has a name") }
+    }
+    switch namedKeyOf(KeyCode.NumpadEnter) {
+        case Option.Some(n) { expectEq(t, n as i64, NamedKey.Enter as i64) }
+        case Option.None { expect(t, false, "NumpadEnter has a name") }
+    }
+    switch namedKeyOf(KeyCode.F12) {
+        case Option.Some(n) { expectEq(t, n as i64, NamedKey.F12 as i64) }
+        case Option.None { expect(t, false, "F12 has a name") }
+    }
+    switch namedKeyOf(KeyCode.KeyA) {
+        case Option.Some(_) { expect(t, false, "KeyA has no name") }
+        case Option.None { }
+    }
+    switch namedKeyOf(KeyCode.Digit1) {
+        case Option.Some(_) { expect(t, false, "Digit1 has no name") }
+        case Option.None { }
+    }
+}
+
+fn modifiers(t: *T) {
+    expectEq(t, modifierBitOf(KeyCode.ShiftRight) as i64, MOD_SHIFT)
+    expectEq(t, modifierBitOf(KeyCode.ControlLeft) as i64, MOD_CONTROL)
+    expectEq(t, modifierBitOf(KeyCode.AltRight) as i64, MOD_ALT)
+    expectEq(t, modifierBitOf(KeyCode.SuperLeft) as i64, MOD_SUPER)
+    expectEq(t, modifierBitOf(KeyCode.KeyA) as i64, 0)
+    expectEq(t, modifierSideOf(KeyCode.ControlRight) as i64, MODKEY_RCONTROL)
+    local m = ModifiersState { bits: MOD_SHIFT | MOD_SUPER }
+    expectTrue(t, m.shift())
+    expectTrue(t, m.superKey())
+    expectFalse(t, m.control())
+    expectFalse(t, m.alt())
+    expectFalse(t, m.isEmpty())
+}
+
+fn usText(t: *T) {
+    expectEqStr(t, usLayoutText(KeyCode.KeyA, false), "a")
+    expectEqStr(t, usLayoutText(KeyCode.KeyA, true), "A")
+    expectEqStr(t, usLayoutText(KeyCode.Digit2, true), "@")
+    expectEqStr(t, usLayoutText(KeyCode.Quote, true), "\"")
+    expectEqStr(t, usLayoutText(KeyCode.NumpadAdd, false), "+")
+    expectEqStr(t, usLayoutText(KeyCode.F1, false), "")
+}
+
+fn macosTable(t: *T) {
+    expectEq(t, codeOf(macosKeyCodeToKey(0x00)), KeyCode.KeyA as i32)
+    expectEq(t, codeOf(macosKeyCodeToKey(0x01)), KeyCode.KeyS as i32)
+    expectEq(t, codeOf(macosKeyCodeToKey(0x06)), KeyCode.KeyZ as i32)
+    expectEq(t, codeOf(macosKeyCodeToKey(0x12)), KeyCode.Digit1 as i32)
+    expectEq(t, codeOf(macosKeyCodeToKey(0x1D)), KeyCode.Digit0 as i32)
+    expectEq(t, codeOf(macosKeyCodeToKey(0x24)), KeyCode.Enter as i32)
+    expectEq(t, codeOf(macosKeyCodeToKey(0x31)), KeyCode.Space as i32)
+    expectEq(t, codeOf(macosKeyCodeToKey(0x33)), KeyCode.Backspace as i32)
+    expectEq(t, codeOf(macosKeyCodeToKey(0x35)), KeyCode.Escape as i32)
+    expectEq(t, codeOf(macosKeyCodeToKey(0x37)), KeyCode.SuperLeft as i32)
+    expectEq(t, codeOf(macosKeyCodeToKey(0x36)), KeyCode.SuperRight as i32)
+    expectEq(t, codeOf(macosKeyCodeToKey(0x3A)), KeyCode.AltLeft as i32)
+    expectEq(t, codeOf(macosKeyCodeToKey(0x4C)), KeyCode.NumpadEnter as i32)
+    expectEq(t, codeOf(macosKeyCodeToKey(0x52)), KeyCode.Numpad0 as i32)
+    expectEq(t, codeOf(macosKeyCodeToKey(0x5C)), KeyCode.Numpad9 as i32)
+    expectEq(t, codeOf(macosKeyCodeToKey(0x7A)), KeyCode.F1 as i32)
+    expectEq(t, codeOf(macosKeyCodeToKey(0x6F)), KeyCode.F12 as i32)
+    expectEq(t, codeOf(macosKeyCodeToKey(0x5A)), KeyCode.F20 as i32)
+    expectEq(t, codeOf(macosKeyCodeToKey(0x7B)), KeyCode.ArrowLeft as i32)
+    expectEq(t, codeOf(macosKeyCodeToKey(0x7E)), KeyCode.ArrowUp as i32)
+    expectEq(t, codeOf(macosKeyCodeToKey(0x75)), KeyCode.Delete as i32)
+    expectEq(t, codeOf(macosKeyCodeToKey(0x0A)), KeyCode.IntlBackslash as i32)
+    expectEq(t, codeOf(macosKeyCodeToKey(0x42)), -1)
+    expectEq(t, codeOf(macosKeyCodeToKey(0x200)), -1)
+    expectEq(t, macosKeyCodeOf(KeyCode.KeyQ) as i64, 0x0C)
+    expectEq(t, macosKeyCodeOf(KeyCode.F35) as i64, 0xFFFF)
+    // Every letter of the US layout has a key code, and the table is one-to-one on them.
+    for c in (KeyCode.KeyA as i32)..=(KeyCode.KeyZ as i32) {
+        local code = macosKeyCodeOf(c as KeyCode)
+        expectTrue(t, code != 0xFFFF)
+        expectEq(t, codeOf(macosKeyCodeToKey(code)), c)
+    }
+}
+
+@entry fn main() -> i32 {
+    local s: Suite
+    suiteInit(&s)
+    test(&s, "key names", names)
+    test(&s, "key locations", locations)
+    test(&s, "named keys", named)
+    test(&s, "modifiers", modifiers)
+    test(&s, "US layout text", usText)
+    test(&s, "macOS key code table", macosTable)
+    return suiteRun(&s)
+}

@@ -1,0 +1,684 @@
+// Keyboard types: the physical key (where the key is), the logical key (what it means under
+// the current layout), modifiers and key location. The names follow the W3C UI Events
+// `code` and `key` values, as winit does.
+
+from "std" import Option
+
+/// The position of a key on a US keyboard, independent of the layout.
+export enum KeyCode: i32 {
+    // Writing system keys
+    Backquote, Backslash, BracketLeft, BracketRight, Comma,
+    Digit0, Digit1, Digit2, Digit3, Digit4, Digit5, Digit6, Digit7, Digit8, Digit9,
+    Equal, IntlBackslash, IntlRo, IntlYen,
+    KeyA, KeyB, KeyC, KeyD, KeyE, KeyF, KeyG, KeyH, KeyI, KeyJ, KeyK, KeyL, KeyM,
+    KeyN, KeyO, KeyP, KeyQ, KeyR, KeyS, KeyT, KeyU, KeyV, KeyW, KeyX, KeyY, KeyZ,
+    Minus, Period, Quote, Semicolon, Slash,
+    // Functional keys
+    AltLeft, AltRight, Backspace, CapsLock, ContextMenu, ControlLeft, ControlRight, Enter,
+    SuperLeft, SuperRight, ShiftLeft, ShiftRight, Space, Tab,
+    Convert, KanaMode, Lang1, Lang2, Lang3, Lang4, Lang5, NonConvert,
+    // Control pad
+    Delete, End, Help, Home, Insert, PageDown, PageUp,
+    // Arrow pad
+    ArrowDown, ArrowLeft, ArrowRight, ArrowUp,
+    // Numpad
+    NumLock, Numpad0, Numpad1, Numpad2, Numpad3, Numpad4, Numpad5, Numpad6, Numpad7, Numpad8,
+    Numpad9, NumpadAdd, NumpadBackspace, NumpadClear, NumpadClearEntry, NumpadComma,
+    NumpadDecimal, NumpadDivide, NumpadEnter, NumpadEqual, NumpadHash, NumpadMemoryAdd,
+    NumpadMemoryClear, NumpadMemoryRecall, NumpadMemoryStore, NumpadMemorySubtract,
+    NumpadMultiply, NumpadParenLeft, NumpadParenRight, NumpadStar, NumpadSubtract,
+    // Function section
+    Escape, Fn, FnLock, PrintScreen, ScrollLock, Pause,
+    // Media keys
+    BrowserBack, BrowserFavorites, BrowserForward, BrowserHome, BrowserRefresh, BrowserSearch,
+    BrowserStop, Eject, LaunchApp1, LaunchApp2, LaunchMail, MediaPlayPause, MediaSelect,
+    MediaStop, MediaTrackNext, MediaTrackPrevious, Power, Sleep, AudioVolumeDown,
+    AudioVolumeMute, AudioVolumeUp, WakeUp,
+    // Legacy and other
+    Meta, Hyper, Turbo, Abort, Resume, Suspend, Again, Copy, Cut, Find, Open, Paste, Props,
+    Select, Undo, Hiragana, Katakana,
+    // Function keys
+    F1, F2, F3, F4, F5, F6, F7, F8, F9, F10, F11, F12, F13, F14, F15, F16, F17, F18, F19,
+    F20, F21, F22, F23, F24, F25, F26, F27, F28, F29, F30, F31, F32, F33, F34, F35
+}
+
+/// The number of `KeyCode` members.
+export define KEY_CODE_COUNT = 194
+
+/// A key that has a name rather than a character under the current layout.
+export enum NamedKey: i32 {
+    Alt, AltGraph, CapsLock, Control, Fn, FnLock, NumLock, ScrollLock, Shift, Symbol,
+    SymbolLock, Meta, Hyper, Super,
+    Enter, Tab, Space,
+    ArrowDown, ArrowLeft, ArrowRight, ArrowUp, End, Home, PageDown, PageUp,
+    Backspace, Clear, Copy, CrSel, Cut, Delete, EraseEof, ExSel, Insert, Paste, Redo, Undo,
+    Accept, Again, Attn, Cancel, ContextMenu, Escape, Execute, Find, Help, Pause, Play, Props,
+    Select, ZoomIn, ZoomOut,
+    BrightnessDown, BrightnessUp, Eject, LogOff, Power, PowerOff, PrintScreen, Hibernate,
+    Standby, WakeUp,
+    Convert, KanaMode, NonConvert, Hiragana, Katakana, Eisu, Kana, Kanji,
+    MediaPlayPause, MediaStop, MediaTrackNext, MediaTrackPrevious, MediaPlay, MediaPause,
+    AudioVolumeDown, AudioVolumeUp, AudioVolumeMute,
+    BrowserBack, BrowserFavorites, BrowserForward, BrowserHome, BrowserRefresh, BrowserSearch,
+    BrowserStop, LaunchMail, LaunchApplication1, LaunchApplication2,
+    F1, F2, F3, F4, F5, F6, F7, F8, F9, F10, F11, F12, F13, F14, F15, F16, F17, F18, F19,
+    F20, F21, F22, F23, F24, F25, F26, F27, F28, F29, F30, F31, F32, F33, F34, F35
+}
+
+/// Where the key is on the keyboard.
+export enum PhysicalKey {
+    /// A key the library knows.
+    Code(KeyCode)
+    /// A key the library does not know; the payload is the platform scan code or key code.
+    Unidentified(u32)
+}
+
+/// What the key means under the current layout and modifiers.
+export enum Key {
+    /// A key with a name (Enter, ArrowLeft, F1, Shift, ...).
+    Named(NamedKey)
+    /// A key that produces a character. The text is valid during the callback only.
+    Character(str)
+    /// A dead key (a composing accent); the payload is the code point, 0 when unknown.
+    Dead(u32)
+    /// A key the platform could not describe; the payload is the native key code.
+    Unidentified(u32)
+}
+
+/// Which of two equal keys was pressed.
+export enum KeyLocation: i32 { Standard, Left, Right, Numpad }
+
+/// The state of the four modifier keys, as winit's `ModifiersState` bit set.
+export struct ModifiersState { bits: u32 }
+
+export define MOD_SHIFT = 4
+export define MOD_CONTROL = 32
+export define MOD_ALT = 256
+export define MOD_SUPER = 2048
+
+impl ModifiersState {
+    fn shift(self) -> bool { return (self.bits & MOD_SHIFT) != 0 }
+    fn control(self) -> bool { return (self.bits & MOD_CONTROL) != 0 }
+    fn alt(self) -> bool { return (self.bits & MOD_ALT) != 0 }
+    /// The Windows key, the Command key on macOS.
+    fn superKey(self) -> bool { return (self.bits & MOD_SUPER) != 0 }
+    fn isEmpty(self) -> bool { return self.bits == 0 }
+}
+
+/// Which side of each modifier is down, when the platform reports it.
+export define MODKEY_LSHIFT = 1
+export define MODKEY_RSHIFT = 2
+export define MODKEY_LCONTROL = 4
+export define MODKEY_RCONTROL = 8
+export define MODKEY_LALT = 16
+export define MODKEY_RALT = 32
+export define MODKEY_LSUPER = 64
+export define MODKEY_RSUPER = 128
+
+/// The modifiers and, as far as the platform tells, which side of each is down.
+export struct Modifiers { state: ModifiersState, pressed: u32 }
+
+export fn modifiersState(bits: u32) -> ModifiersState {
+    return ModifiersState { bits: bits }
+}
+
+/// The name of a `KeyCode`, as written in this enum ("KeyA", "ArrowLeft", "F12").
+export fn keyCodeName(k: KeyCode) -> str {
+    switch k {
+        case KeyCode.Backquote { return "Backquote" }
+        case KeyCode.Backslash { return "Backslash" }
+        case KeyCode.BracketLeft { return "BracketLeft" }
+        case KeyCode.BracketRight { return "BracketRight" }
+        case KeyCode.Comma { return "Comma" }
+        case KeyCode.Digit0 { return "Digit0" }
+        case KeyCode.Digit1 { return "Digit1" }
+        case KeyCode.Digit2 { return "Digit2" }
+        case KeyCode.Digit3 { return "Digit3" }
+        case KeyCode.Digit4 { return "Digit4" }
+        case KeyCode.Digit5 { return "Digit5" }
+        case KeyCode.Digit6 { return "Digit6" }
+        case KeyCode.Digit7 { return "Digit7" }
+        case KeyCode.Digit8 { return "Digit8" }
+        case KeyCode.Digit9 { return "Digit9" }
+        case KeyCode.Equal { return "Equal" }
+        case KeyCode.IntlBackslash { return "IntlBackslash" }
+        case KeyCode.IntlRo { return "IntlRo" }
+        case KeyCode.IntlYen { return "IntlYen" }
+        case KeyCode.KeyA { return "KeyA" }
+        case KeyCode.KeyB { return "KeyB" }
+        case KeyCode.KeyC { return "KeyC" }
+        case KeyCode.KeyD { return "KeyD" }
+        case KeyCode.KeyE { return "KeyE" }
+        case KeyCode.KeyF { return "KeyF" }
+        case KeyCode.KeyG { return "KeyG" }
+        case KeyCode.KeyH { return "KeyH" }
+        case KeyCode.KeyI { return "KeyI" }
+        case KeyCode.KeyJ { return "KeyJ" }
+        case KeyCode.KeyK { return "KeyK" }
+        case KeyCode.KeyL { return "KeyL" }
+        case KeyCode.KeyM { return "KeyM" }
+        case KeyCode.KeyN { return "KeyN" }
+        case KeyCode.KeyO { return "KeyO" }
+        case KeyCode.KeyP { return "KeyP" }
+        case KeyCode.KeyQ { return "KeyQ" }
+        case KeyCode.KeyR { return "KeyR" }
+        case KeyCode.KeyS { return "KeyS" }
+        case KeyCode.KeyT { return "KeyT" }
+        case KeyCode.KeyU { return "KeyU" }
+        case KeyCode.KeyV { return "KeyV" }
+        case KeyCode.KeyW { return "KeyW" }
+        case KeyCode.KeyX { return "KeyX" }
+        case KeyCode.KeyY { return "KeyY" }
+        case KeyCode.KeyZ { return "KeyZ" }
+        case KeyCode.Minus { return "Minus" }
+        case KeyCode.Period { return "Period" }
+        case KeyCode.Quote { return "Quote" }
+        case KeyCode.Semicolon { return "Semicolon" }
+        case KeyCode.Slash { return "Slash" }
+        case KeyCode.AltLeft { return "AltLeft" }
+        case KeyCode.AltRight { return "AltRight" }
+        case KeyCode.Backspace { return "Backspace" }
+        case KeyCode.CapsLock { return "CapsLock" }
+        case KeyCode.ContextMenu { return "ContextMenu" }
+        case KeyCode.ControlLeft { return "ControlLeft" }
+        case KeyCode.ControlRight { return "ControlRight" }
+        case KeyCode.Enter { return "Enter" }
+        case KeyCode.SuperLeft { return "SuperLeft" }
+        case KeyCode.SuperRight { return "SuperRight" }
+        case KeyCode.ShiftLeft { return "ShiftLeft" }
+        case KeyCode.ShiftRight { return "ShiftRight" }
+        case KeyCode.Space { return "Space" }
+        case KeyCode.Tab { return "Tab" }
+        case KeyCode.Convert { return "Convert" }
+        case KeyCode.KanaMode { return "KanaMode" }
+        case KeyCode.Lang1 { return "Lang1" }
+        case KeyCode.Lang2 { return "Lang2" }
+        case KeyCode.Lang3 { return "Lang3" }
+        case KeyCode.Lang4 { return "Lang4" }
+        case KeyCode.Lang5 { return "Lang5" }
+        case KeyCode.NonConvert { return "NonConvert" }
+        case KeyCode.Delete { return "Delete" }
+        case KeyCode.End { return "End" }
+        case KeyCode.Help { return "Help" }
+        case KeyCode.Home { return "Home" }
+        case KeyCode.Insert { return "Insert" }
+        case KeyCode.PageDown { return "PageDown" }
+        case KeyCode.PageUp { return "PageUp" }
+        case KeyCode.ArrowDown { return "ArrowDown" }
+        case KeyCode.ArrowLeft { return "ArrowLeft" }
+        case KeyCode.ArrowRight { return "ArrowRight" }
+        case KeyCode.ArrowUp { return "ArrowUp" }
+        case KeyCode.NumLock { return "NumLock" }
+        case KeyCode.Numpad0 { return "Numpad0" }
+        case KeyCode.Numpad1 { return "Numpad1" }
+        case KeyCode.Numpad2 { return "Numpad2" }
+        case KeyCode.Numpad3 { return "Numpad3" }
+        case KeyCode.Numpad4 { return "Numpad4" }
+        case KeyCode.Numpad5 { return "Numpad5" }
+        case KeyCode.Numpad6 { return "Numpad6" }
+        case KeyCode.Numpad7 { return "Numpad7" }
+        case KeyCode.Numpad8 { return "Numpad8" }
+        case KeyCode.Numpad9 { return "Numpad9" }
+        case KeyCode.NumpadAdd { return "NumpadAdd" }
+        case KeyCode.NumpadBackspace { return "NumpadBackspace" }
+        case KeyCode.NumpadClear { return "NumpadClear" }
+        case KeyCode.NumpadClearEntry { return "NumpadClearEntry" }
+        case KeyCode.NumpadComma { return "NumpadComma" }
+        case KeyCode.NumpadDecimal { return "NumpadDecimal" }
+        case KeyCode.NumpadDivide { return "NumpadDivide" }
+        case KeyCode.NumpadEnter { return "NumpadEnter" }
+        case KeyCode.NumpadEqual { return "NumpadEqual" }
+        case KeyCode.NumpadHash { return "NumpadHash" }
+        case KeyCode.NumpadMemoryAdd { return "NumpadMemoryAdd" }
+        case KeyCode.NumpadMemoryClear { return "NumpadMemoryClear" }
+        case KeyCode.NumpadMemoryRecall { return "NumpadMemoryRecall" }
+        case KeyCode.NumpadMemoryStore { return "NumpadMemoryStore" }
+        case KeyCode.NumpadMemorySubtract { return "NumpadMemorySubtract" }
+        case KeyCode.NumpadMultiply { return "NumpadMultiply" }
+        case KeyCode.NumpadParenLeft { return "NumpadParenLeft" }
+        case KeyCode.NumpadParenRight { return "NumpadParenRight" }
+        case KeyCode.NumpadStar { return "NumpadStar" }
+        case KeyCode.NumpadSubtract { return "NumpadSubtract" }
+        case KeyCode.Escape { return "Escape" }
+        case KeyCode.Fn { return "Fn" }
+        case KeyCode.FnLock { return "FnLock" }
+        case KeyCode.PrintScreen { return "PrintScreen" }
+        case KeyCode.ScrollLock { return "ScrollLock" }
+        case KeyCode.Pause { return "Pause" }
+        case KeyCode.BrowserBack { return "BrowserBack" }
+        case KeyCode.BrowserFavorites { return "BrowserFavorites" }
+        case KeyCode.BrowserForward { return "BrowserForward" }
+        case KeyCode.BrowserHome { return "BrowserHome" }
+        case KeyCode.BrowserRefresh { return "BrowserRefresh" }
+        case KeyCode.BrowserSearch { return "BrowserSearch" }
+        case KeyCode.BrowserStop { return "BrowserStop" }
+        case KeyCode.Eject { return "Eject" }
+        case KeyCode.LaunchApp1 { return "LaunchApp1" }
+        case KeyCode.LaunchApp2 { return "LaunchApp2" }
+        case KeyCode.LaunchMail { return "LaunchMail" }
+        case KeyCode.MediaPlayPause { return "MediaPlayPause" }
+        case KeyCode.MediaSelect { return "MediaSelect" }
+        case KeyCode.MediaStop { return "MediaStop" }
+        case KeyCode.MediaTrackNext { return "MediaTrackNext" }
+        case KeyCode.MediaTrackPrevious { return "MediaTrackPrevious" }
+        case KeyCode.Power { return "Power" }
+        case KeyCode.Sleep { return "Sleep" }
+        case KeyCode.AudioVolumeDown { return "AudioVolumeDown" }
+        case KeyCode.AudioVolumeMute { return "AudioVolumeMute" }
+        case KeyCode.AudioVolumeUp { return "AudioVolumeUp" }
+        case KeyCode.WakeUp { return "WakeUp" }
+        case KeyCode.Meta { return "Meta" }
+        case KeyCode.Hyper { return "Hyper" }
+        case KeyCode.Turbo { return "Turbo" }
+        case KeyCode.Abort { return "Abort" }
+        case KeyCode.Resume { return "Resume" }
+        case KeyCode.Suspend { return "Suspend" }
+        case KeyCode.Again { return "Again" }
+        case KeyCode.Copy { return "Copy" }
+        case KeyCode.Cut { return "Cut" }
+        case KeyCode.Find { return "Find" }
+        case KeyCode.Open { return "Open" }
+        case KeyCode.Paste { return "Paste" }
+        case KeyCode.Props { return "Props" }
+        case KeyCode.Select { return "Select" }
+        case KeyCode.Undo { return "Undo" }
+        case KeyCode.Hiragana { return "Hiragana" }
+        case KeyCode.Katakana { return "Katakana" }
+        case KeyCode.F1 { return "F1" }
+        case KeyCode.F2 { return "F2" }
+        case KeyCode.F3 { return "F3" }
+        case KeyCode.F4 { return "F4" }
+        case KeyCode.F5 { return "F5" }
+        case KeyCode.F6 { return "F6" }
+        case KeyCode.F7 { return "F7" }
+        case KeyCode.F8 { return "F8" }
+        case KeyCode.F9 { return "F9" }
+        case KeyCode.F10 { return "F10" }
+        case KeyCode.F11 { return "F11" }
+        case KeyCode.F12 { return "F12" }
+        case KeyCode.F13 { return "F13" }
+        case KeyCode.F14 { return "F14" }
+        case KeyCode.F15 { return "F15" }
+        case KeyCode.F16 { return "F16" }
+        case KeyCode.F17 { return "F17" }
+        case KeyCode.F18 { return "F18" }
+        case KeyCode.F19 { return "F19" }
+        case KeyCode.F20 { return "F20" }
+        case KeyCode.F21 { return "F21" }
+        case KeyCode.F22 { return "F22" }
+        case KeyCode.F23 { return "F23" }
+        case KeyCode.F24 { return "F24" }
+        case KeyCode.F25 { return "F25" }
+        case KeyCode.F26 { return "F26" }
+        case KeyCode.F27 { return "F27" }
+        case KeyCode.F28 { return "F28" }
+        case KeyCode.F29 { return "F29" }
+        case KeyCode.F30 { return "F30" }
+        case KeyCode.F31 { return "F31" }
+        case KeyCode.F32 { return "F32" }
+        case KeyCode.F33 { return "F33" }
+        case KeyCode.F34 { return "F34" }
+        case KeyCode.F35 { return "F35" }
+        default { return "Unknown" }
+    }
+}
+
+/// The name of a `NamedKey` ("Enter", "ArrowLeft", "F1").
+export fn namedKeyName(k: NamedKey) -> str {
+    switch k {
+        case NamedKey.Alt { return "Alt" }
+        case NamedKey.AltGraph { return "AltGraph" }
+        case NamedKey.CapsLock { return "CapsLock" }
+        case NamedKey.Control { return "Control" }
+        case NamedKey.Fn { return "Fn" }
+        case NamedKey.FnLock { return "FnLock" }
+        case NamedKey.NumLock { return "NumLock" }
+        case NamedKey.ScrollLock { return "ScrollLock" }
+        case NamedKey.Shift { return "Shift" }
+        case NamedKey.Symbol { return "Symbol" }
+        case NamedKey.SymbolLock { return "SymbolLock" }
+        case NamedKey.Meta { return "Meta" }
+        case NamedKey.Hyper { return "Hyper" }
+        case NamedKey.Super { return "Super" }
+        case NamedKey.Enter { return "Enter" }
+        case NamedKey.Tab { return "Tab" }
+        case NamedKey.Space { return "Space" }
+        case NamedKey.ArrowDown { return "ArrowDown" }
+        case NamedKey.ArrowLeft { return "ArrowLeft" }
+        case NamedKey.ArrowRight { return "ArrowRight" }
+        case NamedKey.ArrowUp { return "ArrowUp" }
+        case NamedKey.End { return "End" }
+        case NamedKey.Home { return "Home" }
+        case NamedKey.PageDown { return "PageDown" }
+        case NamedKey.PageUp { return "PageUp" }
+        case NamedKey.Backspace { return "Backspace" }
+        case NamedKey.Clear { return "Clear" }
+        case NamedKey.Copy { return "Copy" }
+        case NamedKey.CrSel { return "CrSel" }
+        case NamedKey.Cut { return "Cut" }
+        case NamedKey.Delete { return "Delete" }
+        case NamedKey.EraseEof { return "EraseEof" }
+        case NamedKey.ExSel { return "ExSel" }
+        case NamedKey.Insert { return "Insert" }
+        case NamedKey.Paste { return "Paste" }
+        case NamedKey.Redo { return "Redo" }
+        case NamedKey.Undo { return "Undo" }
+        case NamedKey.Accept { return "Accept" }
+        case NamedKey.Again { return "Again" }
+        case NamedKey.Attn { return "Attn" }
+        case NamedKey.Cancel { return "Cancel" }
+        case NamedKey.ContextMenu { return "ContextMenu" }
+        case NamedKey.Escape { return "Escape" }
+        case NamedKey.Execute { return "Execute" }
+        case NamedKey.Find { return "Find" }
+        case NamedKey.Help { return "Help" }
+        case NamedKey.Pause { return "Pause" }
+        case NamedKey.Play { return "Play" }
+        case NamedKey.Props { return "Props" }
+        case NamedKey.Select { return "Select" }
+        case NamedKey.ZoomIn { return "ZoomIn" }
+        case NamedKey.ZoomOut { return "ZoomOut" }
+        case NamedKey.BrightnessDown { return "BrightnessDown" }
+        case NamedKey.BrightnessUp { return "BrightnessUp" }
+        case NamedKey.Eject { return "Eject" }
+        case NamedKey.LogOff { return "LogOff" }
+        case NamedKey.Power { return "Power" }
+        case NamedKey.PowerOff { return "PowerOff" }
+        case NamedKey.PrintScreen { return "PrintScreen" }
+        case NamedKey.Hibernate { return "Hibernate" }
+        case NamedKey.Standby { return "Standby" }
+        case NamedKey.WakeUp { return "WakeUp" }
+        case NamedKey.Convert { return "Convert" }
+        case NamedKey.KanaMode { return "KanaMode" }
+        case NamedKey.NonConvert { return "NonConvert" }
+        case NamedKey.Hiragana { return "Hiragana" }
+        case NamedKey.Katakana { return "Katakana" }
+        case NamedKey.Eisu { return "Eisu" }
+        case NamedKey.Kana { return "Kana" }
+        case NamedKey.Kanji { return "Kanji" }
+        case NamedKey.MediaPlayPause { return "MediaPlayPause" }
+        case NamedKey.MediaStop { return "MediaStop" }
+        case NamedKey.MediaTrackNext { return "MediaTrackNext" }
+        case NamedKey.MediaTrackPrevious { return "MediaTrackPrevious" }
+        case NamedKey.MediaPlay { return "MediaPlay" }
+        case NamedKey.MediaPause { return "MediaPause" }
+        case NamedKey.AudioVolumeDown { return "AudioVolumeDown" }
+        case NamedKey.AudioVolumeUp { return "AudioVolumeUp" }
+        case NamedKey.AudioVolumeMute { return "AudioVolumeMute" }
+        case NamedKey.BrowserBack { return "BrowserBack" }
+        case NamedKey.BrowserFavorites { return "BrowserFavorites" }
+        case NamedKey.BrowserForward { return "BrowserForward" }
+        case NamedKey.BrowserHome { return "BrowserHome" }
+        case NamedKey.BrowserRefresh { return "BrowserRefresh" }
+        case NamedKey.BrowserSearch { return "BrowserSearch" }
+        case NamedKey.BrowserStop { return "BrowserStop" }
+        case NamedKey.LaunchMail { return "LaunchMail" }
+        case NamedKey.LaunchApplication1 { return "LaunchApplication1" }
+        case NamedKey.LaunchApplication2 { return "LaunchApplication2" }
+        case NamedKey.F1 { return "F1" }
+        case NamedKey.F2 { return "F2" }
+        case NamedKey.F3 { return "F3" }
+        case NamedKey.F4 { return "F4" }
+        case NamedKey.F5 { return "F5" }
+        case NamedKey.F6 { return "F6" }
+        case NamedKey.F7 { return "F7" }
+        case NamedKey.F8 { return "F8" }
+        case NamedKey.F9 { return "F9" }
+        case NamedKey.F10 { return "F10" }
+        case NamedKey.F11 { return "F11" }
+        case NamedKey.F12 { return "F12" }
+        case NamedKey.F13 { return "F13" }
+        case NamedKey.F14 { return "F14" }
+        case NamedKey.F15 { return "F15" }
+        case NamedKey.F16 { return "F16" }
+        case NamedKey.F17 { return "F17" }
+        case NamedKey.F18 { return "F18" }
+        case NamedKey.F19 { return "F19" }
+        case NamedKey.F20 { return "F20" }
+        case NamedKey.F21 { return "F21" }
+        case NamedKey.F22 { return "F22" }
+        case NamedKey.F23 { return "F23" }
+        case NamedKey.F24 { return "F24" }
+        case NamedKey.F25 { return "F25" }
+        case NamedKey.F26 { return "F26" }
+        case NamedKey.F27 { return "F27" }
+        case NamedKey.F28 { return "F28" }
+        case NamedKey.F29 { return "F29" }
+        case NamedKey.F30 { return "F30" }
+        case NamedKey.F31 { return "F31" }
+        case NamedKey.F32 { return "F32" }
+        case NamedKey.F33 { return "F33" }
+        case NamedKey.F34 { return "F34" }
+        case NamedKey.F35 { return "F35" }
+        default { return "Unknown" }
+    }
+}
+
+/// The location of a physical key: left or right for the doubled modifiers, numpad for the
+/// keypad, standard otherwise.
+export fn keyLocationOf(k: KeyCode) -> KeyLocation {
+    switch k {
+        case KeyCode.ShiftLeft, KeyCode.ControlLeft, KeyCode.AltLeft, KeyCode.SuperLeft { return KeyLocation.Left }
+        case KeyCode.ShiftRight, KeyCode.ControlRight, KeyCode.AltRight, KeyCode.SuperRight { return KeyLocation.Right }
+        case KeyCode.Numpad0, KeyCode.Numpad1, KeyCode.Numpad2, KeyCode.Numpad3, KeyCode.Numpad4,
+             KeyCode.Numpad5, KeyCode.Numpad6, KeyCode.Numpad7, KeyCode.Numpad8, KeyCode.Numpad9,
+             KeyCode.NumpadAdd, KeyCode.NumpadBackspace, KeyCode.NumpadClear,
+             KeyCode.NumpadClearEntry, KeyCode.NumpadComma, KeyCode.NumpadDecimal,
+             KeyCode.NumpadDivide, KeyCode.NumpadEnter, KeyCode.NumpadEqual, KeyCode.NumpadHash,
+             KeyCode.NumpadMemoryAdd, KeyCode.NumpadMemoryClear, KeyCode.NumpadMemoryRecall,
+             KeyCode.NumpadMemoryStore, KeyCode.NumpadMemorySubtract, KeyCode.NumpadMultiply,
+             KeyCode.NumpadParenLeft, KeyCode.NumpadParenRight, KeyCode.NumpadStar,
+             KeyCode.NumpadSubtract, KeyCode.NumLock { return KeyLocation.Numpad }
+        default { return KeyLocation.Standard }
+    }
+}
+
+/// The named meaning of a physical key that has no character, the same on every layout:
+/// `Some` for Enter, Tab, the arrows, the function keys, the modifiers and so on, `None` for
+/// keys whose meaning comes from the layout (letters, digits, punctuation).
+export fn namedKeyOf(k: KeyCode) -> Option<NamedKey> {
+    switch k {
+        case KeyCode.AltLeft, KeyCode.AltRight { return Option.Some(NamedKey.Alt) }
+        case KeyCode.ControlLeft, KeyCode.ControlRight { return Option.Some(NamedKey.Control) }
+        case KeyCode.ShiftLeft, KeyCode.ShiftRight { return Option.Some(NamedKey.Shift) }
+        case KeyCode.SuperLeft, KeyCode.SuperRight { return Option.Some(NamedKey.Super) }
+        case KeyCode.Meta { return Option.Some(NamedKey.Meta) }
+        case KeyCode.Hyper { return Option.Some(NamedKey.Hyper) }
+        case KeyCode.CapsLock { return Option.Some(NamedKey.CapsLock) }
+        case KeyCode.NumLock { return Option.Some(NamedKey.NumLock) }
+        case KeyCode.ScrollLock { return Option.Some(NamedKey.ScrollLock) }
+        case KeyCode.Fn { return Option.Some(NamedKey.Fn) }
+        case KeyCode.FnLock { return Option.Some(NamedKey.FnLock) }
+        case KeyCode.Enter, KeyCode.NumpadEnter { return Option.Some(NamedKey.Enter) }
+        case KeyCode.Tab { return Option.Some(NamedKey.Tab) }
+        case KeyCode.Space { return Option.Some(NamedKey.Space) }
+        case KeyCode.Backspace, KeyCode.NumpadBackspace { return Option.Some(NamedKey.Backspace) }
+        case KeyCode.Escape { return Option.Some(NamedKey.Escape) }
+        case KeyCode.ContextMenu { return Option.Some(NamedKey.ContextMenu) }
+        case KeyCode.Delete { return Option.Some(NamedKey.Delete) }
+        case KeyCode.End { return Option.Some(NamedKey.End) }
+        case KeyCode.Help { return Option.Some(NamedKey.Help) }
+        case KeyCode.Home { return Option.Some(NamedKey.Home) }
+        case KeyCode.Insert { return Option.Some(NamedKey.Insert) }
+        case KeyCode.PageDown { return Option.Some(NamedKey.PageDown) }
+        case KeyCode.PageUp { return Option.Some(NamedKey.PageUp) }
+        case KeyCode.ArrowDown { return Option.Some(NamedKey.ArrowDown) }
+        case KeyCode.ArrowLeft { return Option.Some(NamedKey.ArrowLeft) }
+        case KeyCode.ArrowRight { return Option.Some(NamedKey.ArrowRight) }
+        case KeyCode.ArrowUp { return Option.Some(NamedKey.ArrowUp) }
+        case KeyCode.NumpadClear { return Option.Some(NamedKey.Clear) }
+        case KeyCode.PrintScreen { return Option.Some(NamedKey.PrintScreen) }
+        case KeyCode.Pause { return Option.Some(NamedKey.Pause) }
+        case KeyCode.Convert { return Option.Some(NamedKey.Convert) }
+        case KeyCode.NonConvert { return Option.Some(NamedKey.NonConvert) }
+        case KeyCode.KanaMode { return Option.Some(NamedKey.KanaMode) }
+        case KeyCode.Hiragana { return Option.Some(NamedKey.Hiragana) }
+        case KeyCode.Katakana { return Option.Some(NamedKey.Katakana) }
+        case KeyCode.Lang1 { return Option.Some(NamedKey.Kana) }
+        case KeyCode.Lang2 { return Option.Some(NamedKey.Eisu) }
+        case KeyCode.BrowserBack { return Option.Some(NamedKey.BrowserBack) }
+        case KeyCode.BrowserFavorites { return Option.Some(NamedKey.BrowserFavorites) }
+        case KeyCode.BrowserForward { return Option.Some(NamedKey.BrowserForward) }
+        case KeyCode.BrowserHome { return Option.Some(NamedKey.BrowserHome) }
+        case KeyCode.BrowserRefresh { return Option.Some(NamedKey.BrowserRefresh) }
+        case KeyCode.BrowserSearch { return Option.Some(NamedKey.BrowserSearch) }
+        case KeyCode.BrowserStop { return Option.Some(NamedKey.BrowserStop) }
+        case KeyCode.Eject { return Option.Some(NamedKey.Eject) }
+        case KeyCode.LaunchApp1 { return Option.Some(NamedKey.LaunchApplication1) }
+        case KeyCode.LaunchApp2 { return Option.Some(NamedKey.LaunchApplication2) }
+        case KeyCode.LaunchMail { return Option.Some(NamedKey.LaunchMail) }
+        case KeyCode.MediaPlayPause { return Option.Some(NamedKey.MediaPlayPause) }
+        case KeyCode.MediaStop { return Option.Some(NamedKey.MediaStop) }
+        case KeyCode.MediaTrackNext { return Option.Some(NamedKey.MediaTrackNext) }
+        case KeyCode.MediaTrackPrevious { return Option.Some(NamedKey.MediaTrackPrevious) }
+        case KeyCode.Power { return Option.Some(NamedKey.Power) }
+        case KeyCode.Sleep { return Option.Some(NamedKey.Standby) }
+        case KeyCode.WakeUp { return Option.Some(NamedKey.WakeUp) }
+        case KeyCode.AudioVolumeDown { return Option.Some(NamedKey.AudioVolumeDown) }
+        case KeyCode.AudioVolumeMute { return Option.Some(NamedKey.AudioVolumeMute) }
+        case KeyCode.AudioVolumeUp { return Option.Some(NamedKey.AudioVolumeUp) }
+        case KeyCode.Again { return Option.Some(NamedKey.Again) }
+        case KeyCode.Copy { return Option.Some(NamedKey.Copy) }
+        case KeyCode.Cut { return Option.Some(NamedKey.Cut) }
+        case KeyCode.Find { return Option.Some(NamedKey.Find) }
+        case KeyCode.Paste { return Option.Some(NamedKey.Paste) }
+        case KeyCode.Props { return Option.Some(NamedKey.Props) }
+        case KeyCode.Select { return Option.Some(NamedKey.Select) }
+        case KeyCode.Undo { return Option.Some(NamedKey.Undo) }
+        case KeyCode.F1 { return Option.Some(NamedKey.F1) }
+        case KeyCode.F2 { return Option.Some(NamedKey.F2) }
+        case KeyCode.F3 { return Option.Some(NamedKey.F3) }
+        case KeyCode.F4 { return Option.Some(NamedKey.F4) }
+        case KeyCode.F5 { return Option.Some(NamedKey.F5) }
+        case KeyCode.F6 { return Option.Some(NamedKey.F6) }
+        case KeyCode.F7 { return Option.Some(NamedKey.F7) }
+        case KeyCode.F8 { return Option.Some(NamedKey.F8) }
+        case KeyCode.F9 { return Option.Some(NamedKey.F9) }
+        case KeyCode.F10 { return Option.Some(NamedKey.F10) }
+        case KeyCode.F11 { return Option.Some(NamedKey.F11) }
+        case KeyCode.F12 { return Option.Some(NamedKey.F12) }
+        case KeyCode.F13 { return Option.Some(NamedKey.F13) }
+        case KeyCode.F14 { return Option.Some(NamedKey.F14) }
+        case KeyCode.F15 { return Option.Some(NamedKey.F15) }
+        case KeyCode.F16 { return Option.Some(NamedKey.F16) }
+        case KeyCode.F17 { return Option.Some(NamedKey.F17) }
+        case KeyCode.F18 { return Option.Some(NamedKey.F18) }
+        case KeyCode.F19 { return Option.Some(NamedKey.F19) }
+        case KeyCode.F20 { return Option.Some(NamedKey.F20) }
+        case KeyCode.F21 { return Option.Some(NamedKey.F21) }
+        case KeyCode.F22 { return Option.Some(NamedKey.F22) }
+        case KeyCode.F23 { return Option.Some(NamedKey.F23) }
+        case KeyCode.F24 { return Option.Some(NamedKey.F24) }
+        case KeyCode.F25 { return Option.Some(NamedKey.F25) }
+        case KeyCode.F26 { return Option.Some(NamedKey.F26) }
+        case KeyCode.F27 { return Option.Some(NamedKey.F27) }
+        case KeyCode.F28 { return Option.Some(NamedKey.F28) }
+        case KeyCode.F29 { return Option.Some(NamedKey.F29) }
+        case KeyCode.F30 { return Option.Some(NamedKey.F30) }
+        case KeyCode.F31 { return Option.Some(NamedKey.F31) }
+        case KeyCode.F32 { return Option.Some(NamedKey.F32) }
+        case KeyCode.F33 { return Option.Some(NamedKey.F33) }
+        case KeyCode.F34 { return Option.Some(NamedKey.F34) }
+        case KeyCode.F35 { return Option.Some(NamedKey.F35) }
+        default { return Option.None }
+    }
+}
+
+/// The modifier bit a modifier key sets (`MOD_SHIFT` for both Shift keys), 0 for other keys.
+export fn modifierBitOf(k: KeyCode) -> u32 {
+    switch k {
+        case KeyCode.ShiftLeft, KeyCode.ShiftRight { return MOD_SHIFT }
+        case KeyCode.ControlLeft, KeyCode.ControlRight { return MOD_CONTROL }
+        case KeyCode.AltLeft, KeyCode.AltRight { return MOD_ALT }
+        case KeyCode.SuperLeft, KeyCode.SuperRight { return MOD_SUPER }
+        default { return 0 }
+    }
+}
+
+/// The `MODKEY_*` side bit of a modifier key, 0 for other keys.
+export fn modifierSideOf(k: KeyCode) -> u32 {
+    switch k {
+        case KeyCode.ShiftLeft { return MODKEY_LSHIFT }
+        case KeyCode.ShiftRight { return MODKEY_RSHIFT }
+        case KeyCode.ControlLeft { return MODKEY_LCONTROL }
+        case KeyCode.ControlRight { return MODKEY_RCONTROL }
+        case KeyCode.AltLeft { return MODKEY_LALT }
+        case KeyCode.AltRight { return MODKEY_RALT }
+        case KeyCode.SuperLeft { return MODKEY_LSUPER }
+        case KeyCode.SuperRight { return MODKEY_RSUPER }
+        default { return 0 }
+    }
+}
+
+/// The text a key produces on a US layout without a modifier, "" when it produces none. A
+/// backend falls back on it when the platform gives no character.
+export fn usLayoutText(k: KeyCode, shift: bool) -> str {
+    switch k {
+        case KeyCode.KeyA { return shift ? "A" : "a" }
+        case KeyCode.KeyB { return shift ? "B" : "b" }
+        case KeyCode.KeyC { return shift ? "C" : "c" }
+        case KeyCode.KeyD { return shift ? "D" : "d" }
+        case KeyCode.KeyE { return shift ? "E" : "e" }
+        case KeyCode.KeyF { return shift ? "F" : "f" }
+        case KeyCode.KeyG { return shift ? "G" : "g" }
+        case KeyCode.KeyH { return shift ? "H" : "h" }
+        case KeyCode.KeyI { return shift ? "I" : "i" }
+        case KeyCode.KeyJ { return shift ? "J" : "j" }
+        case KeyCode.KeyK { return shift ? "K" : "k" }
+        case KeyCode.KeyL { return shift ? "L" : "l" }
+        case KeyCode.KeyM { return shift ? "M" : "m" }
+        case KeyCode.KeyN { return shift ? "N" : "n" }
+        case KeyCode.KeyO { return shift ? "O" : "o" }
+        case KeyCode.KeyP { return shift ? "P" : "p" }
+        case KeyCode.KeyQ { return shift ? "Q" : "q" }
+        case KeyCode.KeyR { return shift ? "R" : "r" }
+        case KeyCode.KeyS { return shift ? "S" : "s" }
+        case KeyCode.KeyT { return shift ? "T" : "t" }
+        case KeyCode.KeyU { return shift ? "U" : "u" }
+        case KeyCode.KeyV { return shift ? "V" : "v" }
+        case KeyCode.KeyW { return shift ? "W" : "w" }
+        case KeyCode.KeyX { return shift ? "X" : "x" }
+        case KeyCode.KeyY { return shift ? "Y" : "y" }
+        case KeyCode.KeyZ { return shift ? "Z" : "z" }
+        case KeyCode.Digit0 { return shift ? ")" : "0" }
+        case KeyCode.Digit1 { return shift ? "!" : "1" }
+        case KeyCode.Digit2 { return shift ? "@" : "2" }
+        case KeyCode.Digit3 { return shift ? "#" : "3" }
+        case KeyCode.Digit4 { return shift ? "$" : "4" }
+        case KeyCode.Digit5 { return shift ? "%" : "5" }
+        case KeyCode.Digit6 { return shift ? "^" : "6" }
+        case KeyCode.Digit7 { return shift ? "&" : "7" }
+        case KeyCode.Digit8 { return shift ? "*" : "8" }
+        case KeyCode.Digit9 { return shift ? "(" : "9" }
+        case KeyCode.Backquote { return shift ? "~" : "`" }
+        case KeyCode.Minus { return shift ? "_" : "-" }
+        case KeyCode.Equal { return shift ? "+" : "=" }
+        case KeyCode.BracketLeft { return shift ? "{" : "[" }
+        case KeyCode.BracketRight { return shift ? "}" : "]" }
+        case KeyCode.Backslash { return shift ? "|" : "\\" }
+        case KeyCode.Semicolon { return shift ? ":" : ";" }
+        case KeyCode.Quote { return shift ? "\"" : "'" }
+        case KeyCode.Comma { return shift ? "<" : "," }
+        case KeyCode.Period { return shift ? ">" : "." }
+        case KeyCode.Slash { return shift ? "?" : "/" }
+        case KeyCode.Space { return " " }
+        case KeyCode.Numpad0 { return "0" }
+        case KeyCode.Numpad1 { return "1" }
+        case KeyCode.Numpad2 { return "2" }
+        case KeyCode.Numpad3 { return "3" }
+        case KeyCode.Numpad4 { return "4" }
+        case KeyCode.Numpad5 { return "5" }
+        case KeyCode.Numpad6 { return "6" }
+        case KeyCode.Numpad7 { return "7" }
+        case KeyCode.Numpad8 { return "8" }
+        case KeyCode.Numpad9 { return "9" }
+        case KeyCode.NumpadAdd { return "+" }
+        case KeyCode.NumpadSubtract { return "-" }
+        case KeyCode.NumpadMultiply, KeyCode.NumpadStar { return "*" }
+        case KeyCode.NumpadDivide { return "/" }
+        case KeyCode.NumpadDecimal { return "." }
+        case KeyCode.NumpadComma { return "," }
+        case KeyCode.NumpadEqual { return "=" }
+        default { return "" }
+    }
+}

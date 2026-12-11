@@ -1,0 +1,146 @@
+// macOS virtual key codes (`NSEvent.keyCode`, the kVK_* constants of Carbon's Events.h) to
+// `KeyCode`. Pure table: no OS call, so it builds and is tested on every host. The mapping
+// follows winit's macOS backend (kVK_ANSI_KeypadClear is NumLock, kVK_Help is Insert).
+
+from "../../keyboard" import KeyCode, PhysicalKey
+
+export fn macosKeyCodeToKey(code: u16) -> PhysicalKey {
+    switch code as i32 {
+        case 0x00 { return PhysicalKey.Code(KeyCode.KeyA) }
+        case 0x01 { return PhysicalKey.Code(KeyCode.KeyS) }
+        case 0x02 { return PhysicalKey.Code(KeyCode.KeyD) }
+        case 0x03 { return PhysicalKey.Code(KeyCode.KeyF) }
+        case 0x04 { return PhysicalKey.Code(KeyCode.KeyH) }
+        case 0x05 { return PhysicalKey.Code(KeyCode.KeyG) }
+        case 0x06 { return PhysicalKey.Code(KeyCode.KeyZ) }
+        case 0x07 { return PhysicalKey.Code(KeyCode.KeyX) }
+        case 0x08 { return PhysicalKey.Code(KeyCode.KeyC) }
+        case 0x09 { return PhysicalKey.Code(KeyCode.KeyV) }
+        case 0x0A { return PhysicalKey.Code(KeyCode.IntlBackslash) }
+        case 0x0B { return PhysicalKey.Code(KeyCode.KeyB) }
+        case 0x0C { return PhysicalKey.Code(KeyCode.KeyQ) }
+        case 0x0D { return PhysicalKey.Code(KeyCode.KeyW) }
+        case 0x0E { return PhysicalKey.Code(KeyCode.KeyE) }
+        case 0x0F { return PhysicalKey.Code(KeyCode.KeyR) }
+        case 0x10 { return PhysicalKey.Code(KeyCode.KeyY) }
+        case 0x11 { return PhysicalKey.Code(KeyCode.KeyT) }
+        case 0x12 { return PhysicalKey.Code(KeyCode.Digit1) }
+        case 0x13 { return PhysicalKey.Code(KeyCode.Digit2) }
+        case 0x14 { return PhysicalKey.Code(KeyCode.Digit3) }
+        case 0x15 { return PhysicalKey.Code(KeyCode.Digit4) }
+        case 0x16 { return PhysicalKey.Code(KeyCode.Digit6) }
+        case 0x17 { return PhysicalKey.Code(KeyCode.Digit5) }
+        case 0x18 { return PhysicalKey.Code(KeyCode.Equal) }
+        case 0x19 { return PhysicalKey.Code(KeyCode.Digit9) }
+        case 0x1A { return PhysicalKey.Code(KeyCode.Digit7) }
+        case 0x1B { return PhysicalKey.Code(KeyCode.Minus) }
+        case 0x1C { return PhysicalKey.Code(KeyCode.Digit8) }
+        case 0x1D { return PhysicalKey.Code(KeyCode.Digit0) }
+        case 0x1E { return PhysicalKey.Code(KeyCode.BracketRight) }
+        case 0x1F { return PhysicalKey.Code(KeyCode.KeyO) }
+        case 0x20 { return PhysicalKey.Code(KeyCode.KeyU) }
+        case 0x21 { return PhysicalKey.Code(KeyCode.BracketLeft) }
+        case 0x22 { return PhysicalKey.Code(KeyCode.KeyI) }
+        case 0x23 { return PhysicalKey.Code(KeyCode.KeyP) }
+        case 0x24 { return PhysicalKey.Code(KeyCode.Enter) }
+        case 0x25 { return PhysicalKey.Code(KeyCode.KeyL) }
+        case 0x26 { return PhysicalKey.Code(KeyCode.KeyJ) }
+        case 0x27 { return PhysicalKey.Code(KeyCode.Quote) }
+        case 0x28 { return PhysicalKey.Code(KeyCode.KeyK) }
+        case 0x29 { return PhysicalKey.Code(KeyCode.Semicolon) }
+        case 0x2A { return PhysicalKey.Code(KeyCode.Backslash) }
+        case 0x2B { return PhysicalKey.Code(KeyCode.Comma) }
+        case 0x2C { return PhysicalKey.Code(KeyCode.Slash) }
+        case 0x2D { return PhysicalKey.Code(KeyCode.KeyN) }
+        case 0x2E { return PhysicalKey.Code(KeyCode.KeyM) }
+        case 0x2F { return PhysicalKey.Code(KeyCode.Period) }
+        case 0x30 { return PhysicalKey.Code(KeyCode.Tab) }
+        case 0x31 { return PhysicalKey.Code(KeyCode.Space) }
+        case 0x32 { return PhysicalKey.Code(KeyCode.Backquote) }
+        case 0x33 { return PhysicalKey.Code(KeyCode.Backspace) }
+        case 0x34 { return PhysicalKey.Code(KeyCode.NumpadEnter) }
+        case 0x35 { return PhysicalKey.Code(KeyCode.Escape) }
+        case 0x36 { return PhysicalKey.Code(KeyCode.SuperRight) }
+        case 0x37 { return PhysicalKey.Code(KeyCode.SuperLeft) }
+        case 0x38 { return PhysicalKey.Code(KeyCode.ShiftLeft) }
+        case 0x39 { return PhysicalKey.Code(KeyCode.CapsLock) }
+        case 0x3A { return PhysicalKey.Code(KeyCode.AltLeft) }
+        case 0x3B { return PhysicalKey.Code(KeyCode.ControlLeft) }
+        case 0x3C { return PhysicalKey.Code(KeyCode.ShiftRight) }
+        case 0x3D { return PhysicalKey.Code(KeyCode.AltRight) }
+        case 0x3E { return PhysicalKey.Code(KeyCode.ControlRight) }
+        case 0x3F { return PhysicalKey.Code(KeyCode.Fn) }
+        case 0x40 { return PhysicalKey.Code(KeyCode.F17) }
+        case 0x41 { return PhysicalKey.Code(KeyCode.NumpadDecimal) }
+        case 0x43 { return PhysicalKey.Code(KeyCode.NumpadMultiply) }
+        case 0x45 { return PhysicalKey.Code(KeyCode.NumpadAdd) }
+        case 0x47 { return PhysicalKey.Code(KeyCode.NumLock) }
+        case 0x48 { return PhysicalKey.Code(KeyCode.AudioVolumeUp) }
+        case 0x49 { return PhysicalKey.Code(KeyCode.AudioVolumeDown) }
+        case 0x4A { return PhysicalKey.Code(KeyCode.AudioVolumeMute) }
+        case 0x4B { return PhysicalKey.Code(KeyCode.NumpadDivide) }
+        case 0x4C { return PhysicalKey.Code(KeyCode.NumpadEnter) }
+        case 0x4E { return PhysicalKey.Code(KeyCode.NumpadSubtract) }
+        case 0x4F { return PhysicalKey.Code(KeyCode.F18) }
+        case 0x50 { return PhysicalKey.Code(KeyCode.F19) }
+        case 0x51 { return PhysicalKey.Code(KeyCode.NumpadEqual) }
+        case 0x52 { return PhysicalKey.Code(KeyCode.Numpad0) }
+        case 0x53 { return PhysicalKey.Code(KeyCode.Numpad1) }
+        case 0x54 { return PhysicalKey.Code(KeyCode.Numpad2) }
+        case 0x55 { return PhysicalKey.Code(KeyCode.Numpad3) }
+        case 0x56 { return PhysicalKey.Code(KeyCode.Numpad4) }
+        case 0x57 { return PhysicalKey.Code(KeyCode.Numpad5) }
+        case 0x58 { return PhysicalKey.Code(KeyCode.Numpad6) }
+        case 0x59 { return PhysicalKey.Code(KeyCode.Numpad7) }
+        case 0x5A { return PhysicalKey.Code(KeyCode.F20) }
+        case 0x5B { return PhysicalKey.Code(KeyCode.Numpad8) }
+        case 0x5C { return PhysicalKey.Code(KeyCode.Numpad9) }
+        case 0x5D { return PhysicalKey.Code(KeyCode.IntlYen) }
+        case 0x5E { return PhysicalKey.Code(KeyCode.IntlRo) }
+        case 0x5F { return PhysicalKey.Code(KeyCode.NumpadComma) }
+        case 0x60 { return PhysicalKey.Code(KeyCode.F5) }
+        case 0x61 { return PhysicalKey.Code(KeyCode.F6) }
+        case 0x62 { return PhysicalKey.Code(KeyCode.F7) }
+        case 0x63 { return PhysicalKey.Code(KeyCode.F3) }
+        case 0x64 { return PhysicalKey.Code(KeyCode.F8) }
+        case 0x65 { return PhysicalKey.Code(KeyCode.F9) }
+        case 0x66 { return PhysicalKey.Code(KeyCode.Lang2) }
+        case 0x67 { return PhysicalKey.Code(KeyCode.F11) }
+        case 0x68 { return PhysicalKey.Code(KeyCode.Lang1) }
+        case 0x69 { return PhysicalKey.Code(KeyCode.F13) }
+        case 0x6A { return PhysicalKey.Code(KeyCode.F16) }
+        case 0x6B { return PhysicalKey.Code(KeyCode.F14) }
+        case 0x6D { return PhysicalKey.Code(KeyCode.F10) }
+        case 0x6E { return PhysicalKey.Code(KeyCode.ContextMenu) }
+        case 0x6F { return PhysicalKey.Code(KeyCode.F12) }
+        case 0x71 { return PhysicalKey.Code(KeyCode.F15) }
+        case 0x72 { return PhysicalKey.Code(KeyCode.Insert) }
+        case 0x73 { return PhysicalKey.Code(KeyCode.Home) }
+        case 0x74 { return PhysicalKey.Code(KeyCode.PageUp) }
+        case 0x75 { return PhysicalKey.Code(KeyCode.Delete) }
+        case 0x76 { return PhysicalKey.Code(KeyCode.F4) }
+        case 0x77 { return PhysicalKey.Code(KeyCode.End) }
+        case 0x78 { return PhysicalKey.Code(KeyCode.F2) }
+        case 0x79 { return PhysicalKey.Code(KeyCode.PageDown) }
+        case 0x7A { return PhysicalKey.Code(KeyCode.F1) }
+        case 0x7B { return PhysicalKey.Code(KeyCode.ArrowLeft) }
+        case 0x7C { return PhysicalKey.Code(KeyCode.ArrowRight) }
+        case 0x7D { return PhysicalKey.Code(KeyCode.ArrowDown) }
+        case 0x7E { return PhysicalKey.Code(KeyCode.ArrowUp) }
+        default { return PhysicalKey.Unidentified(code as u32) }
+    }
+}
+
+/// The macOS key code of a `KeyCode`, the reverse of `macosKeyCodeToKey`; 0xFFFF when the key
+/// has none.
+export fn macosKeyCodeOf(k: KeyCode) -> u16 {
+    for c in 0..0x80 {
+        switch macosKeyCodeToKey(c as u16) {
+            case PhysicalKey.Code(m) {
+                if m == k { return c as u16 }
+            }
+            default { }
+        }
+    }
+    return 0xFFFF
+}

@@ -1,0 +1,282 @@
+// The platform-neutral part of the event loop: the window registry, event dispatch to the
+// application handler, and the text arena that backs the `str` payloads of events.
+//
+// Backends call the `core*` functions from their native callbacks. A callback can arrive while
+// the handler is already running (a window method the handler calls may make the platform
+// send an event at once); such an event is queued and delivered when the running callback
+// returns, so the handler is never entered twice.
+
+from "std" import Vec, String, Option
+from "event" import WindowEvent, DeviceEvent, DeviceId, StartCause
+from "window" import WindowId, OsError
+from "event_loop" import ApplicationHandler, ActiveEventLoop, ControlFlow
+import "platform" as platform
+
+struct WinEntry {
+    id: u64
+    redraw: bool
+    alive: bool
+}
+
+define Q_WINDOW = 0
+define Q_DEVICE = 1
+
+struct Queued {
+    kind: i32
+    id: u64
+    wev: WindowEvent
+    dev: DeviceEvent
+}
+
+export class LoopState {
+    handler: *ApplicationHandler
+    active: *ActiveEventLoop
+    initialized: bool
+    running: bool
+    exitRequested: bool
+    depth: i32
+    controlFlow: ControlFlow
+    /// No `newEvents` has been sent yet in this loop iteration.
+    pendingStart: bool
+    /// The loop iteration began by waking from a wait (not from Poll or Init).
+    startIsInit: bool
+    windows: Vec<WinEntry>
+    queue: Vec<Queued>
+    arena: Vec<String>
+    nextId: u64
+    errorCode: i64
+    errorMessage: String
+    /// Set by `EventLoopProxy.wakeUp` from any thread.
+    proxyWake: u32
+}
+
+global gState: *LoopState = nil
+
+/// The one loop state of the process.
+export fn coreState() -> *LoopState {
+    if gState == nil {
+        gState = new LoopState()
+        gState.nextId = 1
+        gState.controlFlow = ControlFlow.Wait
+    }
+    return gState
+}
+
+/// Copies `n` bytes at `p` into storage that lives until the end of the current loop
+/// iteration and returns a view of them. Backends use it for event text.
+export fn coreIntern(p: *u8, n: usize) -> str {
+    local s = coreState()
+    local b = String()
+    b.reserve(n + 1)
+    for i in 0..n { b.push(p[i]) }
+    s.arena.push(b)
+    return s.arena.last().asStr()
+}
+
+/// `coreIntern` of a `str`.
+export fn coreInternStr(t: str) -> str {
+    return coreIntern(t.ptr, t.len)
+}
+
+/// Records the error that a failed `pwCreate` reports.
+export fn coreSetError(code: i64, message: str) {
+    local s = coreState()
+    s.errorCode = code
+    s.errorMessage = String(message)
+}
+
+/// The last error recorded with `coreSetError`.
+export fn coreLastError() -> OsError {
+    local s = coreState()
+    return OsError { code: s.errorCode, message: s.errorMessage.asStr() }
+}
+
+/// True after `ActiveEventLoop.exit`.
+export fn coreExitRequested() -> bool {
+    return coreState().exitRequested
+}
+
+fn findEntry(s: *LoopState, id: u64) -> *WinEntry {
+    for i in 0..s.windows.length() {
+        local e = s.windows.get(i)
+        if e.id == id { return e }
+    }
+    return nil
+}
+
+/// Registers a new window id and returns it.
+export fn coreAddWindow() -> u64 {
+    local s = coreState()
+    local id = s.nextId
+    s.nextId += 1
+    s.windows.push(WinEntry { id: id, redraw: false, alive: true })
+    return id
+}
+
+/// Forgets a window whose creation failed.
+export fn coreRemoveWindow(id: u64) {
+    local s = coreState()
+    for i in 0..s.windows.length() {
+        if s.windows.get(i).id == id {
+            s.windows.remove(i)
+            return
+        }
+    }
+}
+
+/// True while the window `id` exists.
+export fn coreWindowAlive(id: u64) -> bool {
+    local e = findEntry(coreState(), id)
+    return e != nil && e.alive
+}
+
+/// The number of open windows.
+export fn coreOpenWindowCount() -> usize {
+    local s = coreState()
+    local n: usize = 0
+    for i in 0..s.windows.length() {
+        if s.windows.get(i).alive { n += 1 }
+    }
+    return n
+}
+
+/// Marks the window `id` for a `RedrawRequested` in this loop iteration.
+export fn coreRequestRedraw(id: u64) {
+    local e = findEntry(coreState(), id)
+    if e != nil && e.alive { e.redraw = true }
+}
+
+/// True when some window waits for a `RedrawRequested`.
+export fn coreRedrawPending() -> bool {
+    local s = coreState()
+    for i in 0..s.windows.length() {
+        local e = s.windows.get(i)
+        if e.alive && e.redraw { return true }
+    }
+    return false
+}
+
+/// The window `id` was destroyed: sends `Destroyed` and forgets it.
+export fn coreWindowClosed(id: u64) {
+    local s = coreState()
+    local e = findEntry(s, id)
+    if e == nil || !e.alive { return }
+    e.alive = false
+    e.redraw = false
+    local ev = WindowEvent.Destroyed
+    coreWindowEvent(id, &ev)
+}
+
+/// Why the current iteration started, judged now.
+fn currentCause(s: *LoopState) -> StartCause {
+    if s.startIsInit { return StartCause.Init }
+    switch s.controlFlow {
+        case ControlFlow.Poll { return StartCause.Poll }
+        case ControlFlow.Wait { return StartCause.WaitCancelled }
+        case ControlFlow.WaitUntil(d) {
+            if platform.platformNowNanos() >= d { return StartCause.ResumeTimeReached(d) }
+            return StartCause.WaitCancelled
+        }
+    }
+}
+
+/// Sends `newEvents` once per iteration, before the first other callback.
+export fn coreBeginIteration() {
+    local s = coreState()
+    if !s.pendingStart || s.handler == nil { return }
+    s.pendingStart = false
+    local cause = currentCause(s)
+    s.startIsInit = false
+    s.handler.newEvents(s.active, cause)
+}
+
+fn drainQueue(s: *LoopState) {
+    while s.queue.length() > 0 {
+        local q = s.queue.remove(0)
+        if q.kind == Q_WINDOW {
+            s.handler.windowEvent(s.active, WindowId { id: q.id }, &q.wev)
+        } else {
+            s.handler.deviceEvent(s.active, DeviceId { id: q.id }, &q.dev)
+        }
+    }
+}
+
+/// Enters the handler: returns false when it is already running (the caller must queue).
+export fn coreEnter() -> bool {
+    local s = coreState()
+    if s.handler == nil { return false }
+    if s.depth > 0 { return false }
+    s.depth = 1
+    coreBeginIteration()
+    return true
+}
+
+/// Leaves the handler after delivering what was queued meanwhile.
+export fn coreLeave() {
+    local s = coreState()
+    drainQueue(s)
+    s.depth = 0
+}
+
+/// Delivers a window event to the handler.
+export fn coreWindowEvent(id: u64, ev: *WindowEvent) {
+    local s = coreState()
+    if s.handler == nil { return }
+    if s.depth > 0 {
+        s.queue.push(Queued { kind: Q_WINDOW, id: id, wev: *ev, dev: DeviceEvent.Added })
+        return
+    }
+    coreEnter()
+    s.handler.windowEvent(s.active, WindowId { id: id }, ev)
+    coreLeave()
+}
+
+/// Delivers a device event to the handler.
+export fn coreDeviceEvent(device: u64, ev: *DeviceEvent) {
+    local s = coreState()
+    if s.handler == nil { return }
+    if s.depth > 0 {
+        s.queue.push(Queued { kind: Q_DEVICE, id: device, wev: WindowEvent.RedrawRequested, dev: *ev })
+        return
+    }
+    coreEnter()
+    s.handler.deviceEvent(s.active, DeviceId { id: device }, ev)
+    coreLeave()
+}
+
+/// Sends `RedrawRequested` to the window `id` now when it asked for one (or when `force`),
+/// and clears its request. Backends call it where the platform wants a frame at once (macOS
+/// live resize). Returns true when the event was sent.
+export fn coreRedrawNow(id: u64, force: bool) -> bool {
+    local s = coreState()
+    local e = findEntry(s, id)
+    if e == nil || !e.alive || s.handler == nil || s.depth > 0 { return false }
+    if !e.redraw && !force { return false }
+    e.redraw = false
+    local ev = WindowEvent.RedrawRequested
+    coreWindowEvent(id, &ev)
+    return true
+}
+
+/// Sends the pending `RedrawRequested` events (one per window).
+export fn coreDeliverRedraws() {
+    local s = coreState()
+    local i: usize = 0
+    while i < s.windows.length() {
+        local e = s.windows.get(i)
+        local id = e.id
+        if e.alive && e.redraw {
+            e.redraw = false
+            local ev = WindowEvent.RedrawRequested
+            coreWindowEvent(id, &ev)
+        }
+        i += 1
+    }
+}
+
+/// Frees the event text of the iteration that ended.
+export fn coreEndIteration() {
+    local s = coreState()
+    s.arena.clear()
+    s.pendingStart = true
+}

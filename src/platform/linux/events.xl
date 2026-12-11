@@ -1,0 +1,377 @@
+// Translation of one X11 event (an XEvent buffer) into xl-window events. Called by the pump in
+// index.xl. Every value that goes to the core is copied out of the buffer first; text goes
+// through `coreIntern`, which the core owns for the rest of the loop iteration.
+
+from "std" import Option
+from "../../dpi" import PhysicalSize, PhysicalPosition, PhysicalPositionF64
+from "../../event" import WindowEvent, DeviceId, KeyEvent, ElementState, MouseButton, MouseScrollDelta, TouchPhase
+from "../../keyboard" import PhysicalKey, KeyCode, Key, NamedKey, KeyLocation, Modifiers, modifiersState,
+    modifierBitOf, modifierSideOf, keyLocationOf, MOD_SHIFT, MOD_CONTROL, MOD_ALT, MOD_SUPER,
+    MODKEY_LSHIFT, MODKEY_RSHIFT, MODKEY_LCONTROL, MODKEY_RCONTROL, MODKEY_LALT, MODKEY_RALT,
+    MODKEY_LSUPER, MODKEY_RSUPER
+from "../keymap/linux" import linuxEvdevToKey, x11KeysymToNamed, x11DeadKeyCodePoint
+from "../../core" import coreWindowEvent, coreRequestRedraw, coreWindowClosed, coreIntern
+from "xlib" import evType, evI32, evU32, evU64, evPutU64, X_KEY_PRESS, X_KEY_RELEASE, X_BUTTON_PRESS,
+    X_BUTTON_RELEASE, X_MOTION_NOTIFY, X_ENTER_NOTIFY, X_LEAVE_NOTIFY, X_FOCUS_IN, X_FOCUS_OUT,
+    X_EXPOSE, X_VISIBILITY_NOTIFY, X_DESTROY_NOTIFY, X_CONFIGURE_NOTIFY, X_PROPERTY_NOTIFY,
+    X_CLIENT_MESSAGE, X_SHIFT_MASK, X_CONTROL_MASK, X_MOD1_MASK, X_MOD4_MASK, X_NOTIFY_NORMAL,
+    X_NOTIFY_INFERIOR, X_VISIBILITY_FULLY_OBSCURED, MASK_SUBSTRUCTURE_NOTIFY,
+    MASK_SUBSTRUCTURE_REDIRECT, XFlush, XSendEvent, XTranslateCoordinates, XSetICFocus,
+    XUnsetICFocus, Xutf8LookupString, XLookupString, EV_SIZE
+from "state" import X11State, XWin, xs, winOf, propLongs, MASK_ROOT_REQUESTS
+
+fn emitWin(id: u64, ev: WindowEvent) {
+    local v = ev
+    coreWindowEvent(id, &v)
+}
+
+fn xStateToMods(state: u32) -> u32 {
+    local bits: u32 = 0
+    if (state & X_SHIFT_MASK) != 0 { bits |= MOD_SHIFT }
+    if (state & X_CONTROL_MASK) != 0 { bits |= MOD_CONTROL }
+    if (state & X_MOD1_MASK) != 0 { bits |= MOD_ALT }
+    if (state & X_MOD4_MASK) != 0 { bits |= MOD_SUPER }
+    return bits
+}
+
+/// The MODKEY_* side bits of the modifier family `bit` (MOD_SHIFT, ...).
+fn modFamilySides(bit: u32) -> u32 {
+    if bit == MOD_SHIFT { return MODKEY_LSHIFT | MODKEY_RSHIFT }
+    if bit == MOD_CONTROL { return MODKEY_LCONTROL | MODKEY_RCONTROL }
+    if bit == MOD_ALT { return MODKEY_LALT | MODKEY_RALT }
+    if bit == MOD_SUPER { return MODKEY_LSUPER | MODKEY_RSUPER }
+    return 0
+}
+
+/// Forgets the keys held down (the focus left the window, so the releases are not seen).
+fn clearKeys(s: *X11State) {
+    local i: usize = 0
+    while i < 256 {
+        s.keyDown[i] = 0
+        i += 1
+    }
+    s.sidesDown = 0
+}
+
+/// Sends ModifiersChanged to `id` when the modifiers or the held modifier keys changed.
+fn sendModifiers(s: *X11State, id: u64, bits: u32) {
+    if bits == s.lastMods && s.sidesDown == s.lastPressed { return }
+    s.lastMods = bits
+    s.lastPressed = s.sidesDown
+    emitWin(id, WindowEvent.ModifiersChanged(Modifiers { state: modifiersState(bits), pressed: s.sidesDown }))
+}
+
+fn keyEvent(e: *u8, pressed: bool) {
+    local s = xs()
+    local x = winOf(evU64(e, 32))
+    if x == nil { return }
+    local keycode = evU32(e, 84)
+    local state = evU32(e, 80)
+
+    // The physical key. X keycodes are evdev codes + 8.
+    local pk: PhysicalKey = PhysicalKey.Unidentified(keycode)
+    if keycode >= 8 { pk = linuxEvdevToKey(keycode - 8) }
+    local side: u32 = 0
+    local bit: u32 = 0
+    local loc = KeyLocation.Standard
+    switch pk {
+        case PhysicalKey.Code(c) {
+            side = modifierSideOf(c)
+            bit = modifierBitOf(c)
+            loc = keyLocationOf(c)
+        }
+        default { }
+    }
+
+    // Held keys: a press of a key already down is a repeat (the server reports auto-repeat as
+    // presses, see XkbSetDetectableAutoRepeat in index.xl).
+    local kc = keycode as usize
+    local isRepeat = false
+    if pressed {
+        isRepeat = s.keyDown[kc] != 0
+        s.keyDown[kc] = 1
+    } else {
+        s.keyDown[kc] = 0
+    }
+
+    // Modifiers: the X state for the others; for a modifier key, its family from the held sides.
+    if side != 0 {
+        if pressed {
+            s.sidesDown = s.sidesDown | side
+        } else {
+            s.sidesDown = s.sidesDown & !side
+        }
+    }
+    local mods = xStateToMods(state)
+    if bit != 0 {
+        if (s.sidesDown & modFamilySides(bit)) != 0 {
+            mods = mods | bit
+        } else {
+            mods = mods & !bit
+        }
+    }
+    sendModifiers(s, x.id, mods)
+
+    // The keysym and, on a press, the text it types.
+    local keysym: u64 = 0
+    local buf: [u8; 64] = [0; 64]
+    local textLen: i32 = 0
+    if pressed && x.ic != nil {
+        local status: i32 = 0
+        textLen = Xutf8LookupString(x.ic, e as *void, &buf[0], 64, &keysym, &status)
+    } else {
+        textLen = XLookupString(e as *void, &buf[0], 64, &keysym, nil)
+    }
+    local textOk = pressed && textLen > 0 && textLen < 64
+    if textOk && textLen == 1 {
+        local c = buf[0]
+        // Control characters are keys, not text; Tab and Return keep their text.
+        if (c < 32 && c != 9 && c != 13) || c == 127 { textOk = false }
+    }
+    local text: str = ""
+    if textOk { text = coreIntern(&buf[0], textLen as usize) }
+
+    // The logical key: a named key, a dead key, the text, or the keysym of an ASCII key.
+    local lk: Key = Key.Unidentified(keysym as u32)
+    local named = x11KeysymToNamed(keysym as u32)
+    local dead = x11DeadKeyCodePoint(keysym as u32)
+    switch named {
+        case Option.Some(n) { lk = Key.Named(n) }
+        default {
+            if dead != 0 {
+                lk = Key.Dead(dead)
+            } else if textOk {
+                lk = Key.Character(text)
+            } else if keysym > 0 && keysym < 127 {
+                local one: [u8; 1] = [0; 1]
+                one[0] = keysym as u8
+                lk = Key.Character(coreIntern(&one[0], 1))
+            }
+        }
+    }
+
+    local st = ElementState.Released
+    if pressed { st = ElementState.Pressed }
+    local ke = KeyEvent {
+        physicalKey: pk,
+        logicalKey: lk,
+        text: text,
+        location: loc,
+        state: st,
+        repeat: isRepeat
+    }
+    emitWin(x.id, WindowEvent.KeyboardInput(DeviceId { id: 0 }, ke, false))
+}
+
+fn buttonEvent(e: *u8, pressed: bool) {
+    local x = winOf(evU64(e, 32))
+    if x == nil { return }
+    local button = evU32(e, 84)
+    if pressed {
+        x.pressRootX = evI32(e, 72)
+        x.pressRootY = evI32(e, 76)
+    }
+    // Buttons 4 to 7 are the wheel: one notch per press, no release event.
+    if button >= 4 && button <= 7 {
+        if !pressed { return }
+        local dx: f32 = 0.0
+        local dy: f32 = 0.0
+        if button == 4 { dy = 1.0 }
+        if button == 5 { dy = -1.0 }
+        if button == 6 { dx = -1.0 }
+        if button == 7 { dx = 1.0 }
+        emitWin(x.id, WindowEvent.MouseWheel(DeviceId { id: 0 }, MouseScrollDelta.LineDelta(dx, dy), TouchPhase.Moved))
+        return
+    }
+    local mb = MouseButton.Other(button as u16)
+    if button == 1 { mb = MouseButton.Left }
+    if button == 2 { mb = MouseButton.Middle }
+    if button == 3 { mb = MouseButton.Right }
+    if button == 8 { mb = MouseButton.Back }
+    if button == 9 { mb = MouseButton.Forward }
+    local st = ElementState.Released
+    if pressed { st = ElementState.Pressed }
+    emitWin(x.id, WindowEvent.MouseInput(DeviceId { id: 0 }, st, mb))
+}
+
+fn motionEvent(e: *u8) {
+    local x = winOf(evU64(e, 32))
+    if x == nil { return }
+    local p = PhysicalPositionF64 { x: evI32(e, 64) as f64, y: evI32(e, 68) as f64 }
+    emitWin(x.id, WindowEvent.CursorMoved(DeviceId { id: 0 }, p))
+}
+
+fn crossingEvent(e: *u8, entered: bool) {
+    local x = winOf(evU64(e, 32))
+    if x == nil { return }
+    // Grab crossings and crossings into a child window are not the pointer entering or leaving.
+    if evI32(e, 80) != X_NOTIFY_NORMAL { return }
+    if evI32(e, 84) == X_NOTIFY_INFERIOR { return }
+    if entered {
+        if !x.cursorInside {
+            x.cursorInside = true
+            emitWin(x.id, WindowEvent.CursorEntered(DeviceId { id: 0 }))
+        }
+    } else {
+        if x.cursorInside {
+            x.cursorInside = false
+            emitWin(x.id, WindowEvent.CursorLeft(DeviceId { id: 0 }))
+        }
+    }
+}
+
+fn focusEvent(e: *u8, gained: bool) {
+    local x = winOf(evU64(e, 32))
+    if x == nil { return }
+    // Grab changes are not focus changes.
+    local mode = evI32(e, 40)
+    if mode != X_NOTIFY_NORMAL { return }
+    if gained {
+        if !x.focused {
+            x.focused = true
+            if x.ic != nil { XSetICFocus(x.ic) }
+            emitWin(x.id, WindowEvent.Focused(true))
+        }
+    } else {
+        if x.focused {
+            x.focused = false
+            if x.ic != nil { XUnsetICFocus(x.ic) }
+            clearKeys(xs())
+            emitWin(x.id, WindowEvent.Focused(false))
+        }
+    }
+}
+
+/// Reads _NET_FRAME_EXTENTS of `x` (zero without a frame) and sends Moved when the outer position
+/// changed. The first call only records the position: the initial position is not an event.
+fn checkPosition(x: *XWin) {
+    local s = xs()
+    local rx: i32 = 0
+    local ry: i32 = 0
+    local child: u64 = 0
+    XTranslateCoordinates(s.display, x.win, s.root, 0, 0, &rx, &ry, &child)
+    local vals: [i64; 4] = [0; 4]
+    local n = propLongs(x.win, s.atomFrameExtents, &vals[0], 4)
+    x.frameL = 0
+    x.frameR = 0
+    x.frameT = 0
+    x.frameB = 0
+    if n == 4 {
+        x.frameL = vals[0] as i32
+        x.frameR = vals[1] as i32
+        x.frameT = vals[2] as i32
+        x.frameB = vals[3] as i32
+    }
+    local ox = rx - x.frameL
+    local oy = ry - x.frameT
+    if !x.outerKnown {
+        x.outerKnown = true
+        x.outerX = ox
+        x.outerY = oy
+        return
+    }
+    if ox != x.outerX || oy != x.outerY {
+        x.outerX = ox
+        x.outerY = oy
+        emitWin(x.id, WindowEvent.Moved(PhysicalPosition { x: ox, y: oy }))
+    }
+}
+
+fn configureEvent(e: *u8) {
+    local x = winOf(evU64(e, 40))
+    if x == nil { return }
+    local w = evI32(e, 56) as u32
+    local h = evI32(e, 60) as u32
+    if w != x.width || h != x.height {
+        x.width = w
+        x.height = h
+        emitWin(x.id, WindowEvent.Resized(PhysicalSize { width: w, height: h }))
+    }
+    checkPosition(x)
+}
+
+fn visibilityEvent(e: *u8) {
+    local x = winOf(evU64(e, 32))
+    if x == nil { return }
+    local occluded = evI32(e, 40) == X_VISIBILITY_FULLY_OBSCURED
+    if occluded != x.occluded {
+        x.occluded = occluded
+        emitWin(x.id, WindowEvent.Occluded(occluded))
+    }
+}
+
+fn clientEvent(e: *u8) {
+    local s = xs()
+    local msgType = evU64(e, 40)
+    local data0 = evU64(e, 56)
+    if msgType != s.atomWmProtocols { return }
+    if data0 == s.atomWmDelete {
+        local x = winOf(evU64(e, 32))
+        if x == nil { return }
+        emitWin(x.id, WindowEvent.CloseRequested)
+        return
+    }
+    if data0 == s.atomWmPing {
+        // The window manager pings the application: send the ping back to the root window.
+        local reply: [u64; 24] = [0; 24]
+        local rp = &reply[0] as *u8
+        local i: usize = 0
+        while i < EV_SIZE {
+            rp[i] = e[i]
+            i += 1
+        }
+        // The window field of the reply is the root window.
+        evPutU64(rp, 32, s.root)
+        XSendEvent(s.display, s.root, 0, MASK_ROOT_REQUESTS, &reply[0] as *void)
+        XFlush(s.display)
+    }
+}
+
+/// Destroyed by the server (not by Window.close): the window is closed for the application.
+fn destroyEvent(e: *u8) {
+    local x = winOf(evU64(e, 40))
+    if x == nil || x.dead { return }
+    x.dead = true
+    coreWindowClosed(x.id)
+}
+
+/// Translates one event of the buffer `e` (192 bytes).
+export fn handleEvent(e: *u8) {
+    local t = evType(e)
+    if t == X_KEY_PRESS {
+        keyEvent(e, true)
+    } else if t == X_KEY_RELEASE {
+        keyEvent(e, false)
+    } else if t == X_BUTTON_PRESS {
+        buttonEvent(e, true)
+    } else if t == X_BUTTON_RELEASE {
+        buttonEvent(e, false)
+    } else if t == X_MOTION_NOTIFY {
+        motionEvent(e)
+    } else if t == X_ENTER_NOTIFY {
+        crossingEvent(e, true)
+    } else if t == X_LEAVE_NOTIFY {
+        crossingEvent(e, false)
+    } else if t == X_FOCUS_IN {
+        focusEvent(e, true)
+    } else if t == X_FOCUS_OUT {
+        focusEvent(e, false)
+    } else if t == X_EXPOSE {
+        if evI32(e, 56) == 0 {
+            local x = winOf(evU64(e, 32))
+            if x != nil { coreRequestRedraw(x.id) }
+        }
+    } else if t == X_VISIBILITY_NOTIFY {
+        visibilityEvent(e)
+    } else if t == X_DESTROY_NOTIFY {
+        destroyEvent(e)
+    } else if t == X_CONFIGURE_NOTIFY {
+        configureEvent(e)
+    } else if t == X_PROPERTY_NOTIFY {
+        // _NET_FRAME_EXTENTS changes move the outer position; other properties are read on demand.
+        local x = winOf(evU64(e, 32))
+        if x != nil && evU64(e, 40) == xs().atomFrameExtents { checkPosition(x) }
+    } else if t == X_CLIENT_MESSAGE {
+        clientEvent(e)
+    }
+}

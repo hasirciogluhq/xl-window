@@ -1,0 +1,145 @@
+// The Objective-C runtime (libobjc) and the AppKit / CoreGraphics C functions the macOS
+// backend calls.
+//
+// `objc_msgSend` is not variadic-safe on arm64: each call must go through a declaration whose
+// prototype matches the method. Every `msg*` declaration below binds one prototype to the
+// `objc_msgSend` symbol with `@mangle`. A method that returns an `NSRect` (a 32-byte struct)
+// goes through `objc_msgSend_stret` on x86_64, where the struct is returned in memory; arm64
+// has no `_stret` variant and returns it in d0-d3.
+//
+// NSRect is declared flat (x, y, width, height). The nested form { NSPoint, NSSize } has the
+// same C layout, but xlc passes and returns a struct of nested float structs wrongly on arm64
+// (it is not classified as a homogeneous float aggregate); see README.md, "Compiler issues".
+
+from "std/str" import fromC
+
+@repr(c) export struct NSPoint { x: f64, y: f64 }
+@repr(c) export struct NSSize { width: f64, height: f64 }
+@repr(c) export struct NSRect { x: f64, y: f64, width: f64, height: f64 }
+@repr(c) export struct NSRange { location: u64, length: u64 }
+
+export fn nsRect(x: f64, y: f64, w: f64, h: f64) -> NSRect {
+    return NSRect { x: x, y: y, width: w, height: h }
+}
+
+// ---- runtime -----------------------------------------------------------------------------
+
+@library("objc") export declare fn objc_getClass(name: *u8) -> *void
+@library("objc") export declare fn sel_registerName(name: *u8) -> *void
+@library("objc") export declare fn objc_allocateClassPair(superclass: *void, name: *u8, extra: usize) -> *void
+@library("objc") export declare fn objc_registerClassPair(cls: *void)
+@library("objc") export declare fn class_addMethod(cls: *void, name: *void, imp: *void, types: *u8) -> bool
+@library("objc") export declare fn class_addIvar(cls: *void, name: *u8, size: usize, alignLog2: u8, types: *u8) -> bool
+@library("objc") export declare fn class_getInstanceVariable(cls: *void, name: *u8) -> *void
+@library("objc") export declare fn ivar_getOffset(ivar: *void) -> isize
+@library("objc") export declare fn object_getClass(obj: *void) -> *void
+@library("objc") export declare fn objc_getProtocol(name: *u8) -> *void
+@library("objc") export declare fn class_addProtocol(cls: *void, proto: *void) -> bool
+@library("objc") export declare fn objc_autoreleasePoolPush() -> *void
+@library("objc") export declare fn objc_autoreleasePoolPop(pool: *void)
+
+// ---- objc_msgSend, one declaration per prototype ------------------------------------------
+
+/// `-> id`, no argument.
+@library("objc") @mangle("objc_msgSend") export declare fn msg(r: *void, s: *void) -> *void
+/// `-> id`, one object (or SEL, or pointer) argument.
+@library("objc") @mangle("objc_msgSend") export declare fn msgP(r: *void, s: *void, a: *void) -> *void
+@library("objc") @mangle("objc_msgSend") export declare fn msgPP(r: *void, s: *void, a: *void, b: *void) -> *void
+@library("objc") @mangle("objc_msgSend") export declare fn msgPPP(r: *void, s: *void, a: *void, b: *void, c: *void) -> *void
+/// `-> id`, one integer (NSUInteger, NSInteger, an enum) argument.
+@library("objc") @mangle("objc_msgSend") export declare fn msgU(r: *void, s: *void, a: u64) -> *void
+@library("objc") @mangle("objc_msgSend") export declare fn msgI(r: *void, s: *void, a: i64) -> *void
+/// `initWithBytes:length:encoding:`.
+@library("objc") @mangle("objc_msgSend") export declare fn msgPUU(r: *void, s: *void, a: *void, b: u64, c: u64) -> *void
+/// `-> id`, one BOOL argument.
+@library("objc") @mangle("objc_msgSend") export declare fn msgB(r: *void, s: *void, a: bool) -> *void
+/// `-> id`, one object and one BOOL argument.
+@library("objc") @mangle("objc_msgSend") export declare fn msgPB(r: *void, s: *void, a: *void, b: bool) -> *void
+/// `-> id`, one double argument.
+@library("objc") @mangle("objc_msgSend") export declare fn msgD(r: *void, s: *void, a: f64) -> *void
+/// `-> NSUInteger`.
+@library("objc") @mangle("objc_msgSend") export declare fn msgRetU(r: *void, s: *void) -> u64
+/// `-> NSInteger`.
+@library("objc") @mangle("objc_msgSend") export declare fn msgRetI(r: *void, s: *void) -> i64
+/// `-> unsigned short` (keyCode).
+@library("objc") @mangle("objc_msgSend") export declare fn msgRetU16(r: *void, s: *void) -> u16
+/// `-> BOOL`; read as u8 because BOOL is `signed char` on x86_64.
+@library("objc") @mangle("objc_msgSend") export declare fn msgRetB(r: *void, s: *void) -> u8
+@library("objc") @mangle("objc_msgSend") export declare fn msgPRetB(r: *void, s: *void, a: *void) -> u8
+/// `-> double` (CGFloat, NSTimeInterval).
+@library("objc") @mangle("objc_msgSend") export declare fn msgRetD(r: *void, s: *void) -> f64
+/// `-> float`.
+@library("objc") @mangle("objc_msgSend") export declare fn msgRetF(r: *void, s: *void) -> f32
+/// `-> NSPoint`.
+@library("objc") @mangle("objc_msgSend") export declare fn msgRetPoint(r: *void, s: *void) -> NSPoint
+/// `convertPoint:fromView:`.
+@library("objc") @mangle("objc_msgSend") export declare fn msgPointPRetPoint(r: *void, s: *void, p: NSPoint, v: *void) -> NSPoint
+/// `setFrameTopLeftPoint:`, `setFrameOrigin:`.
+@library("objc") @mangle("objc_msgSend") export declare fn msgPoint(r: *void, s: *void, p: NSPoint) -> *void
+/// `setContentSize:`, `setContentMinSize:`, `setContentMaxSize:`.
+@library("objc") @mangle("objc_msgSend") export declare fn msgSize(r: *void, s: *void, sz: NSSize) -> *void
+/// `setFrame:display:`.
+@library("objc") @mangle("objc_msgSend") export declare fn msgRectB(r: *void, s: *void, rect: NSRect, b: bool) -> *void
+/// `addCursorRect:cursor:`.
+@library("objc") @mangle("objc_msgSend") export declare fn msgRectP(r: *void, s: *void, rect: NSRect, p: *void) -> *void
+/// `initWithFrame:`.
+@library("objc") @mangle("objc_msgSend") export declare fn msgRect(r: *void, s: *void, rect: NSRect) -> *void
+/// `initWithRect:options:owner:userInfo:` (NSTrackingArea).
+@library("objc") @mangle("objc_msgSend") export declare fn msgRectUPP(r: *void, s: *void, rect: NSRect, o: u64, a: *void, b: *void) -> *void
+/// `initWithContentRect:styleMask:backing:defer:` (NSWindow).
+@library("objc") @mangle("objc_msgSend") export declare fn msgRectUUB(r: *void, s: *void, rect: NSRect, style: u64, backing: u64, d: bool) -> *void
+/// `otherEventWithType:location:modifierFlags:timestamp:windowNumber:context:subtype:data1:data2:`.
+@library("objc") @mangle("objc_msgSend") export declare fn msgOtherEvent(r: *void, s: *void, kind: u64, loc: NSPoint, flags: u64, ts: f64, wn: i64, ctx: *void, sub: i16, d1: i64, d2: i64) -> *void
+/// `nextEventMatchingMask:untilDate:inMode:dequeue:`.
+@library("objc") @mangle("objc_msgSend") export declare fn msgNextEvent(r: *void, s: *void, mask: u64, until: *void, mode: *void, dequeue: bool) -> *void
+
+#if arch == "x86_64"
+/// `-> NSRect` (frame, bounds, visibleFrame).
+@library("objc") @mangle("objc_msgSend_stret") export declare fn msgRetRect(r: *void, s: *void) -> NSRect
+/// `contentRectForFrameRect:`, `frameRectForContentRect:`.
+@library("objc") @mangle("objc_msgSend_stret") export declare fn msgRectRetRect(r: *void, s: *void, rect: NSRect) -> NSRect
+#else
+@library("objc") @mangle("objc_msgSend") export declare fn msgRetRect(r: *void, s: *void) -> NSRect
+@library("objc") @mangle("objc_msgSend") export declare fn msgRectRetRect(r: *void, s: *void, rect: NSRect) -> NSRect
+#endif
+
+// ---- AppKit, CoreGraphics ------------------------------------------------------------------
+
+@library("AppKit") export declare fn NSApplicationLoad() -> bool
+@repr(c) export struct CGPoint { x: f64, y: f64 }
+@library("CoreGraphics") export declare fn CGWarpMouseCursorPosition(p: CGPoint) -> i32
+@library("CoreGraphics") export declare fn CGAssociateMouseAndMouseCursorPosition(connected: bool) -> i32
+
+// ---- libSystem -------------------------------------------------------------------------------
+
+@library("System") export declare fn clock_gettime_nsec_np(clock: u32) -> u64
+
+// ---- helpers -------------------------------------------------------------------------------
+
+/// The class named `name`.
+export fn cls(name: *u8) -> *void { return objc_getClass(name) }
+
+/// The selector named `name`.
+export fn sel(name: *u8) -> *void { return sel_registerName(name) }
+
+/// `[r name]`.
+export fn send(r: *void, name: *u8) -> *void { return msg(r, sel_registerName(name)) }
+
+/// `[r name a]`.
+export fn send1(r: *void, name: *u8, a: *void) -> *void { return msgP(r, sel_registerName(name), a) }
+
+/// An autoreleased NSString holding the UTF-8 bytes of `s`.
+export fn nsString(s: str) -> *void {
+    local o = msg(objc_getClass("NSString"), sel_registerName("alloc"))
+    o = msgPUU(o, sel_registerName("initWithBytes:length:encoding:"), s.ptr as *void, s.len as u64, 4)
+    return msg(o, sel_registerName("autorelease"))
+}
+
+/// The UTF-8 bytes of an NSString, valid while the string lives (the current autorelease
+/// pool); "" for nil.
+export fn strOf(ns: *void) -> str {
+    if ns == nil { return "" }
+    local p = msg(ns, sel_registerName("UTF8String")) as *u8
+    if p == nil { return "" }
+    return fromC(p)
+}

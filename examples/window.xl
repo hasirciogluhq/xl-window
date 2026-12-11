@@ -1,0 +1,93 @@
+// A basic window: opens one window, redraws on request and closes on the close button or Escape.
+//
+// Arguments: `--frames N` exits after N redraws (for automated runs).
+
+from "std" import println, Option, Result, String
+from "std/str" import eq, fromC
+from "std/str/num" import toI64
+from "../src" import EventLoop, ActiveEventLoop, ApplicationHandler, Window, WindowId, WindowEvent,
+    WindowAttributes, windowAttributes, logical, Key, NamedKey, ElementState, ControlFlow, OsError
+
+class App : ApplicationHandler {
+    window: *Window
+    frames: i64
+    maxFrames: i64
+
+    override fn resumed(self, el: *ActiveEventLoop) {
+        local attrs = windowAttributes()
+        attrs.title = "xl-window: basic"
+        attrs.innerSize = Option.Some(logical(640.0, 400.0))
+        switch el.createWindow(&attrs) {
+            case Result.Ok(w) {
+                self.window = w
+                local s = w.innerSize()
+                println("window {} created: {}x{} px, scale {}", w.id().id, s.width as u64, s.height as u64, w.scaleFactor())
+                w.requestRedraw()
+            }
+            case Result.Err(e) {
+                println("could not create the window: {}", e.message)
+                el.exit()
+            }
+        }
+    }
+
+    override fn windowEvent(self, el: *ActiveEventLoop, id: WindowId, ev: *WindowEvent) {
+        switch *ev {
+            case WindowEvent.CloseRequested {
+                println("close requested")
+                el.exit()
+            }
+            case WindowEvent.Resized(s) {
+                println("resized to {}x{}", s.width as u64, s.height as u64)
+                self.window.requestRedraw()
+            }
+            case WindowEvent.KeyboardInput(_, k, _) {
+                if k.state == ElementState.Pressed {
+                    switch k.logicalKey {
+                        case Key.Named(n) {
+                            if n == NamedKey.Escape { el.exit() }
+                        }
+                        default { }
+                    }
+                }
+            }
+            case WindowEvent.RedrawRequested {
+                // A renderer would draw a frame here, through `rawWindowHandle()`.
+                self.frames += 1
+                if self.maxFrames > 0 {
+                    if self.frames >= self.maxFrames {
+                        println("drew {} frames, exiting", self.frames)
+                        el.exit()
+                    } else {
+                        self.window.requestRedraw()
+                    }
+                }
+            }
+            default { }
+        }
+    }
+
+    override fn exiting(self, el: *ActiveEventLoop) {
+        if self.window != nil { delete self.window }
+        self.window = nil
+    }
+}
+
+@entry fn main(argc: i32, argv: **u8) -> i32 {
+    local el = EventLoop()
+    if !el.isAvailable() {
+        println("no display")
+        return 1
+    }
+    local app = new App()
+    for i in 1..argc {
+        if eq(fromC(argv[i]), "--frames") && i + 1 < argc {
+            local n: i64 = 0
+            local t = String(fromC(argv[i + 1]))
+            if toI64(&t, &n) { app.maxFrames = n }
+        }
+    }
+    local rc = el.runApp(app as *ApplicationHandler)
+    delete app
+    return rc
+}

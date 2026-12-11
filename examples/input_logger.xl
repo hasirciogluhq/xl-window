@@ -1,0 +1,220 @@
+// Prints every event the loop delivers: window, keyboard, mouse, device and loop events.
+//
+// Keys: Escape exits, F toggles fullscreen, C cycles the cursor icon, H hides or shows the
+// cursor, T toggles the theme, L locks the cursor.
+// Arguments: `--seconds N` exits after N seconds (for automated runs); `--poll` uses
+// ControlFlow.Poll instead of Wait.
+
+from "std" import println, print, Option, Result, String
+from "std/str" import eq, fromC
+from "std/str/num" import toI64
+from "../src" import EventLoop, ActiveEventLoop, ApplicationHandler, Window, WindowId, WindowEvent,
+    DeviceEvent, DeviceId, StartCause, windowAttributes, logical, Key, NamedKey, PhysicalKey, KeyCode,
+    ElementState, MouseButton, MouseScrollDelta, TouchPhase, Ime, ControlFlow, Fullscreen, CursorIcon,
+    CursorGrabMode, Theme, Modifiers, RawWindowHandle, MonitorInfo, keyCodeName, namedKeyName,
+    mouseButtonName, windowEventName
+
+class Logger : ApplicationHandler {
+    window: *Window
+    deadline: i64
+    seconds: i64
+    poll: bool
+    cursorIcon: i32
+    cursorHidden: bool
+    locked: bool
+    dark: bool
+    motionEvents: i64
+
+    override fn newEvents(self, el: *ActiveEventLoop, cause: StartCause) {
+        switch cause {
+            case StartCause.Init { println("[loop] newEvents Init") }
+            case StartCause.ResumeTimeReached(_) { }
+            default { }
+        }
+    }
+
+    override fn resumed(self, el: *ActiveEventLoop) {
+        println("[loop] resumed")
+        if self.seconds > 0 { self.deadline = el.nowNanos() + self.seconds * 1000000000 }
+        switch el.primaryMonitor() {
+            case Option.Some(m) {
+                println("[loop] primary monitor {}x{} px at ({}, {}), scale {}, {} mHz", m.size.width as u64,
+                    m.size.height as u64, m.position.x as i64, m.position.y as i64, m.scaleFactor, m.refreshRateMillihertz as u64)
+            }
+            case Option.None { println("[loop] no monitor") }
+        }
+        switch el.systemTheme() {
+            case Option.Some(t) { println("[loop] system theme {}", t == Theme.Dark ? "dark" : "light") }
+            case Option.None { }
+        }
+        local attrs = windowAttributes()
+        attrs.title = "xl-window: input logger (Esc quits)"
+        attrs.innerSize = Option.Some(logical(720.0, 480.0))
+        switch el.createWindow(&attrs) {
+            case Result.Ok(w) {
+                self.window = w
+                local s = w.innerSize()
+                local p = w.outerPosition()
+                println("[window {}] created {}x{} px at ({}, {}), scale {}", w.id().id, s.width as u64, s.height as u64,
+                    p.x as i64, p.y as i64, w.scaleFactor())
+                switch w.rawWindowHandle() {
+                    case RawWindowHandle.AppKit(view, win) { println("[window] AppKit NSView {} NSWindow {}", view as u64, win as u64) }
+                    case RawWindowHandle.Win32(hwnd, inst) { println("[window] Win32 HWND {}", hwnd as u64) }
+                    case RawWindowHandle.Xlib(xw, vis) { println("[window] Xlib window {}", xw) }
+                    default { }
+                }
+            }
+            case Result.Err(e) {
+                println("could not create the window: {}", e.message)
+                el.exit()
+            }
+        }
+        if self.poll { el.setControlFlow(ControlFlow.Poll) }
+    }
+
+    override fn windowEvent(self, el: *ActiveEventLoop, id: WindowId, ev: *WindowEvent) {
+        print("[window {}] ", id.id)
+        switch *ev {
+            case WindowEvent.Resized(s) { println("Resized {}x{}", s.width as u64, s.height as u64) }
+            case WindowEvent.Moved(p) { println("Moved ({}, {})", p.x as i64, p.y as i64) }
+            case WindowEvent.CloseRequested {
+                println("CloseRequested")
+                el.exit()
+            }
+            case WindowEvent.Destroyed { println("Destroyed") }
+            case WindowEvent.DroppedFile(path) { println("DroppedFile {}", path) }
+            case WindowEvent.HoveredFile(path) { println("HoveredFile {}", path) }
+            case WindowEvent.HoveredFileCancelled { println("HoveredFileCancelled") }
+            case WindowEvent.Focused(f) { println("Focused {}", f) }
+            case WindowEvent.KeyboardInput(_, k, synthetic) {
+                print("KeyboardInput {} ", k.state == ElementState.Pressed ? "pressed " : "released")
+                switch k.physicalKey {
+                    case PhysicalKey.Code(c) { print("physical={} ", keyCodeName(c)) }
+                    case PhysicalKey.Unidentified(n) { print("physical=?{} ", n as u64) }
+                }
+                switch k.logicalKey {
+                    case Key.Named(n) { print("logical={} ", namedKeyName(n)) }
+                    case Key.Character(c) { print("logical='{}' ", c) }
+                    case Key.Dead(c) { print("logical=dead({}) ", c as u64) }
+                    case Key.Unidentified(n) { print("logical=?{} ", n as u64) }
+                }
+                println("text='{}' repeat={} location={}", k.text, k.repeat, k.location as i64)
+                if k.state == ElementState.Pressed && !k.repeat { self.onKey(el, k.physicalKey) }
+            }
+            case WindowEvent.ModifiersChanged(m) {
+                println("ModifiersChanged shift={} control={} alt={} super={} sides={}", m.state.shift(), m.state.control(),
+                    m.state.alt(), m.state.superKey(), m.pressed as u64)
+            }
+            case WindowEvent.Ime(ime) {
+                switch ime {
+                    case Ime.Enabled { println("Ime Enabled") }
+                    case Ime.Preedit(t, a, b) { println("Ime Preedit '{}' {}..{}", t, a, b) }
+                    case Ime.Commit(t) { println("Ime Commit '{}'", t) }
+                    case Ime.Disabled { println("Ime Disabled") }
+                }
+            }
+            case WindowEvent.CursorMoved(_, p) { println("CursorMoved ({}, {})", p.x, p.y) }
+            case WindowEvent.CursorEntered(_) { println("CursorEntered") }
+            case WindowEvent.CursorLeft(_) { println("CursorLeft") }
+            case WindowEvent.MouseWheel(_, d, phase) {
+                switch d {
+                    case MouseScrollDelta.LineDelta(x, y) { println("MouseWheel lines ({}, {}) phase {}", x as f64, y as f64, phase as i64) }
+                    case MouseScrollDelta.PixelDelta(p) { println("MouseWheel pixels ({}, {}) phase {}", p.x, p.y, phase as i64) }
+                }
+            }
+            case WindowEvent.MouseInput(_, state, b) {
+                println("MouseInput {} {}", mouseButtonName(b), state == ElementState.Pressed ? "pressed" : "released")
+            }
+            case WindowEvent.PinchGesture(_, d, phase) { println("PinchGesture {} phase {}", d, phase as i64) }
+            case WindowEvent.RotationGesture(_, d, phase) { println("RotationGesture {} phase {}", d as f64, phase as i64) }
+            case WindowEvent.Touch(t) { println("Touch id {} at ({}, {}) phase {}", t.id, t.location.x, t.location.y, t.phase as i64) }
+            case WindowEvent.ScaleFactorChanged(s, size) { println("ScaleFactorChanged {} suggested {}x{}", s, size.width as u64, size.height as u64) }
+            case WindowEvent.ThemeChanged(t) { println("ThemeChanged {}", t == Theme.Dark ? "dark" : "light") }
+            case WindowEvent.Occluded(o) { println("Occluded {}", o) }
+            case WindowEvent.RedrawRequested { println("RedrawRequested") }
+        }
+    }
+
+    fn onKey(self, el: *ActiveEventLoop, key: PhysicalKey) {
+        local w = self.window
+        switch key {
+            case PhysicalKey.Code(c) {
+                if c == KeyCode.Escape {
+                    el.exit()
+                } else if c == KeyCode.KeyF {
+                    w.setFullscreen(w.fullscreen() == Fullscreen.Windowed ? Fullscreen.Borderless : Fullscreen.Windowed)
+                } else if c == KeyCode.KeyC {
+                    self.cursorIcon = (self.cursorIcon + 1) % 34
+                    w.setCursorIcon(self.cursorIcon as CursorIcon)
+                    println("cursor icon {}", self.cursorIcon as i64)
+                } else if c == KeyCode.KeyH {
+                    self.cursorHidden = !self.cursorHidden
+                    w.setCursorVisible(!self.cursorHidden)
+                } else if c == KeyCode.KeyT {
+                    self.dark = !self.dark
+                    w.setTheme(Option.Some(self.dark ? Theme.Dark : Theme.Light))
+                } else if c == KeyCode.KeyL {
+                    self.locked = !self.locked
+                    local ok = w.setCursorGrab(self.locked ? CursorGrabMode.Locked : CursorGrabMode.None)
+                    println("cursor grab {} -> {}", self.locked, ok)
+                } else if c == KeyCode.KeyR {
+                    w.requestRedraw()
+                }
+            }
+            default { }
+        }
+    }
+
+    override fn deviceEvent(self, el: *ActiveEventLoop, device: DeviceId, ev: *DeviceEvent) {
+        switch *ev {
+            case DeviceEvent.MouseMotion(dx, dy) {
+                // Motion is frequent: print one in ten.
+                self.motionEvents += 1
+                if self.motionEvents % 10 == 1 { println("[device {}] MouseMotion ({}, {})", device.id, dx, dy) }
+            }
+            case DeviceEvent.Button(b, s) { println("[device {}] Button {} {}", device.id, b as u64, s == ElementState.Pressed ? "pressed" : "released") }
+            case DeviceEvent.MouseWheel(_) { println("[device {}] MouseWheel", device.id) }
+            default { }
+        }
+    }
+
+    override fn aboutToWait(self, el: *ActiveEventLoop) {
+        if self.deadline > 0 {
+            if el.nowNanos() >= self.deadline {
+                println("[loop] time is up")
+                el.exit()
+            } else if !self.poll {
+                el.setControlFlow(ControlFlow.WaitUntil(self.deadline))
+            }
+        }
+    }
+
+    override fn exiting(self, el: *ActiveEventLoop) {
+        println("[loop] exiting")
+        if self.window != nil { delete self.window }
+        self.window = nil
+    }
+}
+
+@entry fn main(argc: i32, argv: **u8) -> i32 {
+    local el = EventLoop()
+    if !el.isAvailable() {
+        println("no display")
+        return 1
+    }
+    local app = new Logger()
+    local seconds: i64 = 0
+    for i in 1..argc {
+        local a = fromC(argv[i])
+        if eq(a, "--seconds") && i + 1 < argc {
+            local t = String(fromC(argv[i + 1]))
+            toI64(&t, &seconds)
+        } else if eq(a, "--poll") {
+            app.poll = true
+        }
+    }
+    app.seconds = seconds
+    local rc = el.runApp(app as *ApplicationHandler)
+    delete app
+    return rc
+}

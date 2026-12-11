@@ -1,0 +1,399 @@
+// Windows: the attributes a window is created from, the `Window` object and the types its
+// methods take.
+
+from "std" import Option, Vec
+from "dpi" import Size, Position, PhysicalSize, PhysicalPosition, LogicalSize, logical
+from "core" import coreRequestRedraw, coreWindowClosed
+import "platform" as platform
+
+/// Identifies a window for the whole life of the event loop. Ids are never reused.
+export struct WindowId { id: u64 }
+
+/// The light or dark appearance.
+export enum Theme: i32 { Light, Dark }
+
+/// The shape of the cursor, after the CSS `cursor` values.
+export enum CursorIcon: i32 {
+    Default, ContextMenu, Help, Pointer, Progress, Wait, Cell, Crosshair, Text, VerticalText,
+    Alias, Copy, Move, NoDrop, NotAllowed, Grab, Grabbing, EResize, NResize, NeResize,
+    NwResize, SResize, SeResize, SwResize, WResize, EwResize, NsResize, NeswResize,
+    NwseResize, ColResize, RowResize, AllScroll, ZoomIn, ZoomOut
+}
+
+/// Fullscreen mode. `Borderless` covers the monitor the window is on with a window without
+/// a frame, in the current video mode; exclusive video mode changes are not offered.
+export enum Fullscreen: i32 { Windowed, Borderless }
+
+/// Where the window sits among the other windows.
+export enum WindowLevel: i32 { AlwaysOnBottom, Normal, AlwaysOnTop }
+
+/// How the cursor is held inside the window.
+export enum CursorGrabMode: i32 {
+    /// The cursor moves freely.
+    None
+    /// The cursor cannot leave the window.
+    Confined
+    /// The cursor does not move; read `DeviceEvent.MouseMotion` for the motion.
+    Locked
+}
+
+/// How strongly to ask for the user's attention.
+export enum UserAttentionType: i32 {
+    /// Until the user focuses the window (macOS: bounces the Dock icon until then).
+    Critical
+    /// Briefly (macOS: one bounce).
+    Informational
+}
+
+/// The title bar buttons of `WindowAttributes.enabledButtons`.
+export define BUTTON_CLOSE = 1
+export define BUTTON_MINIMIZE = 2
+export define BUTTON_MAXIMIZE = 4
+export define BUTTONS_ALL = 7
+
+/// Everything a window is created from. Start from `windowAttributes()` and change fields.
+export struct WindowAttributes {
+    title: str
+    /// The client area size; `None` lets the platform choose (800 x 600 logical).
+    innerSize: Option<Size>
+    minInnerSize: Option<Size>
+    maxInnerSize: Option<Size>
+    /// The outer position of the top-left corner; `None` lets the platform choose.
+    position: Option<Position>
+    resizable: bool
+    enabledButtons: u32
+    maximized: bool
+    visible: bool
+    /// The client area keeps the alpha channel of what the renderer draws.
+    transparent: bool
+    decorations: bool
+    fullscreen: Fullscreen
+    windowLevel: WindowLevel
+    /// The theme of the window frame; `None` follows the system.
+    preferredTheme: Option<Theme>
+    /// The window gets focus when it is first shown.
+    active: bool
+    cursor: CursorIcon
+}
+
+/// The default attributes: title "xl-window", 800 x 600 logical, resizable, decorated,
+/// visible, active, windowed.
+export fn windowAttributes() -> WindowAttributes {
+    return WindowAttributes {
+        title: "xl-window",
+        innerSize: Option.None,
+        minInnerSize: Option.None,
+        maxInnerSize: Option.None,
+        position: Option.None,
+        resizable: true,
+        enabledButtons: BUTTONS_ALL,
+        maximized: false,
+        visible: true,
+        transparent: false,
+        decorations: true,
+        fullscreen: Fullscreen.Windowed,
+        windowLevel: WindowLevel.Normal,
+        preferredTheme: Option.None,
+        active: true,
+        cursor: CursorIcon.Default
+    }
+}
+
+/// A monitor as the platform reports it.
+export struct MonitorInfo {
+    /// The top-left corner on the desktop, physical pixels.
+    position: PhysicalPosition
+    size: PhysicalSize
+    scaleFactor: f64
+    /// The refresh rate in millihertz, 0 when unknown.
+    refreshRateMillihertz: u32
+    primary: bool
+    /// A platform id (CGDirectDisplayID, HMONITOR, RandR output); 0 when unknown.
+    native: u64
+}
+
+/// The native window, for a renderer (Metal, Vulkan, OpenGL, wgpu) to draw into. Field
+/// names follow the raw-window-handle crate.
+export enum RawWindowHandle {
+    /// macOS: the `NSView*` of the client area and its `NSWindow*`.
+    AppKit(*void, *void)
+    /// Windows: the `HWND` and the `HINSTANCE` of the module that created it.
+    Win32(*void, *void)
+    /// X11 through Xlib: the `Window` id and the visual id.
+    Xlib(u64, u64)
+    /// Wayland: the `wl_surface*`.
+    Wayland(*void)
+    Unavailable
+}
+
+/// The native display connection.
+export enum RawDisplayHandle {
+    AppKit
+    Windows
+    /// X11 through Xlib: the `Display*` and the screen number.
+    Xlib(*void, i32)
+    /// Wayland: the `wl_display*`.
+    Wayland(*void)
+    Unavailable
+}
+
+/// An error from the operating system.
+export struct OsError {
+    /// The platform error code (GetLastError, an X error code), 0 when none.
+    code: i64
+    message: str
+}
+
+/// A window. Made by `ActiveEventLoop.createWindow`; `close` (or `delete`) destroys it.
+export class Window {
+    wid: WindowId
+    native: *void
+
+    fn id(self) -> WindowId { return self.wid }
+
+    /// False once the window is closed; every other method then does nothing.
+    fn isOpen(self) -> bool { return self.native != nil }
+
+    /// Destroys the native window and sends `WindowEvent.Destroyed`.
+    fn close(self) {
+        if self.native == nil { return }
+        local n = self.native
+        self.native = nil
+        platform.pwDestroy(n)
+        coreWindowClosed(self.wid.id)
+    }
+
+    fn drop(self) { self.close() }
+
+    /// Asks for one `WindowEvent.RedrawRequested`, delivered after the pending input events
+    /// of this loop iteration. Several requests in one iteration give one event.
+    fn requestRedraw(self) {
+        if self.native == nil { return }
+        coreRequestRedraw(self.wid.id)
+        platform.pwRequestRedraw(self.native)
+    }
+
+    /// Call right before presenting a frame (a hint some platforms use for pacing).
+    fn prePresentNotify(self) { }
+
+    fn scaleFactor(self) -> f64 {
+        if self.native == nil { return 1.0 }
+        return platform.pwScaleFactor(self.native)
+    }
+
+    fn title(self) -> str {
+        if self.native == nil { return "" }
+        return platform.pwTitle(self.native)
+    }
+
+    fn setTitle(self, title: str) {
+        if self.native == nil { return }
+        platform.pwSetTitle(self.native, title)
+    }
+
+    /// The client area size in physical pixels.
+    fn innerSize(self) -> PhysicalSize {
+        if self.native == nil { return PhysicalSize { width: 0, height: 0 } }
+        return platform.pwInnerSize(self.native)
+    }
+
+    /// The size with the frame, in physical pixels.
+    fn outerSize(self) -> PhysicalSize {
+        if self.native == nil { return PhysicalSize { width: 0, height: 0 } }
+        return platform.pwOuterSize(self.native)
+    }
+
+    /// Asks for a new client area size. Returns true when the size changed at once; a
+    /// `Resized` event follows either way when the size changes.
+    fn requestInnerSize(self, size: Size) -> bool {
+        if self.native == nil { return false }
+        return platform.pwRequestInnerSize(self.native, size)
+    }
+
+    fn setMinInnerSize(self, size: Option<Size>) {
+        if self.native == nil { return }
+        platform.pwSetMinInnerSize(self.native, size)
+    }
+
+    fn setMaxInnerSize(self, size: Option<Size>) {
+        if self.native == nil { return }
+        platform.pwSetMaxInnerSize(self.native, size)
+    }
+
+    /// The top-left corner of the client area on the desktop, physical pixels.
+    fn innerPosition(self) -> PhysicalPosition {
+        if self.native == nil { return PhysicalPosition { x: 0, y: 0 } }
+        return platform.pwInnerPosition(self.native)
+    }
+
+    /// The top-left corner of the frame on the desktop, physical pixels.
+    fn outerPosition(self) -> PhysicalPosition {
+        if self.native == nil { return PhysicalPosition { x: 0, y: 0 } }
+        return platform.pwOuterPosition(self.native)
+    }
+
+    fn setOuterPosition(self, position: Position) {
+        if self.native == nil { return }
+        platform.pwSetOuterPosition(self.native, position)
+    }
+
+    fn setVisible(self, visible: bool) {
+        if self.native == nil { return }
+        platform.pwSetVisible(self.native, visible)
+    }
+
+    fn isVisible(self) -> bool {
+        if self.native == nil { return false }
+        return platform.pwIsVisible(self.native)
+    }
+
+    fn setResizable(self, resizable: bool) {
+        if self.native == nil { return }
+        platform.pwSetResizable(self.native, resizable)
+    }
+
+    fn isResizable(self) -> bool {
+        if self.native == nil { return false }
+        return platform.pwIsResizable(self.native)
+    }
+
+    fn setMinimized(self, minimized: bool) {
+        if self.native == nil { return }
+        platform.pwSetMinimized(self.native, minimized)
+    }
+
+    fn isMinimized(self) -> bool {
+        if self.native == nil { return false }
+        return platform.pwIsMinimized(self.native)
+    }
+
+    /// Same as `setMinimized(true)`.
+    fn minimize(self) { self.setMinimized(true) }
+
+    fn setMaximized(self, maximized: bool) {
+        if self.native == nil { return }
+        platform.pwSetMaximized(self.native, maximized)
+    }
+
+    fn isMaximized(self) -> bool {
+        if self.native == nil { return false }
+        return platform.pwIsMaximized(self.native)
+    }
+
+    fn setFullscreen(self, mode: Fullscreen) {
+        if self.native == nil { return }
+        platform.pwSetFullscreen(self.native, mode)
+    }
+
+    fn fullscreen(self) -> Fullscreen {
+        if self.native == nil { return Fullscreen.Windowed }
+        return platform.pwFullscreen(self.native)
+    }
+
+    fn setDecorations(self, decorations: bool) {
+        if self.native == nil { return }
+        platform.pwSetDecorations(self.native, decorations)
+    }
+
+    fn isDecorated(self) -> bool {
+        if self.native == nil { return false }
+        return platform.pwIsDecorated(self.native)
+    }
+
+    fn setWindowLevel(self, level: WindowLevel) {
+        if self.native == nil { return }
+        platform.pwSetWindowLevel(self.native, level)
+    }
+
+    fn setTransparent(self, transparent: bool) {
+        if self.native == nil { return }
+        platform.pwSetTransparent(self.native, transparent)
+    }
+
+    /// Brings the window to the front and gives it keyboard focus.
+    fn focus(self) {
+        if self.native == nil { return }
+        platform.pwFocus(self.native)
+    }
+
+    fn hasFocus(self) -> bool {
+        if self.native == nil { return false }
+        return platform.pwHasFocus(self.native)
+    }
+
+    /// `None` stops a request that is still running.
+    fn requestUserAttention(self, kind: Option<UserAttentionType>) {
+        if self.native == nil { return }
+        platform.pwRequestUserAttention(self.native, kind)
+    }
+
+    /// `None` follows the system theme.
+    fn setTheme(self, theme: Option<Theme>) {
+        if self.native == nil { return }
+        platform.pwSetTheme(self.native, theme)
+    }
+
+    fn theme(self) -> Theme {
+        if self.native == nil { return Theme.Light }
+        return platform.pwTheme(self.native)
+    }
+
+    fn setCursorIcon(self, icon: CursorIcon) {
+        if self.native == nil { return }
+        platform.pwSetCursorIcon(self.native, icon)
+    }
+
+    /// Hides the cursor while it is over the client area.
+    fn setCursorVisible(self, visible: bool) {
+        if self.native == nil { return }
+        platform.pwSetCursorVisible(self.native, visible)
+    }
+
+    /// Moves the cursor to a position in the client area. False when the platform refuses.
+    fn setCursorPosition(self, position: Position) -> bool {
+        if self.native == nil { return false }
+        return platform.pwSetCursorPosition(self.native, position)
+    }
+
+    /// False when the platform does not support the mode.
+    fn setCursorGrab(self, mode: CursorGrabMode) -> bool {
+        if self.native == nil { return false }
+        return platform.pwSetCursorGrab(self.native, mode)
+    }
+
+    /// Starts moving the window with the mouse; call it on a left button press.
+    fn dragWindow(self) -> bool {
+        if self.native == nil { return false }
+        return platform.pwDragWindow(self.native)
+    }
+
+    /// Turns `WindowEvent.Ime` events on or off for this window.
+    fn setImeAllowed(self, allowed: bool) {
+        if self.native == nil { return }
+        platform.pwSetImeAllowed(self.native, allowed)
+    }
+
+    /// Where the text being composed is, so the input method shows its candidate window next
+    /// to it: a position and a size in the client area.
+    fn setImeCursorArea(self, position: Position, size: Size) {
+        if self.native == nil { return }
+        platform.pwSetImeCursorArea(self.native, position, size)
+    }
+
+    /// The monitor the window is mostly on.
+    fn currentMonitor(self) -> Option<MonitorInfo> {
+        if self.native == nil { return Option.None }
+        return platform.pwCurrentMonitor(self.native)
+    }
+
+    /// The native window, for a renderer.
+    fn rawWindowHandle(self) -> RawWindowHandle {
+        if self.native == nil { return RawWindowHandle.Unavailable }
+        return platform.pwRawWindowHandle(self.native)
+    }
+
+    /// The native display connection.
+    fn rawDisplayHandle(self) -> RawDisplayHandle {
+        return platform.platformRawDisplayHandle()
+    }
+}

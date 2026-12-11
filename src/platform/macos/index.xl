@@ -1,0 +1,1602 @@
+// macOS backend: AppKit through the Objective-C runtime.
+//
+// - One NSWindow subclass (XLWindow: a borderless window may still become key), one NSView
+//   subclass (XLView: keyboard, mouse, scroll, gestures, drag and drop, cursor) and one
+//   delegate class (XLWindowDelegate: close, resize, move, focus, scale, occlusion) are built
+//   at start-up with objc_allocateClassPair and class_addMethod. Their methods are xlang
+//   functions; each object finds its `MacWindow` through an instance variable.
+// - The loop does not call [NSApp run]: `platformPump` takes events with
+//   nextEventMatchingMask:untilDate:inMode:dequeue: and hands each to [NSApp sendEvent:].
+// - Coordinates: AppKit measures from the bottom-left of the primary screen in points; the
+//   API reports physical pixels from the top-left, so every position goes through
+//   `primaryHeight` and the window's backingScaleFactor.
+
+from "std" import Vec, Option, String
+from "std/str" import fromC
+from "../../dpi" import Size, Position, PhysicalSize, PhysicalPosition, PhysicalPositionF64, LogicalSize,
+    LogicalPosition, sizeToLogical, positionToLogical, roundToI64
+from "../../window" import WindowAttributes, MonitorInfo, Theme, Fullscreen, WindowLevel, CursorIcon,
+    CursorGrabMode, UserAttentionType, RawWindowHandle, RawDisplayHandle, BUTTON_CLOSE, BUTTON_MINIMIZE,
+    BUTTON_MAXIMIZE
+from "../../event" import WindowEvent, DeviceEvent, DeviceId, ElementState, MouseButton, MouseScrollDelta,
+    TouchPhase, KeyEvent, Ime
+from "../../keyboard" import KeyCode, PhysicalKey, Key, NamedKey, KeyLocation, Modifiers, ModifiersState,
+    namedKeyOf, keyLocationOf, MOD_SHIFT, MOD_CONTROL, MOD_ALT, MOD_SUPER, MODKEY_LSHIFT, MODKEY_RSHIFT,
+    MODKEY_LCONTROL, MODKEY_RCONTROL, MODKEY_LALT, MODKEY_RALT, MODKEY_LSUPER, MODKEY_RSUPER
+from "../../core" import coreWindowEvent, coreDeviceEvent, coreIntern, coreInternStr, coreRequestRedraw,
+    coreRedrawNow, coreSetError, coreState
+from "../keymap/macos" import macosKeyCodeToKey
+import * from "objc"
+
+// ---- AppKit constants ------------------------------------------------------------------------
+
+define STYLE_TITLED = 1
+define STYLE_CLOSABLE = 2
+define STYLE_MINIATURIZABLE = 4
+define STYLE_RESIZABLE = 8
+define BACKING_BUFFERED = 2
+
+define EV_LEFT_DOWN = 1
+define EV_LEFT_UP = 2
+define EV_RIGHT_DOWN = 3
+define EV_RIGHT_UP = 4
+define EV_MOUSE_MOVED = 5
+define EV_LEFT_DRAGGED = 6
+define EV_RIGHT_DRAGGED = 7
+define EV_APP_DEFINED = 15
+define EV_SCROLL = 22
+define EV_OTHER_DOWN = 25
+define EV_OTHER_UP = 26
+define EV_OTHER_DRAGGED = 27
+
+define FLAG_CAPS = 0x10000
+define FLAG_SHIFT = 0x20000
+define FLAG_CONTROL = 0x40000
+define FLAG_OPTION = 0x80000
+define FLAG_COMMAND = 0x100000
+define FLAG_FUNCTION = 0x800000
+
+// Device-dependent modifier bits (IOKit NX_DEVICE*KEYMASK).
+define DEV_LCTL = 0x1
+define DEV_LSHIFT = 0x2
+define DEV_RSHIFT = 0x4
+define DEV_LCMD = 0x8
+define DEV_RCMD = 0x10
+define DEV_LALT = 0x20
+define DEV_RALT = 0x40
+define DEV_RCTL = 0x2000
+
+define PHASE_BEGAN = 1
+define PHASE_ENDED = 8
+define PHASE_CANCELLED = 16
+define PHASE_MAY_BEGIN = 32
+
+define TRACK_ENTERED_EXITED = 1
+define TRACK_MOUSE_MOVED = 2
+define TRACK_ACTIVE_ALWAYS = 0x80
+define TRACK_IN_VISIBLE_RECT = 0x200
+
+define BEHAVIOR_FULLSCREEN_PRIMARY = 128
+define OCCLUSION_VISIBLE = 2
+
+// ---- state -----------------------------------------------------------------------------------
+
+/// One window of this backend.
+class MacWindow {
+    id: u64
+    ns: *void
+    view: *void
+    delegate: *void
+    closed: bool
+    title: String
+    scale: f64
+    lastWidth: u32
+    lastHeight: u32
+    lastX: i32
+    lastY: i32
+    resizable: bool
+    decorated: bool
+    buttons: u32
+    fullscreen: bool
+    occluded: bool
+    theme: Theme
+    cursor: CursorIcon
+    cursorVisible: bool
+    cursorInside: bool
+    imeAllowed: bool
+    /// The text being composed by the input method ("" when none) and its UTF-16 length.
+    marked: String
+    markedUtf16: u64
+    /// Set while keyDown runs interpretKeyEvents: plain text the input method passes back
+    /// belongs to the key event, not to an IME commit.
+    inKeyDown: bool
+    keyText: String
+    hasKeyText: bool
+    /// The IME candidate area, logical units from the top-left of the client area.
+    imeX: f64
+    imeY: f64
+    imeW: f64
+    imeH: f64
+    mods: u32
+    sides: u32
+    attention: i64
+    /// Inside pwCreate: the initial size, position and theme are not events.
+    creating: bool
+}
+
+class MacState {
+    app: *void
+    runLoopMode: *void
+    windowClass: *void
+    viewClass: *void
+    delegateClass: *void
+    appDelegateClass: *void
+    appDelegate: *void
+    viewIvar: usize
+    delegateIvar: usize
+    betweenPool: *void
+    cursorHidden: bool
+    windows: Vec<*MacWindow>
+    dead: Vec<*MacWindow>
+}
+
+global gMac: *MacState = nil
+
+fn mac() -> *MacState { return gMac }
+
+/// The `MacWindow` an XLView or XLWindowDelegate object belongs to, nil when it is closed.
+fn stateOf(obj: *void, offset: usize) -> *MacWindow {
+    if obj == nil { return nil }
+    local slot = ((obj as usize) + offset) as **void
+    return *slot as *MacWindow
+}
+
+fn setState(obj: *void, offset: usize, w: *MacWindow) {
+    local slot = ((obj as usize) + offset) as **void
+    *slot = w as *void
+}
+
+fn viewState(view: *void) -> *MacWindow {
+    local w = stateOf(view, mac().viewIvar)
+    if w == nil || w.closed { return nil }
+    return w
+}
+
+fn delegateState(d: *void) -> *MacWindow {
+    local w = stateOf(d, mac().delegateIvar)
+    if w == nil || w.closed { return nil }
+    return w
+}
+
+fn emit(w: *MacWindow, ev: WindowEvent) {
+    coreWindowEvent(w.id, &ev)
+}
+
+// ---- geometry --------------------------------------------------------------------------------
+
+/// The height of the primary screen in points: AppKit's y axis starts at its bottom.
+fn primaryHeight() -> f64 {
+    local screens = send(cls("NSScreen"), "screens")
+    if screens == nil || msgRetU(screens, sel("count")) == 0 { return 0.0 }
+    local s0 = msgU(screens, sel("objectAtIndex:"), 0)
+    local f = msgRetRect(s0, sel("frame"))
+    return f.height
+}
+
+fn scaleOfWindow(w: *MacWindow) -> f64 {
+    local s = msgRetD(w.ns, sel("backingScaleFactor"))
+    if s <= 0.0 { return 1.0 }
+    return s
+}
+
+fn mainScreenScale() -> f64 {
+    local screen = send(cls("NSScreen"), "mainScreen")
+    if screen == nil { return 1.0 }
+    local s = msgRetD(screen, sel("backingScaleFactor"))
+    if s <= 0.0 { return 1.0 }
+    return s
+}
+
+fn toPx(v: f64, scale: f64) -> i32 {
+    return roundToI64(v * scale) as i32
+}
+
+fn toPxU(v: f64, scale: f64) -> u32 {
+    local r = roundToI64(v * scale)
+    if r < 0 { return 0 }
+    return r as u32
+}
+
+fn innerSizeOf(w: *MacWindow) -> PhysicalSize {
+    local b = msgRetRect(w.view, sel("frame"))
+    local s = scaleOfWindow(w)
+    return PhysicalSize { width: toPxU(b.width, s), height: toPxU(b.height, s) }
+}
+
+fn outerPositionOf(w: *MacWindow) -> PhysicalPosition {
+    local f = msgRetRect(w.ns, sel("frame"))
+    local s = scaleOfWindow(w)
+    local top = primaryHeight() - (f.y + f.height)
+    return PhysicalPosition { x: toPx(f.x, s), y: toPx(top, s) }
+}
+
+/// The cursor position of `event` in the view, physical pixels from the top-left.
+fn cursorOf(w: *MacWindow, event: *void) -> PhysicalPositionF64 {
+    local loc = msgRetPoint(event, sel("locationInWindow"))
+    local p = msgPointPRetPoint(w.view, sel("convertPoint:fromView:"), loc, nil)
+    local s = scaleOfWindow(w)
+    return PhysicalPositionF64 { x: p.x * s, y: p.y * s }
+}
+
+// ---- keyboard --------------------------------------------------------------------------------
+
+fn modsOfFlags(flags: u64) -> u32 {
+    local m: u32 = 0
+    if (flags & FLAG_SHIFT) != 0 { m |= MOD_SHIFT }
+    if (flags & FLAG_CONTROL) != 0 { m |= MOD_CONTROL }
+    if (flags & FLAG_OPTION) != 0 { m |= MOD_ALT }
+    if (flags & FLAG_COMMAND) != 0 { m |= MOD_SUPER }
+    return m
+}
+
+fn sidesOfFlags(flags: u64) -> u32 {
+    local m: u32 = 0
+    if (flags & DEV_LSHIFT) != 0 { m |= MODKEY_LSHIFT }
+    if (flags & DEV_RSHIFT) != 0 { m |= MODKEY_RSHIFT }
+    if (flags & DEV_LCTL) != 0 { m |= MODKEY_LCONTROL }
+    if (flags & DEV_RCTL) != 0 { m |= MODKEY_RCONTROL }
+    if (flags & DEV_LALT) != 0 { m |= MODKEY_LALT }
+    if (flags & DEV_RALT) != 0 { m |= MODKEY_RALT }
+    if (flags & DEV_LCMD) != 0 { m |= MODKEY_LSUPER }
+    if (flags & DEV_RCMD) != 0 { m |= MODKEY_RSUPER }
+    return m
+}
+
+/// Sends `ModifiersChanged` when the modifier flags of `event` differ from the last ones.
+fn updateModifiers(w: *MacWindow, event: *void) {
+    local flags = msgRetU(event, sel("modifierFlags"))
+    local m = modsOfFlags(flags)
+    local sides = sidesOfFlags(flags)
+    if m == w.mods && sides == w.sides { return }
+    w.mods = m
+    w.sides = sides
+    emit(w, WindowEvent.ModifiersChanged(Modifiers { state: ModifiersState { bits: m }, pressed: sides }))
+}
+
+/// True when `t` is text a key types: not empty, not a control character and not one of the
+/// private-use code points AppKit gives the function keys (U+F700..U+F8FF).
+fn isTypedText(t: str) -> bool {
+    if t.len == 0 { return false }
+    local c = t[0]
+    if c < 0x20 || c == 0x7F { return false }
+    if t.len >= 3 && c == 0xEF && t[1] >= 0x9C && t[1] <= 0xA3 { return false }
+    return true
+}
+
+fn keyEvent(w: *MacWindow, event: *void, state: ElementState) {
+    if w.closed { return }
+    updateModifiers(w, event)
+    if w.closed { return }
+    local code = msgRetU16(event, sel("keyCode"))
+    local physical = macosKeyCodeToKey(code)
+    local location = KeyLocation.Standard
+    local logical = Key.Unidentified(code as u32)
+    local named: Option<NamedKey> = Option.None
+    switch physical {
+        case PhysicalKey.Code(k) {
+            location = keyLocationOf(k)
+            named = namedKeyOf(k)
+        }
+        default { }
+    }
+    local text: str = ""
+    local typed = strOf(send(event, "characters"))
+    if isTypedText(typed) && state == ElementState.Pressed { text = coreInternStr(typed) }
+    if w.hasKeyText {
+        // The input method turned this key into text (an accent composed with a dead key).
+        text = isTypedText(w.keyText.asStr()) ? coreInternStr(w.keyText.asStr()) : ""
+        w.hasKeyText = false
+    }
+    switch named {
+        case Option.Some(n) { logical = Key.Named(n) }
+        case Option.None {
+            local flags = msgRetU(event, sel("modifierFlags"))
+            local plain = typed
+            if (flags & (FLAG_CONTROL | FLAG_COMMAND)) != 0 || !isTypedText(plain) {
+                plain = strOf(send(event, "charactersIgnoringModifiers"))
+            }
+            if isTypedText(plain) {
+                logical = Key.Character(coreInternStr(plain))
+            } else if plain.len == 0 && state == ElementState.Pressed {
+                logical = Key.Dead(0)
+            }
+        }
+    }
+    local repeat = state == ElementState.Pressed && msgRetB(event, sel("isARepeat")) != 0
+    local ke = KeyEvent { physicalKey: physical, logicalKey: logical, text: text, location: location, state: state, repeat: repeat }
+    emit(w, WindowEvent.KeyboardInput(DeviceId { id: 0 }, ke, false))
+}
+
+/// The modifier key behind a flagsChanged event: its code and whether it went down.
+fn flagsKey(w: *MacWindow, event: *void) {
+    local code = msgRetU16(event, sel("keyCode"))
+    local flags = msgRetU(event, sel("modifierFlags"))
+    local down = false
+    local known = true
+    switch code as i32 {
+        case 0x38 { down = (flags & DEV_LSHIFT) != 0 }
+        case 0x3C { down = (flags & DEV_RSHIFT) != 0 }
+        case 0x3B { down = (flags & DEV_LCTL) != 0 }
+        case 0x3E { down = (flags & DEV_RCTL) != 0 }
+        case 0x3A { down = (flags & DEV_LALT) != 0 }
+        case 0x3D { down = (flags & DEV_RALT) != 0 }
+        case 0x37 { down = (flags & DEV_LCMD) != 0 }
+        case 0x36 { down = (flags & DEV_RCMD) != 0 }
+        case 0x3F { down = (flags & FLAG_FUNCTION) != 0 }
+        case 0x39 { down = true }
+        default { known = false }
+    }
+    updateModifiers(w, event)
+    if !known || w.closed { return }
+    local physical = macosKeyCodeToKey(code)
+    local location = KeyLocation.Standard
+    local logical = Key.Unidentified(code as u32)
+    switch physical {
+        case PhysicalKey.Code(k) {
+            location = keyLocationOf(k)
+            switch namedKeyOf(k) {
+                case Option.Some(n) { logical = Key.Named(n) }
+                case Option.None { }
+            }
+        }
+        default { }
+    }
+    local state = down ? ElementState.Pressed : ElementState.Released
+    local ke = KeyEvent { physicalKey: physical, logicalKey: logical, text: "", location: location, state: state, repeat: false }
+    emit(w, WindowEvent.KeyboardInput(DeviceId { id: 0 }, ke, false))
+    // Caps Lock reports one flagsChanged per press: send the release at once.
+    if code as i32 == 0x39 && !w.closed {
+        local up = KeyEvent { physicalKey: physical, logicalKey: logical, text: "", location: location, state: ElementState.Released, repeat: false }
+        emit(w, WindowEvent.KeyboardInput(DeviceId { id: 0 }, up, false))
+    }
+}
+
+// ---- XLView methods ----------------------------------------------------------------------------
+
+fn viewYes(obj: *void, cmd: *void) -> u8 { return 1 }
+fn viewYesArg(obj: *void, cmd: *void, a: *void) -> u8 { return 1 }
+
+fn viewKeyDown(obj: *void, cmd: *void, event: *void) {
+    local w = viewState(obj)
+    if w == nil { return }
+    if !w.imeAllowed {
+        keyEvent(w, event, ElementState.Pressed)
+        return
+    }
+    // With IME on, the key goes through the input method first (NSTextInputClient below).
+    local composingBefore = w.marked.length() > 0
+    w.inKeyDown = true
+    w.hasKeyText = false
+    local events = msgP(cls("NSArray"), sel("arrayWithObject:"), event)
+    msgP(obj, sel("interpretKeyEvents:"), events)
+    w.inKeyDown = false
+    if w.closed { return }
+    // A key the input method used for composition is not a key event, as in winit.
+    if composingBefore || w.marked.length() > 0 {
+        w.hasKeyText = false
+        return
+    }
+    keyEvent(w, event, ElementState.Pressed)
+}
+
+// ---- NSTextInputClient (IME) -------------------------------------------------------------------
+//
+// Methods that take or return NSRange, NSPoint or NSRect by value are `export(c)` so that they
+// follow the C convention; an `export(c)` function with a struct parameter cannot be a fn value
+// (E0778), so each is reached through a `declare` of its own symbol without parameters.
+
+define NS_NOT_FOUND = 0x7FFFFFFFFFFFFFFF
+
+/// The plain NSString of an NSString or NSAttributedString.
+fn plainString(s: *void) -> *void {
+    if s == nil { return nil }
+    if msgPRetB(s, sel("isKindOfClass:"), cls("NSAttributedString")) != 0 { return send(s, "string") }
+    return s
+}
+
+fn imeEnable(w: *MacWindow) {
+    emit(w, WindowEvent.Ime(Ime.Enabled))
+}
+
+export(c) fn xlwMacInsertText(obj: *void, cmd: *void, s: *void, repl: NSRange) {
+    local w = viewState(obj)
+    if w == nil { return }
+    local text = strOf(plainString(s))
+    local composing = w.marked.length() > 0
+    w.marked = String()
+    w.markedUtf16 = 0
+    if w.inKeyDown && !composing {
+        w.keyText = String(text)
+        w.hasKeyText = true
+        return
+    }
+    emit(w, WindowEvent.Ime(Ime.Preedit("", -1, -1)))
+    if w.closed { return }
+    emit(w, WindowEvent.Ime(Ime.Commit(coreInternStr(text))))
+}
+@mangle("xlwMacInsertText") declare fn xlwMacInsertTextImp()
+
+export(c) fn xlwMacSetMarkedText(obj: *void, cmd: *void, s: *void, selected: NSRange, repl: NSRange) {
+    local w = viewState(obj)
+    if w == nil { return }
+    local ns = plainString(s)
+    local text = strOf(ns)
+    w.marked = String(text)
+    w.markedUtf16 = ns == nil ? 0 : msgRetU(ns, sel("length"))
+    // The cursor range is given in UTF-16 units; the event reports bytes. The cursor is put
+    // at the end of the composed text.
+    local end = text.len as i64
+    emit(w, WindowEvent.Ime(Ime.Preedit(coreInternStr(text), end, end)))
+}
+@mangle("xlwMacSetMarkedText") declare fn xlwMacSetMarkedTextImp()
+
+fn imeUnmark(obj: *void, cmd: *void) {
+    local w = viewState(obj)
+    if w == nil { return }
+    if w.marked.length() == 0 { return }
+    w.marked = String()
+    w.markedUtf16 = 0
+    emit(w, WindowEvent.Ime(Ime.Preedit("", -1, -1)))
+}
+
+fn imeHasMarked(obj: *void, cmd: *void) -> u8 {
+    local w = viewState(obj)
+    if w == nil { return 0 }
+    return w.marked.length() > 0 ? 1 : 0
+}
+
+export(c) fn xlwMacMarkedRange(obj: *void, cmd: *void) -> NSRange {
+    local w = viewState(obj)
+    if w == nil || w.marked.length() == 0 { return NSRange { location: NS_NOT_FOUND, length: 0 } }
+    return NSRange { location: 0, length: w.markedUtf16 }
+}
+@mangle("xlwMacMarkedRange") declare fn xlwMacMarkedRangeImp()
+
+export(c) fn xlwMacSelectedRange(obj: *void, cmd: *void) -> NSRange {
+    local w = viewState(obj)
+    if w == nil || w.marked.length() == 0 { return NSRange { location: NS_NOT_FOUND, length: 0 } }
+    return NSRange { location: w.markedUtf16, length: 0 }
+}
+@mangle("xlwMacSelectedRange") declare fn xlwMacSelectedRangeImp()
+
+fn imeValidAttributes(obj: *void, cmd: *void) -> *void {
+    return send(cls("NSArray"), "array")
+}
+
+export(c) fn xlwMacAttributedSubstring(obj: *void, cmd: *void, r: NSRange, actual: *NSRange) -> *void {
+    return nil
+}
+@mangle("xlwMacAttributedSubstring") declare fn xlwMacAttributedSubstringImp()
+
+export(c) fn xlwMacCharacterIndex(obj: *void, cmd: *void, p: NSPoint) -> u64 {
+    return NS_NOT_FOUND
+}
+@mangle("xlwMacCharacterIndex") declare fn xlwMacCharacterIndexImp()
+
+/// Where the input method puts its candidate window: the area of `pwSetImeCursorArea`, in
+/// screen coordinates (points, bottom-left origin).
+export(c) fn xlwMacFirstRect(obj: *void, cmd: *void, r: NSRange, actual: *NSRange) -> NSRect {
+    local w = viewState(obj)
+    if w == nil { return nsRect(0.0, 0.0, 0.0, 0.0) }
+    local f = msgRetRect(w.ns, sel("frame"))
+    local c = msgRectRetRect(w.ns, sel("contentRectForFrameRect:"), f)
+    local top = c.y + c.height
+    return nsRect(c.x + w.imeX, top - w.imeY - w.imeH, w.imeW, w.imeH)
+}
+@mangle("xlwMacFirstRect") declare fn xlwMacFirstRectImp()
+
+fn imeDoCommand(obj: *void, cmd: *void, selector: *void) { }
+
+fn viewKeyUp(obj: *void, cmd: *void, event: *void) {
+    local w = viewState(obj)
+    if w != nil { keyEvent(w, event, ElementState.Released) }
+}
+
+fn viewFlagsChanged(obj: *void, cmd: *void, event: *void) {
+    local w = viewState(obj)
+    if w != nil { flagsKey(w, event) }
+}
+
+fn mouseButton(w: *MacWindow, event: *void, state: ElementState, which: i32) {
+    updateModifiers(w, event)
+    if w.closed { return }
+    local b = MouseButton.Left
+    if which == 1 {
+        b = MouseButton.Right
+    } else if which == 2 {
+        local n = msgRetI(event, sel("buttonNumber"))
+        if n == 2 {
+            b = MouseButton.Middle
+        } else if n == 3 {
+            b = MouseButton.Back
+        } else if n == 4 {
+            b = MouseButton.Forward
+        } else {
+            b = MouseButton.Other(n as u16)
+        }
+    }
+    emit(w, WindowEvent.MouseInput(DeviceId { id: 0 }, state, b))
+}
+
+fn viewMouseDown(obj: *void, cmd: *void, e: *void) {
+    local w = viewState(obj)
+    if w != nil { mouseButton(w, e, ElementState.Pressed, 0) }
+}
+fn viewMouseUp(obj: *void, cmd: *void, e: *void) {
+    local w = viewState(obj)
+    if w != nil { mouseButton(w, e, ElementState.Released, 0) }
+}
+fn viewRightMouseDown(obj: *void, cmd: *void, e: *void) {
+    local w = viewState(obj)
+    if w != nil { mouseButton(w, e, ElementState.Pressed, 1) }
+}
+fn viewRightMouseUp(obj: *void, cmd: *void, e: *void) {
+    local w = viewState(obj)
+    if w != nil { mouseButton(w, e, ElementState.Released, 1) }
+}
+fn viewOtherMouseDown(obj: *void, cmd: *void, e: *void) {
+    local w = viewState(obj)
+    if w != nil { mouseButton(w, e, ElementState.Pressed, 2) }
+}
+fn viewOtherMouseUp(obj: *void, cmd: *void, e: *void) {
+    local w = viewState(obj)
+    if w != nil { mouseButton(w, e, ElementState.Released, 2) }
+}
+
+fn viewMouseMoved(obj: *void, cmd: *void, e: *void) {
+    local w = viewState(obj)
+    if w == nil { return }
+    local p = cursorOf(w, e)
+    // A drag that leaves the view keeps reporting; only motion inside counts as "inside".
+    emit(w, WindowEvent.CursorMoved(DeviceId { id: 0 }, p))
+}
+
+fn viewMouseEntered(obj: *void, cmd: *void, e: *void) {
+    local w = viewState(obj)
+    if w == nil { return }
+    w.cursorInside = true
+    applyCursorVisibility(w)
+    emit(w, WindowEvent.CursorEntered(DeviceId { id: 0 }))
+    if w.closed { return }
+    emit(w, WindowEvent.CursorMoved(DeviceId { id: 0 }, cursorOf(w, e)))
+}
+
+fn viewMouseExited(obj: *void, cmd: *void, e: *void) {
+    local w = viewState(obj)
+    if w == nil { return }
+    w.cursorInside = false
+    applyCursorVisibility(w)
+    emit(w, WindowEvent.CursorLeft(DeviceId { id: 0 }))
+}
+
+fn phaseOf(event: *void) -> TouchPhase {
+    local ph = msgRetU(event, sel("phase"))
+    if ph == 0 { ph = msgRetU(event, sel("momentumPhase")) }
+    if (ph & (PHASE_BEGAN | PHASE_MAY_BEGIN)) != 0 { return TouchPhase.Started }
+    if (ph & PHASE_ENDED) != 0 { return TouchPhase.Ended }
+    if (ph & PHASE_CANCELLED) != 0 { return TouchPhase.Cancelled }
+    return TouchPhase.Moved
+}
+
+fn scrollDelta(event: *void, scale: f64) -> MouseScrollDelta {
+    local dx = msgRetD(event, sel("scrollingDeltaX"))
+    local dy = msgRetD(event, sel("scrollingDeltaY"))
+    if msgRetB(event, sel("hasPreciseScrollingDeltas")) != 0 {
+        return MouseScrollDelta.PixelDelta(PhysicalPositionF64 { x: dx * scale, y: dy * scale })
+    }
+    return MouseScrollDelta.LineDelta(dx as f32, dy as f32)
+}
+
+fn viewScrollWheel(obj: *void, cmd: *void, e: *void) {
+    local w = viewState(obj)
+    if w == nil { return }
+    updateModifiers(w, e)
+    if w.closed { return }
+    emit(w, WindowEvent.MouseWheel(DeviceId { id: 0 }, scrollDelta(e, scaleOfWindow(w)), phaseOf(e)))
+}
+
+fn viewMagnify(obj: *void, cmd: *void, e: *void) {
+    local w = viewState(obj)
+    if w == nil { return }
+    emit(w, WindowEvent.PinchGesture(DeviceId { id: 0 }, msgRetD(e, sel("magnification")), phaseOf(e)))
+}
+
+fn viewRotate(obj: *void, cmd: *void, e: *void) {
+    local w = viewState(obj)
+    if w == nil { return }
+    emit(w, WindowEvent.RotationGesture(DeviceId { id: 0 }, msgRetF(e, sel("rotation")), phaseOf(e)))
+}
+
+fn viewDrawRect(obj: *void, cmd: *void) {
+    local w = viewState(obj)
+    if w == nil { return }
+    coreRequestRedraw(w.id)
+    // During a live resize AppKit runs its own loop inside sendEvent: draw at once.
+    if msgRetB(obj, sel("inLiveResize")) != 0 { coreRedrawNow(w.id, false) }
+}
+
+fn viewResetCursorRects(obj: *void, cmd: *void) {
+    local w = viewState(obj)
+    if w == nil { return }
+    local b = msgRetRect(obj, sel("bounds"))
+    msgRectP(obj, sel("addCursorRect:cursor:"), b, nsCursor(w.cursor))
+}
+
+fn viewAppearanceChanged(obj: *void, cmd: *void) {
+    local w = viewState(obj)
+    if w == nil { return }
+    local t = themeOfAppearance(send(obj, "effectiveAppearance"))
+    if t != w.theme && !w.creating {
+        w.theme = t
+        emit(w, WindowEvent.ThemeChanged(t))
+    }
+}
+
+/// Every file URL of a drag, as paths, through `f`.
+fn draggedPaths(w: *MacWindow, info: *void, dropped: bool) -> u64 {
+    local pb = send(info, "draggingPasteboard")
+    if pb == nil { return 0 }
+    local classes = msgP(cls("NSArray"), sel("arrayWithObject:"), cls("NSURL"))
+    local urls = msgPP(pb, sel("readObjectsForClasses:options:"), classes, nil)
+    if urls == nil { return 0 }
+    local n = msgRetU(urls, sel("count"))
+    for i in 0..n {
+        if w.closed { return n }
+        local url = msgU(urls, sel("objectAtIndex:"), i)
+        local path = coreInternStr(strOf(send(url, "path")))
+        if dropped {
+            emit(w, WindowEvent.DroppedFile(path))
+        } else {
+            emit(w, WindowEvent.HoveredFile(path))
+        }
+    }
+    return n
+}
+
+fn viewDraggingEntered(obj: *void, cmd: *void, info: *void) -> u64 {
+    local w = viewState(obj)
+    if w == nil { return 0 }
+    if draggedPaths(w, info, false) == 0 { return 0 }
+    return 1
+}
+
+fn viewDraggingExited(obj: *void, cmd: *void, info: *void) {
+    local w = viewState(obj)
+    if w == nil { return }
+    emit(w, WindowEvent.HoveredFileCancelled)
+}
+
+fn viewPerformDrag(obj: *void, cmd: *void, info: *void) -> u8 {
+    local w = viewState(obj)
+    if w == nil { return 0 }
+    draggedPaths(w, info, true)
+    return 1
+}
+
+// ---- XLWindowDelegate methods ------------------------------------------------------------------
+
+fn delShouldClose(obj: *void, cmd: *void, sender: *void) -> u8 {
+    local w = delegateState(obj)
+    if w != nil { emit(w, WindowEvent.CloseRequested) }
+    return 0
+}
+
+fn checkResize(w: *MacWindow) {
+    local s = innerSizeOf(w)
+    if s.width == w.lastWidth && s.height == w.lastHeight { return }
+    w.lastWidth = s.width
+    w.lastHeight = s.height
+    if !w.creating { emit(w, WindowEvent.Resized(s)) }
+}
+
+fn delDidResize(obj: *void, cmd: *void, n: *void) {
+    local w = delegateState(obj)
+    if w == nil { return }
+    checkResize(w)
+    if w.closed { return }
+    if msgRetB(w.ns, sel("inLiveResize")) != 0 { coreRedrawNow(w.id, false) }
+}
+
+fn delDidMove(obj: *void, cmd: *void, n: *void) {
+    local w = delegateState(obj)
+    if w == nil { return }
+    local p = outerPositionOf(w)
+    if p.x == w.lastX && p.y == w.lastY { return }
+    w.lastX = p.x
+    w.lastY = p.y
+    if w.creating { return }
+    emit(w, WindowEvent.Moved(p))
+}
+
+fn delDidBecomeKey(obj: *void, cmd: *void, n: *void) {
+    local w = delegateState(obj)
+    if w != nil { emit(w, WindowEvent.Focused(true)) }
+}
+
+fn delDidResignKey(obj: *void, cmd: *void, n: *void) {
+    local w = delegateState(obj)
+    if w == nil { return }
+    // The key-up events of held modifiers go to the next window: reset them here.
+    if w.mods != 0 || w.sides != 0 {
+        w.mods = 0
+        w.sides = 0
+        emit(w, WindowEvent.ModifiersChanged(Modifiers { state: ModifiersState { bits: 0 }, pressed: 0 }))
+        if w.closed { return }
+    }
+    emit(w, WindowEvent.Focused(false))
+}
+
+fn delBackingChanged(obj: *void, cmd: *void, n: *void) {
+    local w = delegateState(obj)
+    if w == nil { return }
+    local s = scaleOfWindow(w)
+    if s == w.scale { return }
+    w.scale = s
+    local size = innerSizeOf(w)
+    emit(w, WindowEvent.ScaleFactorChanged(s, size))
+    if w.closed { return }
+    checkResize(w)
+}
+
+fn delOcclusionChanged(obj: *void, cmd: *void, n: *void) {
+    local w = delegateState(obj)
+    if w == nil { return }
+    local visible = (msgRetU(w.ns, sel("occlusionState")) & OCCLUSION_VISIBLE) != 0
+    if visible == !w.occluded { return }
+    w.occluded = !visible
+    emit(w, WindowEvent.Occluded(!visible))
+}
+
+fn delEnterFullscreen(obj: *void, cmd: *void, n: *void) {
+    local w = delegateState(obj)
+    if w != nil { w.fullscreen = true }
+}
+
+fn delExitFullscreen(obj: *void, cmd: *void, n: *void) {
+    local w = delegateState(obj)
+    if w != nil { w.fullscreen = false }
+}
+
+// ---- application delegate --------------------------------------------------------------------
+
+/// Cmd+Q and the Quit menu item: end the loop instead of killing the process.
+fn appShouldTerminate(obj: *void, cmd: *void, sender: *void) -> u64 {
+    coreState().exitRequested = true
+    return 0
+}
+
+// ---- class registration ------------------------------------------------------------------------
+
+fn addMethod(c: *void, name: *u8, imp: usize, types: *u8) {
+    class_addMethod(c, sel(name), imp as *void, types)
+}
+
+fn makeClass(superName: *u8, name: *u8) -> *void {
+    local existing = objc_getClass(name)
+    if existing != nil { return existing }
+    local c = objc_allocateClassPair(objc_getClass(superName), name, 0)
+    class_addIvar(c, "xlState", 8, 3, "^v")
+    return c
+}
+
+fn ivarOffset(c: *void) -> usize {
+    return ivar_getOffset(class_getInstanceVariable(c, "xlState")) as usize
+}
+
+fn registerClasses(m: *MacState) {
+    local win = objc_getClass("XLWindow")
+    if win == nil {
+        win = objc_allocateClassPair(objc_getClass("NSWindow"), "XLWindow", 0)
+        addMethod(win, "canBecomeKeyWindow", viewYes as usize, "c@:")
+        addMethod(win, "canBecomeMainWindow", viewYes as usize, "c@:")
+        objc_registerClassPair(win)
+    }
+    m.windowClass = win
+
+    local view = objc_getClass("XLView")
+    if view == nil {
+        view = makeClass("NSView", "XLView")
+        addMethod(view, "isFlipped", viewYes as usize, "c@:")
+        addMethod(view, "acceptsFirstResponder", viewYes as usize, "c@:")
+        addMethod(view, "acceptsFirstMouse:", viewYesArg as usize, "c@:@")
+        addMethod(view, "keyDown:", viewKeyDown as usize, "v@:@")
+        addMethod(view, "keyUp:", viewKeyUp as usize, "v@:@")
+        addMethod(view, "flagsChanged:", viewFlagsChanged as usize, "v@:@")
+        addMethod(view, "mouseDown:", viewMouseDown as usize, "v@:@")
+        addMethod(view, "mouseUp:", viewMouseUp as usize, "v@:@")
+        addMethod(view, "rightMouseDown:", viewRightMouseDown as usize, "v@:@")
+        addMethod(view, "rightMouseUp:", viewRightMouseUp as usize, "v@:@")
+        addMethod(view, "otherMouseDown:", viewOtherMouseDown as usize, "v@:@")
+        addMethod(view, "otherMouseUp:", viewOtherMouseUp as usize, "v@:@")
+        addMethod(view, "mouseMoved:", viewMouseMoved as usize, "v@:@")
+        addMethod(view, "mouseDragged:", viewMouseMoved as usize, "v@:@")
+        addMethod(view, "rightMouseDragged:", viewMouseMoved as usize, "v@:@")
+        addMethod(view, "otherMouseDragged:", viewMouseMoved as usize, "v@:@")
+        addMethod(view, "mouseEntered:", viewMouseEntered as usize, "v@:@")
+        addMethod(view, "mouseExited:", viewMouseExited as usize, "v@:@")
+        addMethod(view, "scrollWheel:", viewScrollWheel as usize, "v@:@")
+        addMethod(view, "magnifyWithEvent:", viewMagnify as usize, "v@:@")
+        addMethod(view, "rotateWithEvent:", viewRotate as usize, "v@:@")
+        addMethod(view, "drawRect:", viewDrawRect as usize, "v@:{CGRect={CGPoint=dd}{CGSize=dd}}")
+        addMethod(view, "resetCursorRects", viewResetCursorRects as usize, "v@:")
+        addMethod(view, "viewDidChangeEffectiveAppearance", viewAppearanceChanged as usize, "v@:")
+        addMethod(view, "draggingEntered:", viewDraggingEntered as usize, "Q@:@")
+        addMethod(view, "draggingExited:", viewDraggingExited as usize, "v@:@")
+        addMethod(view, "prepareForDragOperation:", viewYesArg as usize, "c@:@")
+        addMethod(view, "performDragOperation:", viewPerformDrag as usize, "c@:@")
+        addMethod(view, "insertText:replacementRange:", xlwMacInsertTextImp as usize, "v@:@{_NSRange=QQ}")
+        addMethod(view, "setMarkedText:selectedRange:replacementRange:", xlwMacSetMarkedTextImp as usize, "v@:@{_NSRange=QQ}{_NSRange=QQ}")
+        addMethod(view, "unmarkText", imeUnmark as usize, "v@:")
+        addMethod(view, "hasMarkedText", imeHasMarked as usize, "c@:")
+        addMethod(view, "markedRange", xlwMacMarkedRangeImp as usize, "{_NSRange=QQ}@:")
+        addMethod(view, "selectedRange", xlwMacSelectedRangeImp as usize, "{_NSRange=QQ}@:")
+        addMethod(view, "validAttributesForMarkedText", imeValidAttributes as usize, "@@:")
+        addMethod(view, "attributedSubstringForProposedRange:actualRange:", xlwMacAttributedSubstringImp as usize, "@@:{_NSRange=QQ}^{_NSRange=QQ}")
+        addMethod(view, "characterIndexForPoint:", xlwMacCharacterIndexImp as usize, "Q@:{CGPoint=dd}")
+        addMethod(view, "firstRectForCharacterRange:actualRange:", xlwMacFirstRectImp as usize, "{CGRect={CGPoint=dd}{CGSize=dd}}@:{_NSRange=QQ}^{_NSRange=QQ}")
+        addMethod(view, "doCommandBySelector:", imeDoCommand as usize, "v@::")
+        local proto = objc_getProtocol("NSTextInputClient")
+        if proto != nil { class_addProtocol(view, proto) }
+        objc_registerClassPair(view)
+    }
+    m.viewClass = view
+    m.viewIvar = ivarOffset(view)
+
+    local del = objc_getClass("XLWindowDelegate")
+    if del == nil {
+        del = makeClass("NSObject", "XLWindowDelegate")
+        addMethod(del, "windowShouldClose:", delShouldClose as usize, "c@:@")
+        addMethod(del, "windowDidResize:", delDidResize as usize, "v@:@")
+        addMethod(del, "windowDidMove:", delDidMove as usize, "v@:@")
+        addMethod(del, "windowDidBecomeKey:", delDidBecomeKey as usize, "v@:@")
+        addMethod(del, "windowDidResignKey:", delDidResignKey as usize, "v@:@")
+        addMethod(del, "windowDidChangeBackingProperties:", delBackingChanged as usize, "v@:@")
+        addMethod(del, "windowDidChangeOcclusionState:", delOcclusionChanged as usize, "v@:@")
+        addMethod(del, "windowDidEnterFullScreen:", delEnterFullscreen as usize, "v@:@")
+        addMethod(del, "windowDidExitFullScreen:", delExitFullscreen as usize, "v@:@")
+        objc_registerClassPair(del)
+    }
+    m.delegateClass = del
+    m.delegateIvar = ivarOffset(del)
+
+    local app = objc_getClass("XLAppDelegate")
+    if app == nil {
+        app = objc_allocateClassPair(objc_getClass("NSObject"), "XLAppDelegate", 0)
+        addMethod(app, "applicationShouldTerminate:", appShouldTerminate as usize, "Q@:@")
+        objc_registerClassPair(app)
+    }
+    m.appDelegateClass = app
+}
+
+/// The application menu: About-less, with Hide (Cmd+H) and Quit (Cmd+Q), plus a Window menu
+/// with Minimize (Cmd+M) and Close (Cmd+W).
+fn buildMenu(m: *MacState) {
+    local bar = send(send(cls("NSMenu"), "alloc"), "init")
+    local appItem = send(send(cls("NSMenuItem"), "alloc"), "init")
+    msgP(bar, sel("addItem:"), appItem)
+    local appMenu = send(send(cls("NSMenu"), "alloc"), "init")
+    menuItem(appMenu, "Hide", "hide:", "h")
+    menuItem(appMenu, "Quit", "terminate:", "q")
+    msgP(appItem, sel("setSubmenu:"), appMenu)
+
+    local winItem = send(send(cls("NSMenuItem"), "alloc"), "init")
+    msgP(bar, sel("addItem:"), winItem)
+    local winMenu = msgP(send(cls("NSMenu"), "alloc"), sel("initWithTitle:"), nsString("Window"))
+    menuItem(winMenu, "Minimize", "performMiniaturize:", "m")
+    menuItem(winMenu, "Close", "performClose:", "w")
+    msgP(winItem, sel("setSubmenu:"), winMenu)
+    msgP(m.app, sel("setWindowsMenu:"), winMenu)
+    msgP(m.app, sel("setMainMenu:"), bar)
+}
+
+fn menuItem(menu: *void, title: str, action: *u8, key: str) {
+    local item = msgPPP(send(cls("NSMenuItem"), "alloc"), sel("initWithTitle:action:keyEquivalent:"),
+        nsString(title), sel(action), nsString(key))
+    msgP(menu, sel("addItem:"), item)
+    send(item, "release")
+}
+
+// ---- contract: process -------------------------------------------------------------------------
+
+export fn platformInit() -> bool {
+    if gMac != nil { return true }
+    local m = new MacState()
+    gMac = m
+    m.betweenPool = objc_autoreleasePoolPush()
+    local app = send(cls("NSApplication"), "sharedApplication")
+    if app == nil {
+        coreSetError(0, "NSApplication is not available")
+        return false
+    }
+    m.app = app
+    registerClasses(m)
+    m.appDelegate = send(send(m.appDelegateClass, "alloc"), "init")
+    msgP(app, sel("setDelegate:"), m.appDelegate)
+    // Regular: a Dock icon and a menu bar, even when started from a terminal.
+    msgI(app, sel("setActivationPolicy:"), 0)
+    buildMenu(m)
+    send(app, "finishLaunching")
+    m.runLoopMode = send(nsString("kCFRunLoopDefaultMode"), "retain")
+    return true
+}
+
+export fn platformNowNanos() -> i64 {
+    // CLOCK_UPTIME_RAW: monotonic, does not count sleep.
+    return clock_gettime_nsec_np(8) as i64
+}
+
+/// Raw device input from the events the application receives.
+fn deviceInput(event: *void) {
+    local t = msgRetU(event, sel("type"))
+    if t == EV_MOUSE_MOVED || t == EV_LEFT_DRAGGED || t == EV_RIGHT_DRAGGED || t == EV_OTHER_DRAGGED {
+        local dx = msgRetD(event, sel("deltaX"))
+        local dy = msgRetD(event, sel("deltaY"))
+        if dx != 0.0 || dy != 0.0 {
+            local ev = DeviceEvent.MouseMotion(dx, dy)
+            coreDeviceEvent(0, &ev)
+        }
+    } else if t == EV_SCROLL {
+        local ev = DeviceEvent.MouseWheel(scrollDelta(event, 1.0))
+        coreDeviceEvent(0, &ev)
+    } else if t == EV_LEFT_DOWN || t == EV_LEFT_UP || t == EV_RIGHT_DOWN || t == EV_RIGHT_UP || t == EV_OTHER_DOWN || t == EV_OTHER_UP {
+        local n = msgRetI(event, sel("buttonNumber"))
+        local down = t == EV_LEFT_DOWN || t == EV_RIGHT_DOWN || t == EV_OTHER_DOWN
+        local ev = DeviceEvent.Button(n as u32, down ? ElementState.Pressed : ElementState.Released)
+        coreDeviceEvent(0, &ev)
+    }
+}
+
+fn freeDead(m: *MacState) {
+    while m.dead.length() > 0 {
+        local w = m.dead.pop()
+        delete w
+    }
+}
+
+export fn platformPump(timeoutNanos: i64) {
+    local m = mac()
+    if m == nil { return }
+    objc_autoreleasePoolPop(m.betweenPool)
+    local pool = objc_autoreleasePoolPush()
+    freeDead(m)
+    local until: *void = nil
+    if timeoutNanos < 0 {
+        until = send(cls("NSDate"), "distantFuture")
+    } else if timeoutNanos == 0 {
+        until = send(cls("NSDate"), "distantPast")
+    } else {
+        until = msgD(cls("NSDate"), sel("dateWithTimeIntervalSinceNow:"), (timeoutNanos as f64) / 1.0e9)
+    }
+    local nextSel = sel("nextEventMatchingMask:untilDate:inMode:dequeue:")
+    local past = send(cls("NSDate"), "distantPast")
+    local event = msgNextEvent(m.app, nextSel, 0xFFFFFFFFFFFFFFFF, until, m.runLoopMode, true)
+    while event != nil {
+        local inner = objc_autoreleasePoolPush()
+        if msgRetU(event, sel("type")) != EV_APP_DEFINED {
+            deviceInput(event)
+            msgP(m.app, sel("sendEvent:"), event)
+        }
+        objc_autoreleasePoolPop(inner)
+        if coreState().exitRequested { break }
+        event = msgNextEvent(m.app, nextSel, 0xFFFFFFFFFFFFFFFF, past, m.runLoopMode, true)
+    }
+    send(m.app, "updateWindows")
+    objc_autoreleasePoolPop(pool)
+    m.betweenPool = objc_autoreleasePoolPush()
+}
+
+export fn platformWakeUp() {
+    local m = mac()
+    if m == nil { return }
+    local pool = objc_autoreleasePoolPush()
+    local event = msgOtherEvent(cls("NSEvent"),
+        sel("otherEventWithType:location:modifierFlags:timestamp:windowNumber:context:subtype:data1:data2:"),
+        EV_APP_DEFINED, NSPoint { x: 0.0, y: 0.0 }, 0, 0.0, 0, nil, 0, 0, 0)
+    msgPB(m.app, sel("postEvent:atStart:"), event, false)
+    objc_autoreleasePoolPop(pool)
+}
+
+export fn platformShutdown() {
+    local m = mac()
+    if m == nil { return }
+    for i in 0..m.windows.length() {
+        local w = *m.windows.get(i)
+        if !w.closed { closeNative(w) }
+    }
+    if m.cursorHidden {
+        send(cls("NSCursor"), "unhide")
+        m.cursorHidden = false
+    }
+    objc_autoreleasePoolPop(m.betweenPool)
+    m.betweenPool = objc_autoreleasePoolPush()
+}
+
+fn monitorOf(screen: *void, primary: bool, primaryH: f64) -> MonitorInfo {
+    local f = msgRetRect(screen, sel("frame"))
+    local s = msgRetD(screen, sel("backingScaleFactor"))
+    if s <= 0.0 { s = 1.0 }
+    local desc = send(screen, "deviceDescription")
+    local num = msgP(desc, sel("objectForKey:"), nsString("NSScreenNumber"))
+    local native: u64 = 0
+    if num != nil { native = msgRetU(num, sel("unsignedIntValue")) }
+    local fps: i64 = 0
+    if msgPRetB(screen, sel("respondsToSelector:"), sel("maximumFramesPerSecond")) != 0 {
+        fps = msgRetI(screen, sel("maximumFramesPerSecond"))
+    }
+    return MonitorInfo {
+        position: PhysicalPosition { x: toPx(f.x, s), y: toPx(primaryH - (f.y + f.height), s) },
+        size: PhysicalSize { width: toPxU(f.width, s), height: toPxU(f.height, s) },
+        scaleFactor: s,
+        refreshRateMillihertz: (fps * 1000) as u32,
+        primary: primary,
+        native: native
+    }
+}
+
+export fn platformMonitors(out: *Vec<MonitorInfo>) {
+    local screens = send(cls("NSScreen"), "screens")
+    if screens == nil { return }
+    local h = primaryHeight()
+    local n = msgRetU(screens, sel("count"))
+    for i in 0..n {
+        out.push(monitorOf(msgU(screens, sel("objectAtIndex:"), i), i == 0, h))
+    }
+}
+
+export fn platformPrimaryMonitor() -> Option<MonitorInfo> {
+    local screens = send(cls("NSScreen"), "screens")
+    if screens == nil || msgRetU(screens, sel("count")) == 0 { return Option.None }
+    return Option.Some(monitorOf(msgU(screens, sel("objectAtIndex:"), 0), true, primaryHeight()))
+}
+
+fn themeOfAppearance(appearance: *void) -> Theme {
+    if appearance == nil { return Theme.Light }
+    local name = strOf(send(appearance, "name"))
+    for i in 0..name.len {
+        if i + 4 <= name.len && name[i] == b'D' && name[i + 1] == b'a' && name[i + 2] == b'r' && name[i + 3] == b'k' {
+            return Theme.Dark
+        }
+    }
+    return Theme.Light
+}
+
+export fn platformSystemTheme() -> Option<Theme> {
+    local m = mac()
+    if m == nil { return Option.None }
+    if msgPRetB(m.app, sel("respondsToSelector:"), sel("effectiveAppearance")) == 0 { return Option.Some(Theme.Light) }
+    return Option.Some(themeOfAppearance(send(m.app, "effectiveAppearance")))
+}
+
+export fn platformRawDisplayHandle() -> RawDisplayHandle { return RawDisplayHandle.AppKit }
+
+// ---- contract: windows -------------------------------------------------------------------------
+
+fn styleMask(decorated: bool, resizable: bool, buttons: u32) -> u64 {
+    local style: u64 = 0
+    if decorated {
+        style = STYLE_TITLED
+        if (buttons & BUTTON_CLOSE) != 0 { style |= STYLE_CLOSABLE }
+        if (buttons & BUTTON_MINIMIZE) != 0 { style |= STYLE_MINIATURIZABLE }
+    }
+    if resizable { style |= STYLE_RESIZABLE }
+    return style
+}
+
+fn applyZoomButton(w: *MacWindow) {
+    local zoom = msgU(w.ns, sel("standardWindowButton:"), 2)
+    if zoom != nil { msgB(zoom, sel("setEnabled:"), w.resizable && (w.buttons & BUTTON_MAXIMIZE) != 0) }
+}
+
+fn levelOf(l: WindowLevel) -> i64 {
+    switch l {
+        case WindowLevel.AlwaysOnTop { return 3 }
+        case WindowLevel.AlwaysOnBottom { return -1 }
+        default { return 0 }
+    }
+}
+
+fn appearanceFor(t: Option<Theme>) -> *void {
+    switch t {
+        case Option.Some(th) {
+            local name = th == Theme.Dark ? "NSAppearanceNameDarkAqua" : "NSAppearanceNameAqua"
+            return msgP(cls("NSAppearance"), sel("appearanceNamed:"), nsString(name))
+        }
+        case Option.None { return nil }
+    }
+}
+
+export fn pwCreate(attrs: *WindowAttributes, id: u64) -> *void {
+    local m = mac()
+    if m == nil {
+        coreSetError(0, "the macOS backend is not initialized")
+        return nil
+    }
+    local pool = objc_autoreleasePoolPush()
+    local scale = mainScreenScale()
+    local size = LogicalSize { width: 800.0, height: 600.0 }
+    switch attrs.innerSize {
+        case Option.Some(s) { size = sizeToLogical(s, scale) }
+        case Option.None { }
+    }
+    local rect = nsRect(0.0, 0.0, size.width, size.height)
+    local w = new MacWindow()
+    w.id = id
+    w.resizable = attrs.resizable
+    w.decorated = attrs.decorations
+    w.buttons = attrs.enabledButtons
+    w.cursor = attrs.cursor
+    w.cursorVisible = true
+    w.imeAllowed = false
+    w.title = String(attrs.title)
+    w.creating = true
+
+    local ns = msgRectUUB(send(m.windowClass, "alloc"), sel("initWithContentRect:styleMask:backing:defer:"),
+        rect, styleMask(attrs.decorations, attrs.resizable, attrs.enabledButtons), BACKING_BUFFERED, false)
+    if ns == nil {
+        objc_autoreleasePoolPop(pool)
+        delete w
+        coreSetError(0, "NSWindow could not be created")
+        return nil
+    }
+    w.ns = ns
+    msgB(ns, sel("setReleasedWhenClosed:"), false)
+    msgP(ns, sel("setTitle:"), nsString(attrs.title))
+    msgU(ns, sel("setCollectionBehavior:"), BEHAVIOR_FULLSCREEN_PRIMARY)
+
+    local view = msgRect(send(m.viewClass, "alloc"), sel("initWithFrame:"), rect)
+    setState(view, m.viewIvar, w)
+    w.view = view
+    msgB(view, sel("setWantsLayer:"), true)
+    msgP(ns, sel("setContentView:"), view)
+    msgP(ns, sel("makeFirstResponder:"), view)
+    local area = msgRectUPP(send(cls("NSTrackingArea"), "alloc"), sel("initWithRect:options:owner:userInfo:"),
+        nsRect(0.0, 0.0, 0.0, 0.0), TRACK_ENTERED_EXITED | TRACK_MOUSE_MOVED | TRACK_ACTIVE_ALWAYS | TRACK_IN_VISIBLE_RECT, view, nil)
+    msgP(view, sel("addTrackingArea:"), area)
+    send(area, "release")
+    local types = msgP(cls("NSArray"), sel("arrayWithObject:"), nsString("public.file-url"))
+    msgP(view, sel("registerForDraggedTypes:"), types)
+
+    local del = send(send(m.delegateClass, "alloc"), "init")
+    setState(del, m.delegateIvar, w)
+    w.delegate = del
+    msgP(ns, sel("setDelegate:"), del)
+
+    switch attrs.minInnerSize {
+        case Option.Some(s) {
+            local l = sizeToLogical(s, scale)
+            msgSize(ns, sel("setContentMinSize:"), NSSize { width: l.width, height: l.height })
+        }
+        case Option.None { }
+    }
+    switch attrs.maxInnerSize {
+        case Option.Some(s) {
+            local l = sizeToLogical(s, scale)
+            msgSize(ns, sel("setContentMaxSize:"), NSSize { width: l.width, height: l.height })
+        }
+        case Option.None { }
+    }
+    switch attrs.position {
+        case Option.Some(p) {
+            local l = positionToLogical(p, scale)
+            msgPoint(ns, sel("setFrameTopLeftPoint:"), NSPoint { x: l.x, y: primaryHeight() - l.y })
+        }
+        case Option.None { send(ns, "center") }
+    }
+    if attrs.transparent {
+        msgB(ns, sel("setOpaque:"), false)
+        msgP(ns, sel("setBackgroundColor:"), send(cls("NSColor"), "clearColor"))
+    }
+    msgI(ns, sel("setLevel:"), levelOf(attrs.windowLevel))
+    local app = appearanceFor(attrs.preferredTheme)
+    if app != nil { msgP(ns, sel("setAppearance:"), app) }
+    applyZoomButton(w)
+
+    w.scale = scaleOfWindow(w)
+    local inner = innerSizeOf(w)
+    w.lastWidth = inner.width
+    w.lastHeight = inner.height
+    local pos = outerPositionOf(w)
+    w.lastX = pos.x
+    w.lastY = pos.y
+    w.theme = themeOfAppearance(send(view, "effectiveAppearance"))
+    m.windows.push(w)
+
+    if attrs.visible {
+        if attrs.active {
+            msgP(ns, sel("makeKeyAndOrderFront:"), nil)
+            msgB(m.app, sel("activateIgnoringOtherApps:"), true)
+        } else {
+            msgP(ns, sel("orderFront:"), nil)
+        }
+    }
+    if attrs.maximized && msgRetB(ns, sel("isZoomed")) == 0 { msgP(ns, sel("zoom:"), nil) }
+    if attrs.fullscreen == Fullscreen.Borderless { msgP(ns, sel("toggleFullScreen:"), nil) }
+    // The size and position after showing are the initial ones: no Resized/Moved for them.
+    inner = innerSizeOf(w)
+    w.lastWidth = inner.width
+    w.lastHeight = inner.height
+    pos = outerPositionOf(w)
+    w.lastX = pos.x
+    w.lastY = pos.y
+    w.theme = themeOfAppearance(send(view, "effectiveAppearance"))
+    w.creating = false
+    objc_autoreleasePoolPop(pool)
+    return w as *void
+}
+
+fn closeNative(w: *MacWindow) {
+    local m = mac()
+    w.closed = true
+    if w.cursorInside && !w.cursorVisible && m.cursorHidden {
+        send(cls("NSCursor"), "unhide")
+        m.cursorHidden = false
+    }
+    setState(w.view, m.viewIvar, nil)
+    setState(w.delegate, m.delegateIvar, nil)
+    msgP(w.ns, sel("setDelegate:"), nil)
+    send(w.ns, "close")
+    // Release later: the close may come from inside a method of these objects.
+    send(w.ns, "autorelease")
+    send(w.view, "autorelease")
+    send(w.delegate, "autorelease")
+}
+
+export fn pwDestroy(p: *void) {
+    local w = p as *MacWindow
+    local m = mac()
+    if w.closed { return }
+    closeNative(w)
+    for i in 0..m.windows.length() {
+        if *m.windows.get(i) == w {
+            m.windows.remove(i)
+            break
+        }
+    }
+    m.dead.push(w)
+}
+
+export fn pwTitle(p: *void) -> str {
+    local w = p as *MacWindow
+    return w.title.asStr()
+}
+
+export fn pwSetTitle(p: *void, title: str) {
+    local w = p as *MacWindow
+    w.title = String(title)
+    local pool = objc_autoreleasePoolPush()
+    msgP(w.ns, sel("setTitle:"), nsString(title))
+    objc_autoreleasePoolPop(pool)
+}
+
+export fn pwInnerSize(p: *void) -> PhysicalSize {
+    return innerSizeOf(p as *MacWindow)
+}
+
+export fn pwOuterSize(p: *void) -> PhysicalSize {
+    local w = p as *MacWindow
+    local f = msgRetRect(w.ns, sel("frame"))
+    local s = scaleOfWindow(w)
+    return PhysicalSize { width: toPxU(f.width, s), height: toPxU(f.height, s) }
+}
+
+export fn pwInnerPosition(p: *void) -> PhysicalPosition {
+    local w = p as *MacWindow
+    local f = msgRetRect(w.ns, sel("frame"))
+    local c = msgRectRetRect(w.ns, sel("contentRectForFrameRect:"), f)
+    local s = scaleOfWindow(w)
+    return PhysicalPosition { x: toPx(c.x, s), y: toPx(primaryHeight() - (c.y + c.height), s) }
+}
+
+export fn pwOuterPosition(p: *void) -> PhysicalPosition {
+    return outerPositionOf(p as *MacWindow)
+}
+
+export fn pwSetOuterPosition(p: *void, position: Position) {
+    local w = p as *MacWindow
+    local l = positionToLogical(position, scaleOfWindow(w))
+    msgPoint(w.ns, sel("setFrameTopLeftPoint:"), NSPoint { x: l.x, y: primaryHeight() - l.y })
+}
+
+export fn pwRequestInnerSize(p: *void, size: Size) -> bool {
+    local w = p as *MacWindow
+    local l = sizeToLogical(size, scaleOfWindow(w))
+    // Keep the top-left corner where it is: AppKit grows windows from the bottom-left.
+    local f = msgRetRect(w.ns, sel("frame"))
+    local top = f.y + f.height
+    msgSize(w.ns, sel("setContentSize:"), NSSize { width: l.width, height: l.height })
+    local g = msgRetRect(w.ns, sel("frame"))
+    msgPoint(w.ns, sel("setFrameTopLeftPoint:"), NSPoint { x: g.x, y: top })
+    return true
+}
+
+export fn pwSetMinInnerSize(p: *void, size: Option<Size>) {
+    local w = p as *MacWindow
+    local s = NSSize { width: 0.0, height: 0.0 }
+    switch size {
+        case Option.Some(v) {
+            local l = sizeToLogical(v, scaleOfWindow(w))
+            s = NSSize { width: l.width, height: l.height }
+        }
+        case Option.None { }
+    }
+    msgSize(w.ns, sel("setContentMinSize:"), s)
+}
+
+export fn pwSetMaxInnerSize(p: *void, size: Option<Size>) {
+    local w = p as *MacWindow
+    local s = NSSize { width: 3.4028234663852886e38, height: 3.4028234663852886e38 }
+    switch size {
+        case Option.Some(v) {
+            local l = sizeToLogical(v, scaleOfWindow(w))
+            s = NSSize { width: l.width, height: l.height }
+        }
+        case Option.None { }
+    }
+    msgSize(w.ns, sel("setContentMaxSize:"), s)
+}
+
+export fn pwScaleFactor(p: *void) -> f64 {
+    return scaleOfWindow(p as *MacWindow)
+}
+
+export fn pwSetVisible(p: *void, visible: bool) {
+    local w = p as *MacWindow
+    if visible {
+        msgP(w.ns, sel("makeKeyAndOrderFront:"), nil)
+    } else {
+        msgP(w.ns, sel("orderOut:"), nil)
+    }
+}
+
+export fn pwIsVisible(p: *void) -> bool {
+    local w = p as *MacWindow
+    return msgRetB(w.ns, sel("isVisible")) != 0
+}
+
+export fn pwSetResizable(p: *void, resizable: bool) {
+    local w = p as *MacWindow
+    w.resizable = resizable
+    if !w.fullscreen {
+        msgU(w.ns, sel("setStyleMask:"), styleMask(w.decorated, resizable, w.buttons))
+        applyZoomButton(w)
+    }
+}
+
+export fn pwIsResizable(p: *void) -> bool {
+    return (p as *MacWindow).resizable
+}
+
+export fn pwSetMinimized(p: *void, minimized: bool) {
+    local w = p as *MacWindow
+    if minimized {
+        msgP(w.ns, sel("miniaturize:"), nil)
+    } else {
+        msgP(w.ns, sel("deminiaturize:"), nil)
+    }
+}
+
+export fn pwIsMinimized(p: *void) -> bool {
+    local w = p as *MacWindow
+    return msgRetB(w.ns, sel("isMiniaturized")) != 0
+}
+
+export fn pwSetMaximized(p: *void, maximized: bool) {
+    local w = p as *MacWindow
+    local zoomed = msgRetB(w.ns, sel("isZoomed")) != 0
+    if zoomed != maximized { msgP(w.ns, sel("zoom:"), nil) }
+}
+
+export fn pwIsMaximized(p: *void) -> bool {
+    local w = p as *MacWindow
+    return msgRetB(w.ns, sel("isZoomed")) != 0
+}
+
+export fn pwSetDecorations(p: *void, decorations: bool) {
+    local w = p as *MacWindow
+    w.decorated = decorations
+    if !w.fullscreen {
+        msgU(w.ns, sel("setStyleMask:"), styleMask(decorations, w.resizable, w.buttons))
+        msgP(w.ns, sel("makeFirstResponder:"), w.view)
+        applyZoomButton(w)
+    }
+}
+
+export fn pwIsDecorated(p: *void) -> bool {
+    return (p as *MacWindow).decorated
+}
+
+export fn pwSetTransparent(p: *void, transparent: bool) {
+    local w = p as *MacWindow
+    msgB(w.ns, sel("setOpaque:"), !transparent)
+    if transparent {
+        msgP(w.ns, sel("setBackgroundColor:"), send(cls("NSColor"), "clearColor"))
+    } else {
+        msgP(w.ns, sel("setBackgroundColor:"), send(cls("NSColor"), "windowBackgroundColor"))
+    }
+}
+
+export fn pwSetFullscreen(p: *void, mode: Fullscreen) {
+    local w = p as *MacWindow
+    local want = mode == Fullscreen.Borderless
+    if want != w.fullscreen { msgP(w.ns, sel("toggleFullScreen:"), nil) }
+}
+
+export fn pwFullscreen(p: *void) -> Fullscreen {
+    local w = p as *MacWindow
+    return w.fullscreen ? Fullscreen.Borderless : Fullscreen.Windowed
+}
+
+export fn pwSetWindowLevel(p: *void, level: WindowLevel) {
+    local w = p as *MacWindow
+    msgI(w.ns, sel("setLevel:"), levelOf(level))
+}
+
+export fn pwFocus(p: *void) {
+    local w = p as *MacWindow
+    msgB(mac().app, sel("activateIgnoringOtherApps:"), true)
+    msgP(w.ns, sel("makeKeyAndOrderFront:"), nil)
+}
+
+export fn pwHasFocus(p: *void) -> bool {
+    local w = p as *MacWindow
+    return msgRetB(w.ns, sel("isKeyWindow")) != 0
+}
+
+export fn pwRequestUserAttention(p: *void, kind: Option<UserAttentionType>) {
+    local w = p as *MacWindow
+    local app = mac().app
+    if w.attention != 0 {
+        msgI(app, sel("cancelUserAttentionRequest:"), w.attention)
+        w.attention = 0
+    }
+    switch kind {
+        case Option.Some(k) {
+            local t: u64 = k == UserAttentionType.Critical ? 0 : 10
+            w.attention = msgU(app, sel("requestUserAttention:"), t) as i64
+        }
+        case Option.None { }
+    }
+}
+
+export fn pwSetTheme(p: *void, theme: Option<Theme>) {
+    local w = p as *MacWindow
+    local pool = objc_autoreleasePoolPush()
+    msgP(w.ns, sel("setAppearance:"), appearanceFor(theme))
+    objc_autoreleasePoolPop(pool)
+}
+
+export fn pwTheme(p: *void) -> Theme {
+    local w = p as *MacWindow
+    return themeOfAppearance(send(w.ns, "effectiveAppearance"))
+}
+
+fn nsCursor(icon: CursorIcon) -> *void {
+    local c = cls("NSCursor")
+    switch icon {
+        case CursorIcon.Pointer { return send(c, "pointingHandCursor") }
+        case CursorIcon.Text { return send(c, "IBeamCursor") }
+        case CursorIcon.VerticalText { return send(c, "IBeamCursorForVerticalLayout") }
+        case CursorIcon.Crosshair, CursorIcon.Cell { return send(c, "crosshairCursor") }
+        case CursorIcon.Grab, CursorIcon.Move, CursorIcon.AllScroll { return send(c, "openHandCursor") }
+        case CursorIcon.Grabbing { return send(c, "closedHandCursor") }
+        case CursorIcon.NotAllowed, CursorIcon.NoDrop { return send(c, "operationNotAllowedCursor") }
+        case CursorIcon.ContextMenu { return send(c, "contextualMenuCursor") }
+        case CursorIcon.Copy { return send(c, "dragCopyCursor") }
+        case CursorIcon.Alias { return send(c, "dragLinkCursor") }
+        case CursorIcon.EResize, CursorIcon.WResize, CursorIcon.EwResize, CursorIcon.ColResize { return send(c, "resizeLeftRightCursor") }
+        case CursorIcon.NResize, CursorIcon.SResize, CursorIcon.NsResize, CursorIcon.RowResize { return send(c, "resizeUpDownCursor") }
+        default { return send(c, "arrowCursor") }
+    }
+}
+
+export fn pwSetCursorIcon(p: *void, icon: CursorIcon) {
+    local w = p as *MacWindow
+    w.cursor = icon
+    msgP(w.ns, sel("invalidateCursorRectsForView:"), w.view)
+    if w.cursorInside { send(nsCursor(icon), "set") }
+}
+
+/// Hides the cursor while it is over a window that asked for that; NSCursor hide/unhide are
+/// counted, so the backend keeps one hide at most.
+fn applyCursorVisibility(w: *MacWindow) {
+    local m = mac()
+    local hide = w.cursorInside && !w.cursorVisible
+    if hide && !m.cursorHidden {
+        send(cls("NSCursor"), "hide")
+        m.cursorHidden = true
+    } else if !hide && m.cursorHidden {
+        send(cls("NSCursor"), "unhide")
+        m.cursorHidden = false
+    }
+}
+
+export fn pwSetCursorVisible(p: *void, visible: bool) {
+    local w = p as *MacWindow
+    w.cursorVisible = visible
+    applyCursorVisibility(w)
+}
+
+export fn pwSetCursorPosition(p: *void, position: Position) -> bool {
+    local w = p as *MacWindow
+    local l = positionToLogical(position, scaleOfWindow(w))
+    local f = msgRetRect(w.ns, sel("frame"))
+    local c = msgRectRetRect(w.ns, sel("contentRectForFrameRect:"), f)
+    // CoreGraphics measures from the top-left of the primary display, in points.
+    local x = c.x + l.x
+    local y = primaryHeight() - (c.y + c.height) + l.y
+    if CGWarpMouseCursorPosition(CGPoint { x: x, y: y }) != 0 { return false }
+    CGAssociateMouseAndMouseCursorPosition(true)
+    return true
+}
+
+export fn pwSetCursorGrab(p: *void, mode: CursorGrabMode) -> bool {
+    switch mode {
+        case CursorGrabMode.None { return CGAssociateMouseAndMouseCursorPosition(true) == 0 }
+        case CursorGrabMode.Locked { return CGAssociateMouseAndMouseCursorPosition(false) == 0 }
+        default { return false }
+    }
+}
+
+export fn pwDragWindow(p: *void) -> bool {
+    local w = p as *MacWindow
+    local event = send(mac().app, "currentEvent")
+    if event == nil { return false }
+    msgP(w.ns, sel("performWindowDragWithEvent:"), event)
+    return true
+}
+
+export fn pwSetImeAllowed(p: *void, allowed: bool) {
+    local w = p as *MacWindow
+    if w.imeAllowed == allowed { return }
+    w.imeAllowed = allowed
+    if allowed {
+        imeEnable(w)
+        return
+    }
+    if w.marked.length() > 0 {
+        w.marked = String()
+        w.markedUtf16 = 0
+        local ctx = send(w.view, "inputContext")
+        if ctx != nil { send(ctx, "discardMarkedText") }
+    }
+    emit(w, WindowEvent.Ime(Ime.Disabled))
+}
+
+export fn pwSetImeCursorArea(p: *void, position: Position, size: Size) {
+    local w = p as *MacWindow
+    local scale = scaleOfWindow(w)
+    local l = positionToLogical(position, scale)
+    local s = sizeToLogical(size, scale)
+    w.imeX = l.x
+    w.imeY = l.y
+    w.imeW = s.width
+    w.imeH = s.height
+    local ctx = send(w.view, "inputContext")
+    if ctx != nil { send(ctx, "invalidateCharacterCoordinates") }
+}
+
+export fn pwCurrentMonitor(p: *void) -> Option<MonitorInfo> {
+    local w = p as *MacWindow
+    local screen = send(w.ns, "screen")
+    if screen == nil { return Option.None }
+    local screens = send(cls("NSScreen"), "screens")
+    local primary = screens != nil && msgRetU(screens, sel("count")) > 0 && msgU(screens, sel("objectAtIndex:"), 0) == screen
+    return Option.Some(monitorOf(screen, primary, primaryHeight()))
+}
+
+export fn pwRawWindowHandle(p: *void) -> RawWindowHandle {
+    local w = p as *MacWindow
+    return RawWindowHandle.AppKit(w.view, w.ns)
+}
+
+export fn pwRequestRedraw(p: *void) { }

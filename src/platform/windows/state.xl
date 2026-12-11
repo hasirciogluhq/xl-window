@@ -1,0 +1,422 @@
+// The state of one Windows window and the helpers that act on it: window styles, client and
+// frame sizes, the cursor, the clip rectangle, fullscreen, the theme and event delivery.
+//
+// The state is allocated with `new` in pwCreate, stored in GWLP_USERDATA and freed by pwDestroy.
+
+from "std" import Option
+from "../../dpi" import Size, PhysicalSize, sizeToPhysical
+from "../../window" import Fullscreen, WindowLevel, CursorIcon, CursorGrabMode, Theme, BUTTON_MINIMIZE, BUTTON_MAXIMIZE
+from "../../event" import WindowEvent
+from "../../core" import coreWindowEvent, coreRequestRedraw, coreRedrawNow
+from "../../keyboard" import Modifiers, modifiersState, MOD_SHIFT, MOD_CONTROL, MOD_ALT, MOD_SUPER,
+    MODKEY_LSHIFT, MODKEY_RSHIFT, MODKEY_LCONTROL, MODKEY_RCONTROL, MODKEY_LALT, MODKEY_RALT,
+    MODKEY_LSUPER, MODKEY_RSUPER
+from "text" import utf8ToUtf16
+import * from "win32"
+
+/// Everything the backend keeps for one window.
+export struct WinState {
+    hwnd: *void
+    hinstance: *void
+    /// The id the core knows the window by.
+    id: u64
+    /// False until pwCreate has finished: the events of the creation (size, position, focus)
+    /// are not sent.
+    ready: bool
+    /// pwDestroy is running: no event is sent any more.
+    closing: bool
+    decorations: bool
+    resizable: bool
+    /// The enabledButtons of the attributes (BUTTON_* bits).
+    buttons: u32
+    fullscreen: Fullscreen
+    /// The style and placement to restore when leaving Borderless fullscreen.
+    savedStyle: u32
+    savedPlacement: WindowPlacementW
+    level: WindowLevel
+    cursorIcon: CursorIcon
+    cursorVisible: bool
+    /// The cursor is over the client area (between WM_MOUSEMOVE and WM_MOUSELEAVE).
+    cursorInside: bool
+    /// Mouse buttons held down; the mouse is captured while it is above zero.
+    buttonsDown: u32
+    grab: CursorGrabMode
+    theme: Theme
+    preferredTheme: Option<Theme>
+    minInner: Option<Size>
+    maxInner: Option<Size>
+    /// The modifier bits and the MODKEY_* side bits last sent with ModifiersChanged.
+    modBits: u32
+    modPressed: u32
+}
+
+/// A new state for the window `id`, not yet attached to a native window.
+export fn newWinState(id: u64, hinstance: *void) -> *WinState {
+    return new WinState {
+        hwnd: nil,
+        hinstance: hinstance,
+        id: id,
+        ready: false,
+        closing: false,
+        decorations: true,
+        resizable: true,
+        buttons: 7,
+        fullscreen: Fullscreen.Windowed,
+        savedStyle: 0,
+        savedPlacement: WindowPlacementW {
+            length: 44,
+            flags: 0,
+            showCmd: 0,
+            minPosition: WinPoint { x: 0, y: 0 },
+            maxPosition: WinPoint { x: 0, y: 0 },
+            normalPosition: WinRect { left: 0, top: 0, right: 0, bottom: 0 }
+        },
+        level: WindowLevel.Normal,
+        cursorIcon: CursorIcon.Default,
+        cursorVisible: true,
+        cursorInside: false,
+        buttonsDown: 0,
+        grab: CursorGrabMode.None,
+        theme: Theme.Light,
+        preferredTheme: Option.None,
+        minInner: Option.None,
+        maxInner: Option.None,
+        modBits: 0,
+        modPressed: 0
+    }
+}
+
+/// The state stored in the window (GWLP_USERDATA), or nil.
+export fn stateOf(hwnd: *void) -> *WinState {
+    return (GetWindowLongPtrW(hwnd, GWLP_USERDATA) as usize) as *WinState
+}
+
+/// Sends `ev` to the core unless the window is still being created or is closing.
+export fn emit(st: *WinState, ev: WindowEvent) {
+    if !st.ready || st.closing { return }
+    local e = ev
+    coreWindowEvent(st.id, &e)
+}
+
+/// Asks the core for a RedrawRequested before the loop sleeps (WM_PAINT).
+export fn requestDraw(st: *WinState) {
+    if !st.ready || st.closing { return }
+    coreRequestRedraw(st.id)
+}
+
+/// A size change during a live resize: the Windows modal loop does not return to the pump,
+/// so the frame is drawn at once.
+export fn resizeDraw(st: *WinState) {
+    if !st.ready || st.closing { return }
+    coreRequestRedraw(st.id)
+    coreRedrawNow(st.id, false)
+}
+
+export fn zeroRect() -> WinRect {
+    return WinRect { left: 0, top: 0, right: 0, bottom: 0 }
+}
+
+export fn zeroMonitorInfo() -> MonitorInfoExW {
+    return MonitorInfoExW {
+        cbSize: 104,
+        rcMonitor: WinRect { left: 0, top: 0, right: 0, bottom: 0 },
+        rcWork: WinRect { left: 0, top: 0, right: 0, bottom: 0 },
+        flags: 0,
+        device: [0; 32]
+    }
+}
+
+/// The DPI of the window (96 when it is unknown).
+export fn dpiOf(hwnd: *void) -> u32 {
+    local d: u32 = GetDpiForWindow(hwnd)
+    if d == 0 { return DEFAULT_DPI }
+    return d
+}
+
+/// The scale factor of the window: its DPI over 96.
+export fn scaleOf(hwnd: *void) -> f64 {
+    return (dpiOf(hwnd) as f64) / 96.0
+}
+
+/// The client area size, physical pixels.
+export fn clientSize(hwnd: *void) -> PhysicalSize {
+    local r = zeroRect()
+    GetClientRect(hwnd, &r)
+    local w: i32 = r.right - r.left
+    local h: i32 = r.bottom - r.top
+    if w < 0 { w = 0 }
+    if h < 0 { h = 0 }
+    return PhysicalSize { width: w as u32, height: h as u32 }
+}
+
+/// The style of the window now (GWL_STYLE).
+export fn currentStyle(hwnd: *void) -> u32 {
+    return GetWindowLongPtrW(hwnd, GWL_STYLE) as u32
+}
+
+/// The extended style of the window now (GWL_EXSTYLE).
+export fn currentExStyle(hwnd: *void) -> u32 {
+    return GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32
+}
+
+/// The window style that the attributes of `st` ask for. Fullscreen and undecorated windows
+/// are WS_POPUP; a decorated window is WS_OVERLAPPEDWINDOW without the parts the attributes
+/// remove (resizing, the minimize and maximize buttons).
+export fn computeStyle(st: *WinState) -> u32 {
+    if st.fullscreen == Fullscreen.Borderless || !st.decorations {
+        return WS_POPUP
+    }
+    local s: u32 = WS_OVERLAPPEDWINDOW
+    if !st.resizable { s = s & ~(WS_THICKFRAME | WS_MAXIMIZEBOX) }
+    if (st.buttons & BUTTON_MINIMIZE) == 0 { s = s & ~WS_MINIMIZEBOX }
+    if (st.buttons & BUTTON_MAXIMIZE) == 0 { s = s & ~WS_MAXIMIZEBOX }
+    return s
+}
+
+/// Resizes the window so that its client area is `w` x `h` physical pixels.
+export fn setClientSize(st: *WinState, w: i32, h: i32) {
+    if st.hwnd == nil { return }
+    local r = WinRect { left: 0, top: 0, right: w, bottom: h }
+    AdjustWindowRectExForDpi(&r, currentStyle(st.hwnd), 0, currentExStyle(st.hwnd), dpiOf(st.hwnd))
+    SetWindowPos(st.hwnd, 0, 0, 0, r.right - r.left, r.bottom - r.top, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE)
+}
+
+/// Applies computeStyle to the window and keeps its client area size. Nothing changes in
+/// fullscreen: the style is applied again when fullscreen ends.
+export fn applyStyle(st: *WinState) {
+    if st.hwnd == nil || st.fullscreen == Fullscreen.Borderless { return }
+    local cs = clientSize(st.hwnd)
+    local vis = currentStyle(st.hwnd) & WS_VISIBLE
+    SetWindowLongPtrW(st.hwnd, GWL_STYLE, (computeStyle(st) | vis) as isize)
+    SetWindowPos(st.hwnd, 0, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED)
+    if IsIconic(st.hwnd) == 0 {
+        setClientSize(st, cs.width as i32, cs.height as i32)
+    }
+}
+
+/// The size of the outer frame for a client area of `w` x `h` physical pixels.
+export fn outerSizeFor(hwnd: *void, w: i32, h: i32) -> WinPoint {
+    local r = WinRect { left: 0, top: 0, right: w, bottom: h }
+    AdjustWindowRectExForDpi(&r, currentStyle(hwnd), 0, currentExStyle(hwnd), dpiOf(hwnd))
+    return WinPoint { x: r.right - r.left, y: r.bottom - r.top }
+}
+
+/// The after-value of SetWindowPos for a window level.
+fn levelAfter(l: WindowLevel) -> isize {
+    switch l {
+        case WindowLevel.AlwaysOnTop { return HWND_TOPMOST }
+        case WindowLevel.AlwaysOnBottom { return HWND_BOTTOM }
+        default { return HWND_NOTOPMOST }
+    }
+    return HWND_NOTOPMOST
+}
+
+/// Puts the window at its level in the z order.
+export fn applyLevel(st: *WinState) {
+    if st.hwnd == nil { return }
+    SetWindowPos(st.hwnd, levelAfter(st.level), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)
+}
+
+/// Clamps the client area to the minimum and maximum inner sizes, when it is outside them.
+export fn clampToLimits(st: *WinState) {
+    if st.hwnd == nil || st.closing || IsIconic(st.hwnd) != 0 || st.fullscreen == Fullscreen.Borderless { return }
+    local cs = clientSize(st.hwnd)
+    local scale = scaleOf(st.hwnd)
+    local w = cs.width as i32
+    local h = cs.height as i32
+    local changed = false
+    switch st.minInner {
+        case Option.Some(s) {
+            local p = sizeToPhysical(s, scale)
+            if w < (p.width as i32) {
+                w = p.width as i32
+                changed = true
+            }
+            if h < (p.height as i32) {
+                h = p.height as i32
+                changed = true
+            }
+        }
+        default { }
+    }
+    switch st.maxInner {
+        case Option.Some(s) {
+            local p = sizeToPhysical(s, scale)
+            if w > (p.width as i32) {
+                w = p.width as i32
+                changed = true
+            }
+            if h > (p.height as i32) {
+                h = p.height as i32
+                changed = true
+            }
+        }
+        default { }
+    }
+    if changed { setClientSize(st, w, h) }
+}
+
+/// Leaves the window's current fullscreen state for Borderless: a WS_POPUP window that covers
+/// the monitor the window is on.
+export fn enterBorderless(st: *WinState) {
+    if st.hwnd == nil || st.fullscreen == Fullscreen.Borderless { return }
+    st.savedStyle = currentStyle(st.hwnd)
+    GetWindowPlacement(st.hwnd, &st.savedPlacement)
+    if IsZoomed(st.hwnd) != 0 { ShowWindow(st.hwnd, SW_RESTORE) }
+    st.fullscreen = Fullscreen.Borderless
+    local mi = zeroMonitorInfo()
+    GetMonitorInfoW(MonitorFromWindow(st.hwnd, MONITOR_DEFAULTTONEAREST), &mi)
+    local style: u32 = WS_POPUP | (st.savedStyle & WS_VISIBLE)
+    SetWindowLongPtrW(st.hwnd, GWL_STYLE, style as isize)
+    SetWindowPos(st.hwnd, HWND_TOP, mi.rcMonitor.left, mi.rcMonitor.top,
+        mi.rcMonitor.right - mi.rcMonitor.left, mi.rcMonitor.bottom - mi.rcMonitor.top,
+        SWP_NOACTIVATE | SWP_FRAMECHANGED)
+}
+
+/// Ends Borderless fullscreen: the saved style and placement come back.
+export fn leaveBorderless(st: *WinState) {
+    if st.hwnd == nil || st.fullscreen != Fullscreen.Borderless { return }
+    st.fullscreen = Fullscreen.Windowed
+    local style: u32 = computeStyle(st) | (st.savedStyle & WS_VISIBLE)
+    SetWindowLongPtrW(st.hwnd, GWL_STYLE, style as isize)
+    SetWindowPlacement(st.hwnd, &st.savedPlacement)
+    SetWindowPos(st.hwnd, 0, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED)
+}
+
+/// The predefined cursor of a CursorIcon (LoadCursorW IDC_*). Icons without a system cursor
+/// use the arrow.
+export fn cursorHandleOf(icon: CursorIcon) -> *void {
+    local id: usize = IDC_ARROW as usize
+    switch icon {
+        case CursorIcon.Pointer, CursorIcon.Grab, CursorIcon.Grabbing { id = IDC_HAND as usize }
+        case CursorIcon.Crosshair, CursorIcon.Cell { id = IDC_CROSS as usize }
+        case CursorIcon.Text, CursorIcon.VerticalText { id = IDC_IBEAM as usize }
+        case CursorIcon.Wait { id = IDC_WAIT as usize }
+        case CursorIcon.Progress { id = IDC_APPSTARTING as usize }
+        case CursorIcon.Help { id = IDC_HELP as usize }
+        case CursorIcon.Move, CursorIcon.AllScroll { id = IDC_SIZEALL as usize }
+        case CursorIcon.NoDrop, CursorIcon.NotAllowed { id = IDC_NO as usize }
+        case CursorIcon.EResize, CursorIcon.WResize, CursorIcon.EwResize, CursorIcon.ColResize {
+            id = IDC_SIZEWE as usize
+        }
+        case CursorIcon.NResize, CursorIcon.SResize, CursorIcon.NsResize, CursorIcon.RowResize {
+            id = IDC_SIZENS as usize
+        }
+        case CursorIcon.NeResize, CursorIcon.SwResize, CursorIcon.NeswResize {
+            id = IDC_SIZENESW as usize
+        }
+        case CursorIcon.NwResize, CursorIcon.SeResize, CursorIcon.NwseResize {
+            id = IDC_SIZENWSE as usize
+        }
+        default { }
+    }
+    return LoadCursorW(nil, id)
+}
+
+/// Shows the cursor of the window now (the cursor icon, or none when hidden).
+export fn setCursorNow(st: *WinState) {
+    if st.cursorVisible {
+        SetCursor(cursorHandleOf(st.cursorIcon))
+    } else {
+        SetCursor(nil)
+    }
+}
+
+/// Applies the cursor while it is over the client area.
+export fn applyCursor(st: *WinState) {
+    if st.cursorInside { setCursorNow(st) }
+}
+
+/// Confines the cursor to the client area for Confined, releases it otherwise.
+export fn applyGrab(st: *WinState) {
+    if st.hwnd == nil { return }
+    if st.grab != CursorGrabMode.Confined {
+        ClipCursor(nil)
+        return
+    }
+    local c = zeroRect()
+    GetClientRect(st.hwnd, &c)
+    local tl = WinPoint { x: 0, y: 0 }
+    ClientToScreen(st.hwnd, &tl)
+    local br = WinPoint { x: c.right, y: c.bottom }
+    ClientToScreen(st.hwnd, &br)
+    local r = WinRect { left: tl.x, top: tl.y, right: br.x, bottom: br.y }
+    ClipCursor(&r)
+}
+
+/// The theme the window uses: the preferred one, else the system theme (Light when unknown).
+export fn resolveTheme(st: *WinState) -> Theme {
+    switch st.preferredTheme {
+        case Option.Some(t) { return t }
+        default { }
+    }
+    switch readSystemTheme() {
+        case Option.Some(t) { return t }
+        default { }
+    }
+    return Theme.Light
+}
+
+/// Sets the dark or light frame of the window (DWMWA_USE_IMMERSIVE_DARK_MODE).
+export fn applyDarkMode(hwnd: *void, theme: Theme) {
+    if hwnd == nil { return }
+    local v: u32 = 0
+    if theme == Theme.Dark { v = 1 }
+    DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &v, 4)
+}
+
+/// The system theme from the registry (AppsUseLightTheme), None when it cannot be read.
+export fn readSystemTheme() -> Option<Theme> {
+    local sub: [u16; 128] = [0; 128]
+    local value: [u16; 32] = [0; 32]
+    local path = "Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"
+    local name = "AppsUseLightTheme"
+    utf8ToUtf16(path.ptr, path.len, &sub[0], 128)
+    utf8ToUtf16(name.ptr, name.len, &value[0], 32)
+    local data: u32 = 0
+    local size: u32 = 4
+    local status = RegGetValueW((HKEY_CURRENT_USER as usize) as *void, &sub[0], &value[0],
+        RRF_RT_REG_DWORD, nil, &data as *void, &size)
+    if status != 0 { return Option.None }
+    if data == 0 { return Option.Some(Theme.Dark) }
+    return Option.Some(Theme.Light)
+}
+
+/// The modifier bits (MOD_* of keyboard.xl) that are down now.
+export fn modBitsNow() -> u32 {
+    local b: u32 = 0
+    if keyDown(VK_SHIFT) { b = b | MOD_SHIFT }
+    if keyDown(VK_CONTROL) { b = b | MOD_CONTROL }
+    if keyDown(VK_MENU) { b = b | MOD_ALT }
+    if keyDown(VK_LWIN) || keyDown(VK_RWIN) { b = b | MOD_SUPER }
+    return b
+}
+
+/// The MODKEY_* side bits that are down now.
+export fn modPressedNow() -> u32 {
+    local b: u32 = 0
+    if keyDown(VK_LSHIFT) { b = b | MODKEY_LSHIFT }
+    if keyDown(VK_RSHIFT) { b = b | MODKEY_RSHIFT }
+    if keyDown(VK_LCONTROL) { b = b | MODKEY_LCONTROL }
+    if keyDown(VK_RCONTROL) { b = b | MODKEY_RCONTROL }
+    if keyDown(VK_LMENU) { b = b | MODKEY_LALT }
+    if keyDown(VK_RMENU) { b = b | MODKEY_RALT }
+    if keyDown(VK_LWIN) { b = b | MODKEY_LSUPER }
+    if keyDown(VK_RWIN) { b = b | MODKEY_RSUPER }
+    return b
+}
+
+/// True while the key `vk` is down (GetKeyState high bit).
+export fn keyDown(vk: i32) -> bool {
+    return ((GetKeyState(vk) as u16) & 0x8000) != 0
+}
+
+/// Sends ModifiersChanged when the modifiers differ from the last ones sent.
+export fn sendModifiers(st: *WinState) {
+    local bits = modBitsNow()
+    local pressed = modPressedNow()
+    if bits == st.modBits && pressed == st.modPressed { return }
+    st.modBits = bits
+    st.modPressed = pressed
+    emit(st, WindowEvent.ModifiersChanged(Modifiers { state: modifiersState(bits), pressed: pressed }))
+}

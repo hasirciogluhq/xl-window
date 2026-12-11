@@ -1,0 +1,284 @@
+// Windows key tables: set 1 scan codes (the keyboard hardware codes, with the extended bit
+// of the key message) and virtual-key codes (winuser.h VK_*) to the library's key names.
+//
+// Pure data: no OS calls, so this file compiles on every target and the unit test
+// test/keymap_windows.test.xl checks it on any host. The layout is the US keyboard; the
+// text a key types comes from ToUnicode in the backend, not from this table.
+//
+// Scan codes: https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/keyboard/
+// Virtual keys: https://learn.microsoft.com/en-us/windows/win32/inputdev/virtual-key-codes
+
+from "std" import Option
+from "../../keyboard" import KeyCode, PhysicalKey, NamedKey
+
+/// The physical key of a key message. `scancode` is lParam bits 16..23, `extended` is bit 24.
+/// Unknown codes give `PhysicalKey.Unidentified(scancode)`.
+export fn windowsScanCodeToKey(scancode: u32, extended: bool) -> PhysicalKey {
+    local k: Option<KeyCode> = Option.None
+    if extended {
+        k = extendedScanCode(scancode)
+    } else {
+        k = plainScanCode(scancode)
+    }
+    switch k {
+        case Option.Some(code) { return PhysicalKey.Code(code) }
+        default { return PhysicalKey.Unidentified(scancode) }
+    }
+}
+
+/// The named key of a virtual-key code, for keys whose meaning does not depend on the layout
+/// (used as a fallback when the key has no character). `None` for the other keys.
+export fn windowsVirtualKeyToNamed(vk: u32) -> Option<NamedKey> {
+    switch vk {
+        case 0x08 { return Option.Some(NamedKey.Backspace) }
+        case 0x09 { return Option.Some(NamedKey.Tab) }
+        case 0x0D { return Option.Some(NamedKey.Enter) }
+        case 0x10, 0xA0, 0xA1 { return Option.Some(NamedKey.Shift) }
+        case 0x11, 0xA2, 0xA3 { return Option.Some(NamedKey.Control) }
+        case 0x12, 0xA4, 0xA5 { return Option.Some(NamedKey.Alt) }
+        case 0x13 { return Option.Some(NamedKey.Pause) }
+        case 0x14 { return Option.Some(NamedKey.CapsLock) }
+        case 0x15 { return Option.Some(NamedKey.KanaMode) }
+        case 0x19 { return Option.Some(NamedKey.Kanji) }
+        case 0x1B { return Option.Some(NamedKey.Escape) }
+        case 0x1C { return Option.Some(NamedKey.Convert) }
+        case 0x1D { return Option.Some(NamedKey.NonConvert) }
+        case 0x20 { return Option.Some(NamedKey.Space) }
+        case 0x21 { return Option.Some(NamedKey.PageUp) }
+        case 0x22 { return Option.Some(NamedKey.PageDown) }
+        case 0x23 { return Option.Some(NamedKey.End) }
+        case 0x24 { return Option.Some(NamedKey.Home) }
+        case 0x25 { return Option.Some(NamedKey.ArrowLeft) }
+        case 0x26 { return Option.Some(NamedKey.ArrowUp) }
+        case 0x27 { return Option.Some(NamedKey.ArrowRight) }
+        case 0x28 { return Option.Some(NamedKey.ArrowDown) }
+        case 0x29 { return Option.Some(NamedKey.Select) }
+        case 0x2B { return Option.Some(NamedKey.Execute) }
+        case 0x2C { return Option.Some(NamedKey.PrintScreen) }
+        case 0x2D { return Option.Some(NamedKey.Insert) }
+        case 0x2E { return Option.Some(NamedKey.Delete) }
+        case 0x2F { return Option.Some(NamedKey.Help) }
+        case 0x5B, 0x5C { return Option.Some(NamedKey.Super) }
+        case 0x5D { return Option.Some(NamedKey.ContextMenu) }
+        case 0x5F { return Option.Some(NamedKey.Standby) }
+        // Numpad with NumLock off: the navigation meaning of each digit key.
+        case 0x60 { return Option.Some(NamedKey.Insert) }
+        case 0x61 { return Option.Some(NamedKey.End) }
+        case 0x62 { return Option.Some(NamedKey.ArrowDown) }
+        case 0x63 { return Option.Some(NamedKey.PageDown) }
+        case 0x64 { return Option.Some(NamedKey.ArrowLeft) }
+        case 0x65 { return Option.Some(NamedKey.Clear) }
+        case 0x66 { return Option.Some(NamedKey.ArrowRight) }
+        case 0x67 { return Option.Some(NamedKey.Home) }
+        case 0x68 { return Option.Some(NamedKey.ArrowUp) }
+        case 0x69 { return Option.Some(NamedKey.PageUp) }
+        case 0x6E { return Option.Some(NamedKey.Delete) }
+        case 0x70 { return Option.Some(NamedKey.F1) }
+        case 0x71 { return Option.Some(NamedKey.F2) }
+        case 0x72 { return Option.Some(NamedKey.F3) }
+        case 0x73 { return Option.Some(NamedKey.F4) }
+        case 0x74 { return Option.Some(NamedKey.F5) }
+        case 0x75 { return Option.Some(NamedKey.F6) }
+        case 0x76 { return Option.Some(NamedKey.F7) }
+        case 0x77 { return Option.Some(NamedKey.F8) }
+        case 0x78 { return Option.Some(NamedKey.F9) }
+        case 0x79 { return Option.Some(NamedKey.F10) }
+        case 0x7A { return Option.Some(NamedKey.F11) }
+        case 0x7B { return Option.Some(NamedKey.F12) }
+        case 0x7C { return Option.Some(NamedKey.F13) }
+        case 0x7D { return Option.Some(NamedKey.F14) }
+        case 0x7E { return Option.Some(NamedKey.F15) }
+        case 0x7F { return Option.Some(NamedKey.F16) }
+        case 0x80 { return Option.Some(NamedKey.F17) }
+        case 0x81 { return Option.Some(NamedKey.F18) }
+        case 0x82 { return Option.Some(NamedKey.F19) }
+        case 0x83 { return Option.Some(NamedKey.F20) }
+        case 0x84 { return Option.Some(NamedKey.F21) }
+        case 0x85 { return Option.Some(NamedKey.F22) }
+        case 0x86 { return Option.Some(NamedKey.F23) }
+        case 0x87 { return Option.Some(NamedKey.F24) }
+        case 0x90 { return Option.Some(NamedKey.NumLock) }
+        case 0x91 { return Option.Some(NamedKey.ScrollLock) }
+        case 0xA6 { return Option.Some(NamedKey.BrowserBack) }
+        case 0xA7 { return Option.Some(NamedKey.BrowserForward) }
+        case 0xA8 { return Option.Some(NamedKey.BrowserRefresh) }
+        case 0xA9 { return Option.Some(NamedKey.BrowserStop) }
+        case 0xAA { return Option.Some(NamedKey.BrowserSearch) }
+        case 0xAB { return Option.Some(NamedKey.BrowserFavorites) }
+        case 0xAC { return Option.Some(NamedKey.BrowserHome) }
+        case 0xAD { return Option.Some(NamedKey.AudioVolumeMute) }
+        case 0xAE { return Option.Some(NamedKey.AudioVolumeDown) }
+        case 0xAF { return Option.Some(NamedKey.AudioVolumeUp) }
+        case 0xB0 { return Option.Some(NamedKey.MediaTrackNext) }
+        case 0xB1 { return Option.Some(NamedKey.MediaTrackPrevious) }
+        case 0xB2 { return Option.Some(NamedKey.MediaStop) }
+        case 0xB3 { return Option.Some(NamedKey.MediaPlayPause) }
+        case 0xB4 { return Option.Some(NamedKey.LaunchMail) }
+        case 0xB6 { return Option.Some(NamedKey.LaunchApplication1) }
+        case 0xB7 { return Option.Some(NamedKey.LaunchApplication2) }
+        default { return Option.None }
+    }
+    return Option.None
+}
+
+/// Set 1 scan codes without the extended bit.
+fn plainScanCode(sc: u32) -> Option<KeyCode> {
+    switch sc {
+        case 0x01 { return Option.Some(KeyCode.Escape) }
+        case 0x02 { return Option.Some(KeyCode.Digit1) }
+        case 0x03 { return Option.Some(KeyCode.Digit2) }
+        case 0x04 { return Option.Some(KeyCode.Digit3) }
+        case 0x05 { return Option.Some(KeyCode.Digit4) }
+        case 0x06 { return Option.Some(KeyCode.Digit5) }
+        case 0x07 { return Option.Some(KeyCode.Digit6) }
+        case 0x08 { return Option.Some(KeyCode.Digit7) }
+        case 0x09 { return Option.Some(KeyCode.Digit8) }
+        case 0x0A { return Option.Some(KeyCode.Digit9) }
+        case 0x0B { return Option.Some(KeyCode.Digit0) }
+        case 0x0C { return Option.Some(KeyCode.Minus) }
+        case 0x0D { return Option.Some(KeyCode.Equal) }
+        case 0x0E { return Option.Some(KeyCode.Backspace) }
+        case 0x0F { return Option.Some(KeyCode.Tab) }
+        case 0x10 { return Option.Some(KeyCode.KeyQ) }
+        case 0x11 { return Option.Some(KeyCode.KeyW) }
+        case 0x12 { return Option.Some(KeyCode.KeyE) }
+        case 0x13 { return Option.Some(KeyCode.KeyR) }
+        case 0x14 { return Option.Some(KeyCode.KeyT) }
+        case 0x15 { return Option.Some(KeyCode.KeyY) }
+        case 0x16 { return Option.Some(KeyCode.KeyU) }
+        case 0x17 { return Option.Some(KeyCode.KeyI) }
+        case 0x18 { return Option.Some(KeyCode.KeyO) }
+        case 0x19 { return Option.Some(KeyCode.KeyP) }
+        case 0x1A { return Option.Some(KeyCode.BracketLeft) }
+        case 0x1B { return Option.Some(KeyCode.BracketRight) }
+        case 0x1C { return Option.Some(KeyCode.Enter) }
+        case 0x1D { return Option.Some(KeyCode.ControlLeft) }
+        case 0x1E { return Option.Some(KeyCode.KeyA) }
+        case 0x1F { return Option.Some(KeyCode.KeyS) }
+        case 0x20 { return Option.Some(KeyCode.KeyD) }
+        case 0x21 { return Option.Some(KeyCode.KeyF) }
+        case 0x22 { return Option.Some(KeyCode.KeyG) }
+        case 0x23 { return Option.Some(KeyCode.KeyH) }
+        case 0x24 { return Option.Some(KeyCode.KeyJ) }
+        case 0x25 { return Option.Some(KeyCode.KeyK) }
+        case 0x26 { return Option.Some(KeyCode.KeyL) }
+        case 0x27 { return Option.Some(KeyCode.Semicolon) }
+        case 0x28 { return Option.Some(KeyCode.Quote) }
+        case 0x29 { return Option.Some(KeyCode.Backquote) }
+        case 0x2A { return Option.Some(KeyCode.ShiftLeft) }
+        case 0x2B { return Option.Some(KeyCode.Backslash) }
+        case 0x2C { return Option.Some(KeyCode.KeyZ) }
+        case 0x2D { return Option.Some(KeyCode.KeyX) }
+        case 0x2E { return Option.Some(KeyCode.KeyC) }
+        case 0x2F { return Option.Some(KeyCode.KeyV) }
+        case 0x30 { return Option.Some(KeyCode.KeyB) }
+        case 0x31 { return Option.Some(KeyCode.KeyN) }
+        case 0x32 { return Option.Some(KeyCode.KeyM) }
+        case 0x33 { return Option.Some(KeyCode.Comma) }
+        case 0x34 { return Option.Some(KeyCode.Period) }
+        case 0x35 { return Option.Some(KeyCode.Slash) }
+        case 0x36 { return Option.Some(KeyCode.ShiftRight) }
+        case 0x37 { return Option.Some(KeyCode.NumpadMultiply) }
+        case 0x38 { return Option.Some(KeyCode.AltLeft) }
+        case 0x39 { return Option.Some(KeyCode.Space) }
+        case 0x3A { return Option.Some(KeyCode.CapsLock) }
+        case 0x3B { return Option.Some(KeyCode.F1) }
+        case 0x3C { return Option.Some(KeyCode.F2) }
+        case 0x3D { return Option.Some(KeyCode.F3) }
+        case 0x3E { return Option.Some(KeyCode.F4) }
+        case 0x3F { return Option.Some(KeyCode.F5) }
+        case 0x40 { return Option.Some(KeyCode.F6) }
+        case 0x41 { return Option.Some(KeyCode.F7) }
+        case 0x42 { return Option.Some(KeyCode.F8) }
+        case 0x43 { return Option.Some(KeyCode.F9) }
+        case 0x44 { return Option.Some(KeyCode.F10) }
+        case 0x45 { return Option.Some(KeyCode.NumLock) }
+        case 0x46 { return Option.Some(KeyCode.ScrollLock) }
+        case 0x47 { return Option.Some(KeyCode.Numpad7) }
+        case 0x48 { return Option.Some(KeyCode.Numpad8) }
+        case 0x49 { return Option.Some(KeyCode.Numpad9) }
+        case 0x4A { return Option.Some(KeyCode.NumpadSubtract) }
+        case 0x4B { return Option.Some(KeyCode.Numpad4) }
+        case 0x4C { return Option.Some(KeyCode.Numpad5) }
+        case 0x4D { return Option.Some(KeyCode.Numpad6) }
+        case 0x4E { return Option.Some(KeyCode.NumpadAdd) }
+        case 0x4F { return Option.Some(KeyCode.Numpad1) }
+        case 0x50 { return Option.Some(KeyCode.Numpad2) }
+        case 0x51 { return Option.Some(KeyCode.Numpad3) }
+        case 0x52 { return Option.Some(KeyCode.Numpad0) }
+        case 0x53 { return Option.Some(KeyCode.NumpadDecimal) }
+        case 0x54 { return Option.Some(KeyCode.PrintScreen) }
+        case 0x56 { return Option.Some(KeyCode.IntlBackslash) }
+        case 0x57 { return Option.Some(KeyCode.F11) }
+        case 0x58 { return Option.Some(KeyCode.F12) }
+        case 0x59 { return Option.Some(KeyCode.NumpadEqual) }
+        case 0x64 { return Option.Some(KeyCode.F13) }
+        case 0x65 { return Option.Some(KeyCode.F14) }
+        case 0x66 { return Option.Some(KeyCode.F15) }
+        case 0x67 { return Option.Some(KeyCode.F16) }
+        case 0x68 { return Option.Some(KeyCode.F17) }
+        case 0x69 { return Option.Some(KeyCode.F18) }
+        case 0x6A { return Option.Some(KeyCode.F19) }
+        case 0x6B { return Option.Some(KeyCode.F20) }
+        case 0x6C { return Option.Some(KeyCode.F21) }
+        case 0x6D { return Option.Some(KeyCode.F22) }
+        case 0x6E { return Option.Some(KeyCode.F23) }
+        case 0x70 { return Option.Some(KeyCode.KanaMode) }
+        case 0x73 { return Option.Some(KeyCode.IntlRo) }
+        case 0x76 { return Option.Some(KeyCode.F24) }
+        case 0x79 { return Option.Some(KeyCode.Convert) }
+        case 0x7B { return Option.Some(KeyCode.NonConvert) }
+        case 0x7D { return Option.Some(KeyCode.IntlYen) }
+        case 0x7E { return Option.Some(KeyCode.NumpadComma) }
+        default { return Option.None }
+    }
+    return Option.None
+}
+
+/// Set 1 scan codes with the extended bit (E0 prefix).
+fn extendedScanCode(sc: u32) -> Option<KeyCode> {
+    switch sc {
+        case 0x10 { return Option.Some(KeyCode.MediaTrackPrevious) }
+        case 0x19 { return Option.Some(KeyCode.MediaTrackNext) }
+        case 0x1C { return Option.Some(KeyCode.NumpadEnter) }
+        case 0x1D { return Option.Some(KeyCode.ControlRight) }
+        case 0x20 { return Option.Some(KeyCode.AudioVolumeMute) }
+        case 0x21 { return Option.Some(KeyCode.LaunchApp2) }
+        case 0x22 { return Option.Some(KeyCode.MediaPlayPause) }
+        case 0x24 { return Option.Some(KeyCode.MediaStop) }
+        case 0x2E { return Option.Some(KeyCode.AudioVolumeUp) }
+        case 0x30 { return Option.Some(KeyCode.AudioVolumeDown) }
+        case 0x32 { return Option.Some(KeyCode.BrowserHome) }
+        case 0x35 { return Option.Some(KeyCode.NumpadDivide) }
+        case 0x37 { return Option.Some(KeyCode.PrintScreen) }
+        case 0x38 { return Option.Some(KeyCode.AltRight) }
+        case 0x46 { return Option.Some(KeyCode.Pause) }
+        case 0x47 { return Option.Some(KeyCode.Home) }
+        case 0x48 { return Option.Some(KeyCode.ArrowUp) }
+        case 0x49 { return Option.Some(KeyCode.PageUp) }
+        case 0x4B { return Option.Some(KeyCode.ArrowLeft) }
+        case 0x4D { return Option.Some(KeyCode.ArrowRight) }
+        case 0x4F { return Option.Some(KeyCode.End) }
+        case 0x50 { return Option.Some(KeyCode.ArrowDown) }
+        case 0x51 { return Option.Some(KeyCode.PageDown) }
+        case 0x52 { return Option.Some(KeyCode.Insert) }
+        case 0x53 { return Option.Some(KeyCode.Delete) }
+        case 0x5B { return Option.Some(KeyCode.SuperLeft) }
+        case 0x5C { return Option.Some(KeyCode.SuperRight) }
+        case 0x5D { return Option.Some(KeyCode.ContextMenu) }
+        case 0x5E { return Option.Some(KeyCode.Power) }
+        case 0x5F { return Option.Some(KeyCode.Sleep) }
+        case 0x63 { return Option.Some(KeyCode.WakeUp) }
+        case 0x65 { return Option.Some(KeyCode.BrowserSearch) }
+        case 0x66 { return Option.Some(KeyCode.BrowserFavorites) }
+        case 0x67 { return Option.Some(KeyCode.BrowserRefresh) }
+        case 0x68 { return Option.Some(KeyCode.BrowserStop) }
+        case 0x69 { return Option.Some(KeyCode.BrowserForward) }
+        case 0x6A { return Option.Some(KeyCode.BrowserBack) }
+        case 0x6B { return Option.Some(KeyCode.LaunchApp1) }
+        case 0x6C { return Option.Some(KeyCode.LaunchMail) }
+        case 0x6D { return Option.Some(KeyCode.MediaSelect) }
+        default { return Option.None }
+    }
+    return Option.None
+}

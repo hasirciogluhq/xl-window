@@ -1,0 +1,86 @@
+// Unit tests of the size and position conversions (src/dpi.xl).
+
+from "std/testing" import Suite, T, suiteInit, test, suiteRun, expect, expectEq, expectEqUInt, expectNear, expectTrue, expectFalse
+from "../src/dpi" import PhysicalSize, LogicalSize, PhysicalPosition, LogicalPosition, PhysicalPositionF64, Size,
+    Position, logical, physical, sizeToPhysical, sizeToLogical, positionToPhysical, positionToLogical,
+    validateScaleFactor, roundToI64
+
+fn physicalToLogical(t: *T) {
+    local p = PhysicalSize { width: 1600, height: 1200 }
+    local l = p.toLogical(2.0)
+    expectNear(t, l.width, 800.0, 0.0)
+    expectNear(t, l.height, 600.0, 0.0)
+    local q = PhysicalSize { width: 300, height: 150 }.toLogical(1.5)
+    expectNear(t, q.width, 200.0, 0.0)
+    expectNear(t, q.height, 100.0, 0.0)
+}
+
+fn logicalToPhysicalRounds(t: *T) {
+    local l = LogicalSize { width: 100.4, height: 100.5 }
+    local p = l.toPhysical(1.0)
+    expectEqUInt(t, p.width as u64, 100)
+    expectEqUInt(t, p.height as u64, 101)
+    local q = LogicalSize { width: 333.0, height: 10.0 }.toPhysical(1.25)
+    expectEqUInt(t, q.width as u64, 416)
+    expectEqUInt(t, q.height as u64, 13)
+    local neg = LogicalSize { width: -5.0, height: 0.0 }.toPhysical(2.0)
+    expectEqUInt(t, neg.width as u64, 0)
+}
+
+fn positions(t: *T) {
+    local p = LogicalPosition { x: -10.5, y: 20.25 }.toPhysical(2.0)
+    expectEq(t, p.x as i64, -21)
+    expectEq(t, p.y as i64, 41)
+    local l = PhysicalPosition { x: -30, y: 45 }.toLogical(1.5)
+    expectNear(t, l.x, -20.0, 0.0)
+    expectNear(t, l.y, 30.0, 0.0)
+    local c = PhysicalPositionF64 { x: 3.0, y: 5.0 }.toLogical(2.0)
+    expectNear(t, c.x, 1.5, 0.0)
+    expectNear(t, c.y, 2.5, 0.0)
+}
+
+fn sizeEnum(t: *T) {
+    local a = sizeToPhysical(logical(640.0, 480.0), 2.0)
+    expectEqUInt(t, a.width as u64, 1280)
+    expectEqUInt(t, a.height as u64, 960)
+    local b = sizeToPhysical(physical(7, 9), 3.0)
+    expectEqUInt(t, b.width as u64, 7)
+    local c = sizeToLogical(physical(200, 100), 2.0)
+    expectNear(t, c.width, 100.0, 0.0)
+    local d = positionToPhysical(Position.Logical(LogicalPosition { x: 10.0, y: 20.0 }), 1.5)
+    expectEq(t, d.x as i64, 15)
+    expectEq(t, d.y as i64, 30)
+    local e = positionToLogical(Position.Physical(PhysicalPosition { x: 10, y: 20 }), 2.0)
+    expectNear(t, e.x, 5.0, 0.0)
+}
+
+fn scaleFactors(t: *T) {
+    expectTrue(t, validateScaleFactor(1.0))
+    expectTrue(t, validateScaleFactor(1.25))
+    expectFalse(t, validateScaleFactor(0.0))
+    expectFalse(t, validateScaleFactor(-2.0))
+    local nan = 0.0 / 0.0
+    expectFalse(t, validateScaleFactor(nan))
+    // An invalid factor is treated as 1.0.
+    local p = PhysicalSize { width: 50, height: 60 }.toLogical(0.0)
+    expectNear(t, p.width, 50.0, 0.0)
+}
+
+fn rounding(t: *T) {
+    expectEq(t, roundToI64(2.5), 3)
+    expectEq(t, roundToI64(-2.5), -3)
+    expectEq(t, roundToI64(2.49), 2)
+    expectEq(t, roundToI64(-0.4), 0)
+}
+
+@entry fn main() -> i32 {
+    local s: Suite
+    suiteInit(&s)
+    test(&s, "physical to logical", physicalToLogical)
+    test(&s, "logical to physical rounds half away from zero", logicalToPhysicalRounds)
+    test(&s, "positions", positions)
+    test(&s, "Size and Position enums", sizeEnum)
+    test(&s, "scale factor validation", scaleFactors)
+    test(&s, "rounding", rounding)
+    return suiteRun(&s)
+}

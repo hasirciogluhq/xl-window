@@ -1,0 +1,176 @@
+// Checks a sample of the Linux key tables (src/platform/keymap/linux.xl). Pure: runs on any host.
+
+from "std" import Option
+from "std/testing" import Suite, T, suiteInit, test, suiteRun, expectTrue
+from "../src/platform/keymap/linux" import linuxEvdevToKey, x11KeysymToNamed, x11DeadKeyCodePoint
+from "../src/keyboard" import PhysicalKey, KeyCode, NamedKey
+
+fn isCode(k: PhysicalKey, want: KeyCode) -> bool {
+    switch k {
+        case PhysicalKey.Code(c) { return c == want }
+        default { return false }
+    }
+}
+
+fn isUnidentified(k: PhysicalKey, code: u32) -> bool {
+    switch k {
+        case PhysicalKey.Unidentified(c) { return c == code }
+        default { return false }
+    }
+}
+
+fn isNamed(o: Option<NamedKey>, want: NamedKey) -> bool {
+    switch o {
+        case Option.Some(n) { return n == want }
+        default { return false }
+    }
+}
+
+fn isNone(o: Option<NamedKey>) -> bool {
+    switch o {
+        case Option.Some(n) { return false }
+        default { return true }
+    }
+}
+
+fn evdevLetters(t: *T) {
+    expectTrue(t, isCode(linuxEvdevToKey(16), KeyCode.KeyQ))
+    expectTrue(t, isCode(linuxEvdevToKey(30), KeyCode.KeyA))
+    expectTrue(t, isCode(linuxEvdevToKey(44), KeyCode.KeyZ))
+    expectTrue(t, isCode(linuxEvdevToKey(50), KeyCode.KeyM))
+}
+
+fn evdevDigitsAndPunctuation(t: *T) {
+    expectTrue(t, isCode(linuxEvdevToKey(2), KeyCode.Digit1))
+    expectTrue(t, isCode(linuxEvdevToKey(11), KeyCode.Digit0))
+    expectTrue(t, isCode(linuxEvdevToKey(12), KeyCode.Minus))
+    expectTrue(t, isCode(linuxEvdevToKey(41), KeyCode.Backquote))
+    expectTrue(t, isCode(linuxEvdevToKey(53), KeyCode.Slash))
+    expectTrue(t, isCode(linuxEvdevToKey(43), KeyCode.Backslash))
+}
+
+fn evdevControlsAndModifiers(t: *T) {
+    expectTrue(t, isCode(linuxEvdevToKey(1), KeyCode.Escape))
+    expectTrue(t, isCode(linuxEvdevToKey(28), KeyCode.Enter))
+    expectTrue(t, isCode(linuxEvdevToKey(57), KeyCode.Space))
+    expectTrue(t, isCode(linuxEvdevToKey(29), KeyCode.ControlLeft))
+    expectTrue(t, isCode(linuxEvdevToKey(97), KeyCode.ControlRight))
+    expectTrue(t, isCode(linuxEvdevToKey(42), KeyCode.ShiftLeft))
+    expectTrue(t, isCode(linuxEvdevToKey(54), KeyCode.ShiftRight))
+    expectTrue(t, isCode(linuxEvdevToKey(56), KeyCode.AltLeft))
+    expectTrue(t, isCode(linuxEvdevToKey(100), KeyCode.AltRight))
+    expectTrue(t, isCode(linuxEvdevToKey(125), KeyCode.SuperLeft))
+    expectTrue(t, isCode(linuxEvdevToKey(126), KeyCode.SuperRight))
+}
+
+fn evdevNavigationAndFunction(t: *T) {
+    expectTrue(t, isCode(linuxEvdevToKey(102), KeyCode.Home))
+    expectTrue(t, isCode(linuxEvdevToKey(103), KeyCode.ArrowUp))
+    expectTrue(t, isCode(linuxEvdevToKey(105), KeyCode.ArrowLeft))
+    expectTrue(t, isCode(linuxEvdevToKey(111), KeyCode.Delete))
+    expectTrue(t, isCode(linuxEvdevToKey(59), KeyCode.F1))
+    expectTrue(t, isCode(linuxEvdevToKey(88), KeyCode.F12))
+    expectTrue(t, isCode(linuxEvdevToKey(183), KeyCode.F13))
+    expectTrue(t, isCode(linuxEvdevToKey(194), KeyCode.F24))
+}
+
+fn evdevNumpadAndMedia(t: *T) {
+    expectTrue(t, isCode(linuxEvdevToKey(82), KeyCode.Numpad0))
+    expectTrue(t, isCode(linuxEvdevToKey(96), KeyCode.NumpadEnter))
+    expectTrue(t, isCode(linuxEvdevToKey(98), KeyCode.NumpadDivide))
+    expectTrue(t, isCode(linuxEvdevToKey(164), KeyCode.MediaPlayPause))
+    expectTrue(t, isCode(linuxEvdevToKey(115), KeyCode.AudioVolumeUp))
+    expectTrue(t, isUnidentified(linuxEvdevToKey(1000), 1000))
+}
+
+fn evdevJapaneseKeys(t: *T) {
+    expectTrue(t, isCode(linuxEvdevToKey(89), KeyCode.IntlRo))
+    expectTrue(t, isCode(linuxEvdevToKey(92), KeyCode.Convert))
+    expectTrue(t, isCode(linuxEvdevToKey(94), KeyCode.NonConvert))
+    expectTrue(t, isCode(linuxEvdevToKey(124), KeyCode.IntlYen))
+}
+
+fn evdevUnknownIsUnidentified(t: *T) {
+    // 0 is KEY_RESERVED and 240 is KEY_UNKNOWN: neither has a KeyCode.
+    expectTrue(t, isUnidentified(linuxEvdevToKey(0), 0))
+    expectTrue(t, isUnidentified(linuxEvdevToKey(240), 240))
+}
+
+fn keysymControls(t: *T) {
+    expectTrue(t, isNamed(x11KeysymToNamed(0xff0d), NamedKey.Enter))
+    expectTrue(t, isNamed(x11KeysymToNamed(0xff09), NamedKey.Tab))
+    expectTrue(t, isNamed(x11KeysymToNamed(0xff08), NamedKey.Backspace))
+    expectTrue(t, isNamed(x11KeysymToNamed(0xff1b), NamedKey.Escape))
+    expectTrue(t, isNamed(x11KeysymToNamed(0xffff), NamedKey.Delete))
+    expectTrue(t, isNamed(x11KeysymToNamed(0xff63), NamedKey.Insert))
+}
+
+fn keysymArrowsAndPages(t: *T) {
+    expectTrue(t, isNamed(x11KeysymToNamed(0xff51), NamedKey.ArrowLeft))
+    expectTrue(t, isNamed(x11KeysymToNamed(0xff52), NamedKey.ArrowUp))
+    expectTrue(t, isNamed(x11KeysymToNamed(0xff53), NamedKey.ArrowRight))
+    expectTrue(t, isNamed(x11KeysymToNamed(0xff54), NamedKey.ArrowDown))
+    expectTrue(t, isNamed(x11KeysymToNamed(0xff55), NamedKey.PageUp))
+    expectTrue(t, isNamed(x11KeysymToNamed(0xff57), NamedKey.End))
+    expectTrue(t, isNamed(x11KeysymToNamed(0xff50), NamedKey.Home))
+}
+
+fn keysymFunctionKeys(t: *T) {
+    expectTrue(t, isNamed(x11KeysymToNamed(0xffbe), NamedKey.F1))
+    expectTrue(t, isNamed(x11KeysymToNamed(0xffc9), NamedKey.F12))
+    expectTrue(t, isNamed(x11KeysymToNamed(0xffca), NamedKey.F13))
+    expectTrue(t, isNamed(x11KeysymToNamed(0xffe0), NamedKey.F35))
+}
+
+fn keysymModifiers(t: *T) {
+    expectTrue(t, isNamed(x11KeysymToNamed(0xffe1), NamedKey.Shift))
+    expectTrue(t, isNamed(x11KeysymToNamed(0xffe2), NamedKey.Shift))
+    expectTrue(t, isNamed(x11KeysymToNamed(0xffe3), NamedKey.Control))
+    expectTrue(t, isNamed(x11KeysymToNamed(0xffe9), NamedKey.Alt))
+    expectTrue(t, isNamed(x11KeysymToNamed(0xfe03), NamedKey.AltGraph))
+    expectTrue(t, isNamed(x11KeysymToNamed(0xffeb), NamedKey.Super))
+    expectTrue(t, isNamed(x11KeysymToNamed(0xffe5), NamedKey.CapsLock))
+}
+
+fn keysymXF86Media(t: *T) {
+    expectTrue(t, isNamed(x11KeysymToNamed(0x1008ff11), NamedKey.AudioVolumeDown))
+    expectTrue(t, isNamed(x11KeysymToNamed(0x1008ff13), NamedKey.AudioVolumeUp))
+    expectTrue(t, isNamed(x11KeysymToNamed(0x1008ff12), NamedKey.AudioVolumeMute))
+    expectTrue(t, isNamed(x11KeysymToNamed(0x1008ff14), NamedKey.MediaPlay))
+    expectTrue(t, isNamed(x11KeysymToNamed(0x1008ff17), NamedKey.MediaTrackNext))
+    expectTrue(t, isNamed(x11KeysymToNamed(0x1008ff26), NamedKey.BrowserBack))
+}
+
+fn keysymCharactersAreNotNamed(t: *T) {
+    // Letters, digits and punctuation produce text; they have no NamedKey.
+    expectTrue(t, isNone(x11KeysymToNamed(0x61)))
+    expectTrue(t, isNone(x11KeysymToNamed(0x41)))
+    expectTrue(t, isNone(x11KeysymToNamed(0x20)))
+    expectTrue(t, isNone(x11KeysymToNamed(0)))
+}
+
+fn deadKeys(t: *T) {
+    expectTrue(t, x11DeadKeyCodePoint(0xfe51) == 0xb4)
+    expectTrue(t, x11DeadKeyCodePoint(0xfe52) == 0x5e)
+    expectTrue(t, x11DeadKeyCodePoint(0x61) == 0)
+}
+
+@entry fn main() -> i32 {
+    local s: Suite = Suite { cases: nil, count: 0, cap: 0, passed: 0, failed: 0 }
+    suiteInit(&s)
+    test(&s, "evdev letters", evdevLetters)
+    test(&s, "evdev digits and punctuation", evdevDigitsAndPunctuation)
+    test(&s, "evdev controls and modifiers", evdevControlsAndModifiers)
+    test(&s, "evdev navigation and function keys", evdevNavigationAndFunction)
+    test(&s, "evdev numpad and media keys", evdevNumpadAndMedia)
+    test(&s, "evdev Japanese keys", evdevJapaneseKeys)
+    test(&s, "evdev unknown codes are unidentified", evdevUnknownIsUnidentified)
+    test(&s, "keysym controls", keysymControls)
+    test(&s, "keysym arrows and pages", keysymArrowsAndPages)
+    test(&s, "keysym function keys", keysymFunctionKeys)
+    test(&s, "keysym modifiers", keysymModifiers)
+    test(&s, "keysym XF86 media keys", keysymXF86Media)
+    test(&s, "keysym characters have no name", keysymCharactersAreNotNamed)
+    test(&s, "dead key code points", deadKeys)
+    return suiteRun(&s)
+}

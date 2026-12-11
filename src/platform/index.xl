@@ -1,0 +1,12 @@
+// The backend of the target OS. Every backend exports the same functions (see
+// docs/backend.md): `platform*` for the process and `pw*` for one window.
+
+#if os == "macos"
+export * from "macos/index"
+#elif os == "windows"
+export * from "windows/index"
+#elif os == "linux"
+export * from "linux/index"
+#else
+#error "xl-window: no backend for this OS"
+#endif

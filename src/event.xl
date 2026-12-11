@@ -1,0 +1,205 @@
+// Events the event loop delivers to the application handler.
+//
+// A `str` inside an event (key text, IME text, a dropped file path) is a view into storage the
+// event loop owns. It is valid during the callback that receives the event only; copy it into
+// a `String` to keep it.
+
+from "std" import Option
+from "dpi" import PhysicalSize, PhysicalPosition, PhysicalPositionF64
+from "keyboard" import KeyCode, PhysicalKey, Key, KeyLocation, Modifiers
+from "window" import Theme
+
+/// Identifies an input device. Backends that cannot tell devices apart use `DeviceId { id: 0 }`.
+export struct DeviceId { id: u64 }
+
+/// Pressed or released.
+export enum ElementState: i32 { Pressed, Released }
+
+/// A mouse button. `Other` carries the platform's button number.
+export enum MouseButton {
+    Left
+    Right
+    Middle
+    Back
+    Forward
+    Other(u16)
+}
+
+/// A wheel or touchpad scroll.
+export enum MouseScrollDelta {
+    /// Lines (rows, columns) to scroll; positive y scrolls the content down toward the user,
+    /// as winit: a wheel turned away from the user gives a positive y.
+    LineDelta(f32, f32)
+    /// Pixels to scroll, from a touchpad or a precise wheel.
+    PixelDelta(PhysicalPositionF64)
+}
+
+/// The phase of a touch or of a touchpad gesture.
+export enum TouchPhase: i32 { Started, Moved, Ended, Cancelled }
+
+/// One touch point.
+export struct Touch {
+    device: DeviceId
+    phase: TouchPhase
+    location: PhysicalPositionF64
+    /// Pressure from 0.0 to 1.0, or -1.0 when the device does not report it.
+    force: f64
+    /// Stays the same for the whole life of one finger on the surface.
+    id: u64
+}
+
+/// Input method (IME) events, for composed text such as Chinese, Japanese or Korean.
+export enum Ime {
+    Enabled
+    /// The text being composed and the cursor range in it in bytes, (-1, -1) when hidden.
+    Preedit(str, i64, i64)
+    /// The finished text to insert.
+    Commit(str)
+    Disabled
+}
+
+/// A key press or release.
+export struct KeyEvent {
+    physicalKey: PhysicalKey
+    logicalKey: Key
+    /// The text the key inserts, "" when none.
+    text: str
+    location: KeyLocation
+    state: ElementState
+    repeat: bool
+}
+
+/// Why the event loop woke up.
+export enum StartCause {
+    /// The `WaitUntil` deadline passed; the payload is the deadline in nanoseconds.
+    ResumeTimeReached(i64)
+    /// An event came before the deadline (or with `Wait`).
+    WaitCancelled
+    /// The control flow is `Poll`.
+    Poll
+    /// The first iteration of the loop.
+    Init
+}
+
+/// An event that belongs to one window.
+export enum WindowEvent {
+    /// The inner (client area) size changed; in physical pixels.
+    Resized(PhysicalSize)
+    /// The outer position of the window changed; in physical pixels.
+    Moved(PhysicalPosition)
+    /// The user asked to close the window (the close button, Alt+F4, Cmd+W...). The window
+    /// stays open until the application closes it.
+    CloseRequested
+    /// The window was destroyed; its id will not be used again.
+    Destroyed
+    /// A file was dropped on the window; the payload is its path.
+    DroppedFile(str)
+    /// A file is being dragged over the window.
+    HoveredFile(str)
+    /// The drag left the window or was cancelled.
+    HoveredFileCancelled
+    /// The window gained (true) or lost (false) keyboard focus.
+    Focused(bool)
+    /// A key was pressed or released. The bool is true for a synthetic event (a key that
+    /// was already down when the window got focus).
+    KeyboardInput(DeviceId, KeyEvent, bool)
+    /// The modifier keys changed.
+    ModifiersChanged(Modifiers)
+    /// Input method event.
+    Ime(Ime)
+    /// The cursor moved; position in physical pixels from the top-left of the client area.
+    CursorMoved(DeviceId, PhysicalPositionF64)
+    /// The cursor entered the client area.
+    CursorEntered(DeviceId)
+    /// The cursor left the client area.
+    CursorLeft(DeviceId)
+    /// A wheel or touchpad scroll.
+    MouseWheel(DeviceId, MouseScrollDelta, TouchPhase)
+    /// A mouse button was pressed or released.
+    MouseInput(DeviceId, ElementState, MouseButton)
+    /// A touchpad pinch; the payload is the scale delta (positive grows).
+    PinchGesture(DeviceId, f64, TouchPhase)
+    /// A touchpad rotation; degrees, counterclockwise positive.
+    RotationGesture(DeviceId, f32, TouchPhase)
+    /// A touch screen event.
+    Touch(Touch)
+    /// The scale factor changed (the window moved to another monitor, or the user changed the
+    /// display settings). The size is the new inner size the platform suggests.
+    ScaleFactorChanged(f64, PhysicalSize)
+    /// The system theme changed.
+    ThemeChanged(Theme)
+    /// The window became fully hidden (true) or visible again (false).
+    Occluded(bool)
+    /// The window should draw itself.
+    RedrawRequested
+}
+
+/// Raw input from a device, not tied to a window and not changed by acceleration or the
+/// cursor position.
+export enum DeviceEvent {
+    Added
+    Removed
+    /// Relative mouse motion, in unaccelerated device units where the platform has them.
+    MouseMotion(f64, f64)
+    MouseWheel(MouseScrollDelta)
+    /// Motion on any axis (axis id, value).
+    Motion(u32, f64)
+    /// A device button (button id, state).
+    Button(u32, ElementState)
+    /// A key, even when no window of this program has focus where the platform allows it.
+    Key(PhysicalKey, ElementState)
+}
+
+/// The name of an event variant, for logs ("Resized", "KeyboardInput", ...).
+export fn windowEventName(ev: *WindowEvent) -> str {
+    switch *ev {
+        case WindowEvent.Resized { return "Resized" }
+        case WindowEvent.Moved { return "Moved" }
+        case WindowEvent.CloseRequested { return "CloseRequested" }
+        case WindowEvent.Destroyed { return "Destroyed" }
+        case WindowEvent.DroppedFile { return "DroppedFile" }
+        case WindowEvent.HoveredFile { return "HoveredFile" }
+        case WindowEvent.HoveredFileCancelled { return "HoveredFileCancelled" }
+        case WindowEvent.Focused { return "Focused" }
+        case WindowEvent.KeyboardInput { return "KeyboardInput" }
+        case WindowEvent.ModifiersChanged { return "ModifiersChanged" }
+        case WindowEvent.Ime { return "Ime" }
+        case WindowEvent.CursorMoved { return "CursorMoved" }
+        case WindowEvent.CursorEntered { return "CursorEntered" }
+        case WindowEvent.CursorLeft { return "CursorLeft" }
+        case WindowEvent.MouseWheel { return "MouseWheel" }
+        case WindowEvent.MouseInput { return "MouseInput" }
+        case WindowEvent.PinchGesture { return "PinchGesture" }
+        case WindowEvent.RotationGesture { return "RotationGesture" }
+        case WindowEvent.Touch { return "Touch" }
+        case WindowEvent.ScaleFactorChanged { return "ScaleFactorChanged" }
+        case WindowEvent.ThemeChanged { return "ThemeChanged" }
+        case WindowEvent.Occluded { return "Occluded" }
+        case WindowEvent.RedrawRequested { return "RedrawRequested" }
+    }
+}
+
+/// The name of a device event variant, for logs.
+export fn deviceEventName(ev: *DeviceEvent) -> str {
+    switch *ev {
+        case DeviceEvent.Added { return "Added" }
+        case DeviceEvent.Removed { return "Removed" }
+        case DeviceEvent.MouseMotion { return "MouseMotion" }
+        case DeviceEvent.MouseWheel { return "MouseWheel" }
+        case DeviceEvent.Motion { return "Motion" }
+        case DeviceEvent.Button { return "Button" }
+        case DeviceEvent.Key { return "Key" }
+    }
+}
+
+/// The name of a mouse button ("Left", "Other").
+export fn mouseButtonName(b: MouseButton) -> str {
+    switch b {
+        case MouseButton.Left { return "Left" }
+        case MouseButton.Right { return "Right" }
+        case MouseButton.Middle { return "Middle" }
+        case MouseButton.Back { return "Back" }
+        case MouseButton.Forward { return "Forward" }
+        case MouseButton.Other { return "Other" }
+    }
+}

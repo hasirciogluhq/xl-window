@@ -1,0 +1,697 @@
+// Windows backend (Win32, W functions): the contract of docs/backend.md. One hidden window
+// class ("xl-window") holds every window; the window procedure turns the messages into core
+// events. Helpers live in text.xl (UTF-16), state.xl (the window state, styles, sizes, cursor,
+// fullscreen, theme) and input.xl (keys, mouse, raw input, drops).
+//
+// Requires Windows 10 1607 or later (see win32.xl).
+//
+// Limits of this backend, documented so callers know them:
+// - setTransparent does nothing: the client area is always opaque.
+// - setImeAllowed does nothing: no WindowEvent.Ime events.
+// - Locked cursor grab is refused (pwSetCursorGrab returns false): use DeviceEvent.MouseMotion.
+// - HoveredFile and HoveredFileCancelled are not sent (no OLE drop target); DroppedFile is.
+// - Resized is not sent while the window is minimized (WM_SIZE with SIZE_MINIMIZED).
+// - The close button is removed with EnableMenuItem when enabledButtons lacks BUTTON_CLOSE;
+//   the system close command still sends WM_CLOSE, which is always a CloseRequested.
+
+from "std" import Vec, Option
+from "../../dpi" import Size, Position, PhysicalSize, PhysicalPosition, sizeToPhysical, positionToPhysical, logical
+from "../../window" import WindowAttributes, MonitorInfo, Theme, Fullscreen, WindowLevel, CursorIcon,
+    CursorGrabMode, UserAttentionType, RawWindowHandle, RawDisplayHandle
+from "../../event" import WindowEvent
+from "../../core" import coreSetError, coreWindowClosed, coreIntern, coreRequestRedraw
+from "text" import utf8ToUtf16, utf16ToUtf8, wideIs
+from "state" import WinState, newWinState, stateOf, emit, requestDraw, resizeDraw, zeroRect, zeroMonitorInfo, dpiOf,
+    scaleOf, clientSize, currentStyle, currentExStyle, computeStyle, setClientSize, applyStyle, applyLevel,
+    clampToLimits, enterBorderless, leaveBorderless, applyCursor, setCursorNow, applyGrab, resolveTheme,
+    applyDarkMode, readSystemTheme, outerSizeFor
+from "input" import handleKey, handleMouseMove, handleMouseLeave, handleButton, handleWheel, handleRawInput,
+    handleDrop, handleFocus
+import * from "win32"
+
+global gInitialized: bool
+global gHinstance: *void
+global gLoopThread: u32
+global gPerfFreq: i64
+global gClassName: [u16; 32]
+global titleWide: [u16; 1024]
+global readWide: [u16; 1024]
+global readUtf8: [u8; 4096]
+global gPrimary: MonitorInfo
+global gPrimaryFound: bool
+
+// ---- process ------------------------------------------------------------------------------
+
+/// Registers the window class and the raw mouse input. False when the class cannot be made.
+export fn platformInit() -> bool {
+    if gInitialized { return true }
+    // Per-monitor DPI awareness: sizes and positions are physical pixels. When the process
+    // already chose its awareness the call fails, and that is fine.
+    SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)
+    gHinstance = GetModuleHandleW(nil)
+    gLoopThread = GetCurrentThreadId()
+    if QueryPerformanceFrequency(&gPerfFreq) == 0 || gPerfFreq <= 0 {
+        coreSetError(GetLastError() as i64, "QueryPerformanceFrequency failed")
+        return false
+    }
+    local cls = "xl-window"
+    utf8ToUtf16(cls.ptr, cls.len, &gClassName[0], 32)
+    local wp: fn(*void, u32, usize, isize) -> isize = wndProc
+    local wc = WndClassExW {
+        cbSize: 80,
+        style: CS_HREDRAW | CS_VREDRAW | CS_OWNDC,
+        lpfnWndProc: wp as usize,
+        cbClsExtra: 0,
+        cbWndExtra: 0,
+        hInstance: gHinstance,
+        hIcon: nil,
+        hCursor: LoadCursorW(nil, IDC_ARROW as usize),
+        hbrBackground: nil,
+        lpszMenuName: nil,
+        lpszClassName: &gClassName[0],
+        hIconSm: nil
+    }
+    if RegisterClassExW(&wc) == 0 {
+        coreSetError(GetLastError() as i64, "RegisterClassExW failed")
+        return false
+    }
+    // Usage page 1 (generic desktop), usage 2 (mouse). No target window: the input goes to
+    // the window that has the focus.
+    local rid = RawInputDeviceW { usUsagePage: 1, usUsage: 2, dwFlags: 0, hwndTarget: nil }
+    RegisterRawInputDevices(&rid, 1, 16)
+    gInitialized = true
+    return true
+}
+
+/// Ends the process use of the backend. The windows are destroyed by their owners.
+export fn platformShutdown() {
+    if !gInitialized { return }
+    UnregisterClassW(&gClassName[0], gHinstance)
+    gInitialized = false
+}
+
+/// A monotonic clock in nanoseconds (QueryPerformanceCounter). The seconds and the rest are
+/// split so the product does not overflow.
+export fn platformNowNanos() -> i64 {
+    local c: i64 = 0
+    QueryPerformanceCounter(&c)
+    local f: i64 = gPerfFreq
+    if f <= 0 { return 0 }
+    local secs: i64 = c / f
+    local rest: i64 = c % f
+    return secs * 1000000000 + (rest * 1000000000) / f
+}
+
+fn zeroMsg() -> WinMsg {
+    return WinMsg {
+        hwnd: nil,
+        message: 0,
+        wParam: 0,
+        lParam: 0,
+        time: 0,
+        pt: WinPoint { x: 0, y: 0 }
+    }
+}
+
+/// Waits up to `timeoutNanos` (-1: forever, 0: not at all) for a message, then dispatches
+/// every message in the queue. A wake-up is a thread message (platformWakeUp).
+export fn platformPump(timeoutNanos: i64) {
+    local ms: u32 = INFINITE_WAIT
+    if timeoutNanos >= 0 {
+        local t: i64 = (timeoutNanos + 999999) / 1000000
+        if t > 0xFFFFFFFE { t = 0xFFFFFFFE }
+        ms = t as u32
+    }
+    MsgWaitForMultipleObjectsEx(0, nil, ms, QS_ALLINPUT, MWMO_INPUTAVAILABLE)
+    local msg = zeroMsg()
+    while PeekMessageW(&msg, nil, 0, 0, PM_REMOVE) != 0 {
+        TranslateMessage(&msg)
+        DispatchMessageW(&msg)
+    }
+}
+
+/// Makes a waiting platformPump return. Any thread may call it.
+export fn platformWakeUp() {
+    PostThreadMessageW(gLoopThread, WM_APP + 1, 0, 0)
+}
+
+// ---- monitors and theme -------------------------------------------------------------------
+
+/// The monitor described by the HMONITOR `hmon`.
+fn monitorInfoOf(hmon: *void) -> MonitorInfo {
+    local mi = zeroMonitorInfo()
+    GetMonitorInfoW(hmon, &mi)
+    local dx: u32 = DEFAULT_DPI
+    local dy: u32 = DEFAULT_DPI
+    GetDpiForMonitor(hmon, MDT_EFFECTIVE_DPI, &dx, &dy)
+    // DEVMODEW: dmSize (WORD) at 68, dmDisplayFrequency (DWORD) at 184; 220 bytes in all.
+    local dm: [u8; 220] = [0; 220]
+    local size: *u16 = ((&dm[0] as usize) + 68) as *u16
+    size[0] = 220
+    local hz: u32 = 0
+    if EnumDisplaySettingsW(&mi.device[0], ENUM_CURRENT_SETTINGS, &dm[0]) != 0 {
+        local freq: *u32 = ((&dm[0] as usize) + 184) as *u32
+        hz = freq[0]
+    }
+    local w: i32 = mi.rcMonitor.right - mi.rcMonitor.left
+    local h: i32 = mi.rcMonitor.bottom - mi.rcMonitor.top
+    return MonitorInfo {
+        position: PhysicalPosition { x: mi.rcMonitor.left, y: mi.rcMonitor.top },
+        size: PhysicalSize { width: w as u32, height: h as u32 },
+        scaleFactor: (dx as f64) / 96.0,
+        refreshRateMillihertz: hz * 1000,
+        primary: (mi.flags & MONITORINFOF_PRIMARY) != 0,
+        native: (hmon as usize) as u64
+    }
+}
+
+fn enumMonitorCb(hmon: *void, hdc: *void, rc: *WinRect, data: isize) -> i32 {
+    local out: *Vec<MonitorInfo> = (data as usize) as *Vec<MonitorInfo>
+    out.push(monitorInfoOf(hmon))
+    return 1
+}
+
+fn enumPrimaryCb(hmon: *void, hdc: *void, rc: *WinRect, data: isize) -> i32 {
+    local info = monitorInfoOf(hmon)
+    if info.primary {
+        gPrimary = info
+        gPrimaryFound = true
+        return 0
+    }
+    return 1
+}
+
+/// Appends every monitor to `out`.
+export fn platformMonitors(out: *Vec<MonitorInfo>) {
+    local cb: fn(*void, *void, *WinRect, isize) -> i32 = enumMonitorCb
+    EnumDisplayMonitors(nil, nil, cb as usize, out as usize as isize)
+}
+
+export fn platformPrimaryMonitor() -> Option<MonitorInfo> {
+    gPrimaryFound = false
+    local cb: fn(*void, *void, *WinRect, isize) -> i32 = enumPrimaryCb
+    EnumDisplayMonitors(nil, nil, cb as usize, 0)
+    if gPrimaryFound { return Option.Some(gPrimary) }
+    return Option.None
+}
+
+export fn platformSystemTheme() -> Option<Theme> {
+    return readSystemTheme()
+}
+
+export fn platformRawDisplayHandle() -> RawDisplayHandle {
+    return RawDisplayHandle.Windows
+}
+
+// ---- the window procedure -----------------------------------------------------------------
+
+/// Applies the minimum and maximum inner sizes to the track sizes (WM_GETMINMAXINFO).
+fn applyLimits(st: *WinState, lp: isize) {
+    local mmi: *MinMaxInfoW = (lp as usize) as *MinMaxInfoW
+    switch st.minInner {
+        case Option.Some(s) {
+            local p = sizeToPhysical(s, scaleOf(st.hwnd))
+            mmi.minTrackSize = outerSizeFor(st.hwnd, p.width as i32, p.height as i32)
+        }
+        default { }
+    }
+    switch st.maxInner {
+        case Option.Some(s) {
+            local p = sizeToPhysical(s, scaleOf(st.hwnd))
+            mmi.maxTrackSize = outerSizeFor(st.hwnd, p.width as i32, p.height as i32)
+        }
+        default { }
+    }
+}
+
+/// WM_DPICHANGED: the new scale, the inner size the suggested frame gives, and the frame
+/// itself at the suggested rectangle.
+fn onDpiChanged(st: *WinState, wp: usize, lp: isize) {
+    local newDpi: u32 = (wp & 0xFFFF) as u32
+    local sugg: *WinRect = (lp as usize) as *WinRect
+    local frame = zeroRect()
+    AdjustWindowRectExForDpi(&frame, currentStyle(st.hwnd), 0, currentExStyle(st.hwnd), newDpi)
+    local outerW: i32 = sugg.right - sugg.left
+    local outerH: i32 = sugg.bottom - sugg.top
+    local innerW: i32 = outerW - (frame.right - frame.left)
+    local innerH: i32 = outerH - (frame.bottom - frame.top)
+    if innerW < 0 { innerW = 0 }
+    if innerH < 0 { innerH = 0 }
+    emit(st, WindowEvent.ScaleFactorChanged((newDpi as f64) / 96.0, PhysicalSize { width: innerW as u32, height: innerH as u32 }))
+    SetWindowPos(st.hwnd, 0, sugg.left, sugg.top, outerW, outerH, SWP_NOZORDER | SWP_NOACTIVATE)
+}
+
+/// WM_SETTINGCHANGE "ImmersiveColorSet": the system theme may have changed.
+fn onThemeChanged(st: *WinState) {
+    local t = resolveTheme(st)
+    if t == st.theme { return }
+    st.theme = t
+    applyDarkMode(st.hwnd, t)
+    emit(st, WindowEvent.ThemeChanged(t))
+}
+
+/// The window procedure of every window. Unhandled messages go to DefWindowProcW.
+fn wndProc(hwnd: *void, msg: u32, wp: usize, lp: isize) -> isize {
+    if msg == WM_NCCREATE {
+        // CREATESTRUCT.lpCreateParams is the first word: the state pointer pwCreate passed.
+        local params: *usize = (lp as usize) as *usize
+        local created: *WinState = params[0] as *WinState
+        created.hwnd = hwnd
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, params[0] as isize)
+        return DefWindowProcW(hwnd, msg, wp, lp)
+    }
+    local st = stateOf(hwnd)
+    if st == nil { return DefWindowProcW(hwnd, msg, wp, lp) }
+    switch msg {
+        case WM_CLOSE {
+            emit(st, WindowEvent.CloseRequested)
+            return 0
+        }
+        case WM_SIZE {
+            if (wp as u32) != SIZE_MINIMIZED {
+                local w: u32 = (lp & 0xFFFF) as u32
+                local h: u32 = ((lp >> 16) & 0xFFFF) as u32
+                emit(st, WindowEvent.Resized(PhysicalSize { width: w, height: h }))
+                if st.grab == CursorGrabMode.Confined { applyGrab(st) }
+                resizeDraw(st)
+            }
+            return 0
+        }
+        case WM_MOVE {
+            if st.ready && IsIconic(hwnd) == 0 {
+                local r = zeroRect()
+                GetWindowRect(hwnd, &r)
+                emit(st, WindowEvent.Moved(PhysicalPosition { x: r.left, y: r.top }))
+                if st.grab == CursorGrabMode.Confined { applyGrab(st) }
+            }
+            return 0
+        }
+        case WM_PAINT {
+            ValidateRect(hwnd, nil)
+            requestDraw(st)
+            return 0
+        }
+        case WM_ERASEBKGND { return 1 }
+        case WM_SETFOCUS {
+            handleFocus(st, true)
+            return 0
+        }
+        case WM_KILLFOCUS {
+            handleFocus(st, false)
+            return 0
+        }
+        case WM_KEYDOWN, WM_KEYUP {
+            handleKey(st, msg, wp, lp)
+            return 0
+        }
+        // Alt+F4 and F10 are handled by DefWindowProcW, so the system keys go on to it.
+        case WM_SYSKEYDOWN, WM_SYSKEYUP {
+            handleKey(st, msg, wp, lp)
+        }
+        case WM_SYSCHAR { return 0 }
+        case WM_MOUSEMOVE {
+            handleMouseMove(st, lp)
+            return 0
+        }
+        case WM_MOUSELEAVE {
+            handleMouseLeave(st)
+            return 0
+        }
+        case WM_LBUTTONDOWN, WM_LBUTTONUP, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP {
+            handleButton(st, msg, wp)
+            return 0
+        }
+        case WM_XBUTTONDOWN, WM_XBUTTONUP {
+            handleButton(st, msg, wp)
+            return 1
+        }
+        case WM_MOUSEWHEEL, WM_MOUSEHWHEEL {
+            handleWheel(st, msg, wp)
+            return 0
+        }
+        case WM_SETCURSOR {
+            if (lp & 0xFFFF) == HTCLIENT {
+                setCursorNow(st)
+                return 1
+            }
+        }
+        case WM_GETMINMAXINFO {
+            applyLimits(st, lp)
+            return 0
+        }
+        case WM_DPICHANGED {
+            onDpiChanged(st, wp, lp)
+            return 0
+        }
+        case WM_SETTINGCHANGE {
+            if lp != 0 && wideIs((lp as usize) as *u16, "ImmersiveColorSet") {
+                onThemeChanged(st)
+            }
+        }
+        case WM_DROPFILES {
+            handleDrop(st, wp)
+            return 0
+        }
+        case WM_INPUT {
+            handleRawInput(lp)
+        }
+        // pwDestroy is the normal way; a window the system destroyed is reported here.
+        case WM_NCDESTROY {
+            if st.ready && !st.closing {
+                st.hwnd = nil
+                coreWindowClosed(st.id)
+            }
+        }
+        default { }
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp)
+}
+
+// ---- one window ---------------------------------------------------------------------------
+
+export fn pwCreate(attrs: *WindowAttributes, id: u64) -> *void {
+    if !gInitialized {
+        coreSetError(1, "the Windows backend is not initialized")
+        return nil
+    }
+    local st = newWinState(id, gHinstance)
+    st.decorations = attrs.decorations
+    st.resizable = attrs.resizable
+    st.buttons = attrs.enabledButtons
+    st.level = attrs.windowLevel
+    st.cursorIcon = attrs.cursor
+    st.minInner = attrs.minInnerSize
+    st.maxInner = attrs.maxInnerSize
+    st.preferredTheme = attrs.preferredTheme
+    st.theme = resolveTheme(st)
+    utf8ToUtf16(attrs.title.ptr, attrs.title.len, &titleWide[0], 1024)
+    // The size and position are set after creation, when the DPI of the window is known.
+    local hwnd = CreateWindowExW(0, &gClassName[0], &titleWide[0], computeStyle(st),
+        CW_USEDEFAULT, CW_USEDEFAULT, 800, 600, nil, nil, gHinstance, st as *void)
+    if hwnd == nil {
+        coreSetError(GetLastError() as i64, "CreateWindowExW failed")
+        delete st
+        return nil
+    }
+    st.hwnd = hwnd
+
+    local sz = logical(800.0, 600.0)
+    switch attrs.innerSize {
+        case Option.Some(s) { sz = s }
+        default { }
+    }
+    local p = sizeToPhysical(sz, scaleOf(hwnd))
+    setClientSize(st, p.width as i32, p.height as i32)
+    clampToLimits(st)
+    switch attrs.position {
+        case Option.Some(pos) {
+            local pp = positionToPhysical(pos, scaleOf(hwnd))
+            SetWindowPos(hwnd, 0, pp.x, pp.y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE)
+        }
+        default { }
+    }
+    if st.level != WindowLevel.Normal { applyLevel(st) }
+    DragAcceptFiles(hwnd, 1)
+    applyDarkMode(hwnd, st.theme)
+
+    if attrs.visible {
+        if attrs.maximized {
+            ShowWindow(hwnd, SW_SHOWMAXIMIZED)
+        } else if attrs.active {
+            ShowWindow(hwnd, SW_SHOW)
+        } else {
+            ShowWindow(hwnd, SW_SHOWNOACTIVATE)
+        }
+    }
+    if attrs.fullscreen == Fullscreen.Borderless { enterBorderless(st) }
+    // The events of the creation (the size, the move, the focus) were not sent; a window that
+    // is already the foreground one reports its focus now.
+    st.ready = true
+    if GetForegroundWindow() == hwnd { emit(st, WindowEvent.Focused(true)) }
+    return st as *void
+}
+
+/// Destroys the native window and frees the state. The core sends Destroyed.
+export fn pwDestroy(w: *void) {
+    local st = w as *WinState
+    st.closing = true
+    if st.grab == CursorGrabMode.Confined { ClipCursor(nil) }
+    if st.hwnd != nil { DestroyWindow(st.hwnd) }
+    st.hwnd = nil
+    delete st
+}
+
+export fn pwTitle(w: *void) -> str {
+    local st = w as *WinState
+    local n = GetWindowTextW(st.hwnd, &readWide[0], 1024)
+    local m = utf16ToUtf8(&readWide[0], n as usize, &readUtf8[0], 4096)
+    return coreIntern(&readUtf8[0], m)
+}
+
+export fn pwSetTitle(w: *void, title: str) {
+    local st = w as *WinState
+    utf8ToUtf16(title.ptr, title.len, &titleWide[0], 1024)
+    SetWindowTextW(st.hwnd, &titleWide[0])
+}
+
+export fn pwInnerSize(w: *void) -> PhysicalSize {
+    return clientSize((w as *WinState).hwnd)
+}
+
+export fn pwOuterSize(w: *void) -> PhysicalSize {
+    local r = zeroRect()
+    GetWindowRect((w as *WinState).hwnd, &r)
+    local width: i32 = r.right - r.left
+    local height: i32 = r.bottom - r.top
+    if width < 0 { width = 0 }
+    if height < 0 { height = 0 }
+    return PhysicalSize { width: width as u32, height: height as u32 }
+}
+
+export fn pwInnerPosition(w: *void) -> PhysicalPosition {
+    local pt = WinPoint { x: 0, y: 0 }
+    ClientToScreen((w as *WinState).hwnd, &pt)
+    return PhysicalPosition { x: pt.x, y: pt.y }
+}
+
+export fn pwOuterPosition(w: *void) -> PhysicalPosition {
+    local r = zeroRect()
+    GetWindowRect((w as *WinState).hwnd, &r)
+    return PhysicalPosition { x: r.left, y: r.top }
+}
+
+export fn pwSetOuterPosition(w: *void, p: Position) {
+    local st = w as *WinState
+    local pp = positionToPhysical(p, scaleOf(st.hwnd))
+    SetWindowPos(st.hwnd, 0, pp.x, pp.y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE)
+}
+
+/// Sets the client size. True when the size changed at once.
+export fn pwRequestInnerSize(w: *void, s: Size) -> bool {
+    local st = w as *WinState
+    local before = clientSize(st.hwnd)
+    local p = sizeToPhysical(s, scaleOf(st.hwnd))
+    setClientSize(st, p.width as i32, p.height as i32)
+    local after = clientSize(st.hwnd)
+    return before.width != after.width || before.height != after.height
+}
+
+export fn pwSetMinInnerSize(w: *void, s: Option<Size>) {
+    local st = w as *WinState
+    st.minInner = s
+    clampToLimits(st)
+}
+
+export fn pwSetMaxInnerSize(w: *void, s: Option<Size>) {
+    local st = w as *WinState
+    st.maxInner = s
+    clampToLimits(st)
+}
+
+export fn pwScaleFactor(w: *void) -> f64 {
+    return scaleOf((w as *WinState).hwnd)
+}
+
+export fn pwSetVisible(w: *void, v: bool) {
+    local st = w as *WinState
+    if v {
+        ShowWindow(st.hwnd, SW_SHOW)
+    } else {
+        ShowWindow(st.hwnd, SW_HIDE)
+    }
+}
+
+export fn pwIsVisible(w: *void) -> bool {
+    return IsWindowVisible((w as *WinState).hwnd) != 0
+}
+
+export fn pwSetResizable(w: *void, v: bool) {
+    local st = w as *WinState
+    st.resizable = v
+    applyStyle(st)
+}
+
+export fn pwIsResizable(w: *void) -> bool {
+    return (w as *WinState).resizable
+}
+
+export fn pwSetMinimized(w: *void, v: bool) {
+    local st = w as *WinState
+    if v {
+        ShowWindow(st.hwnd, SW_MINIMIZE)
+    } else {
+        ShowWindow(st.hwnd, SW_RESTORE)
+    }
+}
+
+export fn pwIsMinimized(w: *void) -> bool {
+    return IsIconic((w as *WinState).hwnd) != 0
+}
+
+export fn pwSetMaximized(w: *void, v: bool) {
+    local st = w as *WinState
+    if v {
+        ShowWindow(st.hwnd, SW_SHOWMAXIMIZED)
+    } else {
+        ShowWindow(st.hwnd, SW_RESTORE)
+    }
+}
+
+export fn pwIsMaximized(w: *void) -> bool {
+    return IsZoomed((w as *WinState).hwnd) != 0
+}
+
+export fn pwSetDecorations(w: *void, v: bool) {
+    local st = w as *WinState
+    st.decorations = v
+    applyStyle(st)
+}
+
+export fn pwIsDecorated(w: *void) -> bool {
+    return (w as *WinState).decorations
+}
+
+/// Not supported: the client area is always opaque (see the notes at the top of this file).
+export fn pwSetTransparent(w: *void, v: bool) { }
+
+export fn pwSetFullscreen(w: *void, f: Fullscreen) {
+    local st = w as *WinState
+    if f == Fullscreen.Borderless {
+        enterBorderless(st)
+    } else {
+        leaveBorderless(st)
+    }
+}
+
+export fn pwFullscreen(w: *void) -> Fullscreen {
+    return (w as *WinState).fullscreen
+}
+
+export fn pwSetWindowLevel(w: *void, l: WindowLevel) {
+    local st = w as *WinState
+    st.level = l
+    applyLevel(st)
+}
+
+/// Brings the window to the front and asks for the focus. Windows may refuse the request
+/// when another application is in the foreground.
+export fn pwFocus(w: *void) {
+    SetForegroundWindow((w as *WinState).hwnd)
+}
+
+export fn pwHasFocus(w: *void) -> bool {
+    return GetForegroundWindow() == (w as *WinState).hwnd
+}
+
+/// FlashWindowEx: Critical flashes until the window is focused, Informational for three
+/// flashes; None stops the flashing.
+export fn pwRequestUserAttention(w: *void, kind: Option<UserAttentionType>) {
+    local fi = FlashWinInfoW { cbSize: 32, hwnd: (w as *WinState).hwnd, flags: FLASHW_STOP, count: 0, timeout: 0 }
+    switch kind {
+        case Option.Some(k) {
+            switch k {
+                case UserAttentionType.Critical {
+                    fi.flags = FLASHW_ALL | FLASHW_TIMERNOFG
+                    fi.count = 0
+                }
+                default {
+                    fi.flags = FLASHW_ALL
+                    fi.count = 3
+                }
+            }
+        }
+        default { }
+    }
+    FlashWindowEx(&fi)
+}
+
+export fn pwSetTheme(w: *void, t: Option<Theme>) {
+    local st = w as *WinState
+    st.preferredTheme = t
+    st.theme = resolveTheme(st)
+    applyDarkMode(st.hwnd, st.theme)
+}
+
+export fn pwTheme(w: *void) -> Theme {
+    return (w as *WinState).theme
+}
+
+export fn pwSetCursorIcon(w: *void, c: CursorIcon) {
+    local st = w as *WinState
+    st.cursorIcon = c
+    applyCursor(st)
+}
+
+export fn pwSetCursorVisible(w: *void, v: bool) {
+    local st = w as *WinState
+    st.cursorVisible = v
+    applyCursor(st)
+}
+
+/// Moves the cursor to a position in the client area. False when Windows refuses.
+export fn pwSetCursorPosition(w: *void, p: Position) -> bool {
+    local st = w as *WinState
+    local pp = positionToPhysical(p, scaleOf(st.hwnd))
+    local pt = WinPoint { x: pp.x, y: pp.y }
+    ClientToScreen(st.hwnd, &pt)
+    return SetCursorPos(pt.x, pt.y) != 0
+}
+
+/// Confined clips the cursor to the client area. Locked is not supported (false).
+export fn pwSetCursorGrab(w: *void, m: CursorGrabMode) -> bool {
+    if m == CursorGrabMode.Locked { return false }
+    local st = w as *WinState
+    st.grab = m
+    applyGrab(st)
+    return true
+}
+
+/// Moves the window with the mouse, as a drag of the title bar.
+export fn pwDragWindow(w: *void) -> bool {
+    local st = w as *WinState
+    ReleaseCapture()
+    SendMessageW(st.hwnd, WM_NCLBUTTONDOWN, HTCAPTION as usize, 0)
+    return true
+}
+
+/// Not supported: no WindowEvent.Ime events (see the notes at the top of this file).
+export fn pwSetImeAllowed(w: *void, v: bool) { }
+
+/// Not supported: the candidate window stays where Windows puts it (ImmSetCandidateWindow
+/// is not called, since the IME is not wired up).
+export fn pwSetImeCursorArea(w: *void, position: Position, size: Size) { }
+
+/// The monitor the window is mostly on.
+export fn pwCurrentMonitor(w: *void) -> Option<MonitorInfo> {
+    local st = w as *WinState
+    local mon = MonitorFromWindow(st.hwnd, MONITOR_DEFAULTTONEAREST)
+    return Option.Some(monitorInfoOf(mon))
+}
+
+export fn pwRawWindowHandle(w: *void) -> RawWindowHandle {
+    local st = w as *WinState
+    return RawWindowHandle.Win32(st.hwnd, st.hinstance)
+}
+
+/// Nothing to do: the core keeps the request and the WM_PAINT path asks for the frame.
+export fn pwRequestRedraw(w: *void) { }

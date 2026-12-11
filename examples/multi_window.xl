@@ -1,0 +1,113 @@
+// Several windows: opens three, routes every event to its window by id, and closes a window on
+// its close button. Space opens one more window, Escape closes the focused one. The program
+// ends when the last window is closed.
+//
+// Arguments: `--auto` opens the windows, closes them one by one and exits (for automated runs).
+
+from "std" import println, Option, Result, Vec
+from "std/str" import eq, fromC
+from "../src" import EventLoop, ActiveEventLoop, ApplicationHandler, Window, WindowId, WindowEvent,
+    windowAttributes, logical, Position, LogicalPosition, Key, NamedKey, ElementState, ControlFlow
+
+class Multi : ApplicationHandler {
+    windows: Vec<*Window>
+    opened: i64
+    auto: bool
+    ticks: i64
+
+    fn open(self, el: *ActiveEventLoop) {
+        local attrs = windowAttributes()
+        self.opened += 1
+        attrs.title = "xl-window: multi"
+        attrs.innerSize = Option.Some(logical(360.0, 240.0))
+        local offset = 80.0 + 60.0 * (self.opened as f64)
+        attrs.position = Option.Some(Position.Logical(LogicalPosition { x: offset, y: offset }))
+        switch el.createWindow(&attrs) {
+            case Result.Ok(w) {
+                println("opened window {}", w.id().id)
+                self.windows.push(w)
+            }
+            case Result.Err(e) { println("could not create a window: {}", e.message) }
+        }
+    }
+
+    fn find(self, id: WindowId) -> i64 {
+        for i in 0..self.windows.length() {
+            if (*self.windows.get(i)).id().id == id.id { return i as i64 }
+        }
+        return -1
+    }
+
+    fn closeAt(self, el: *ActiveEventLoop, i: usize) {
+        local w = self.windows.remove(i)
+        println("closing window {}", w.id().id)
+        delete w
+        if self.windows.length() == 0 {
+            println("last window closed")
+            el.exit()
+        }
+    }
+
+    override fn resumed(self, el: *ActiveEventLoop) {
+        for i in 0..3 { self.open(el) }
+        if self.auto { el.setControlFlow(ControlFlow.Poll) }
+    }
+
+    override fn windowEvent(self, el: *ActiveEventLoop, id: WindowId, ev: *WindowEvent) {
+        local i = self.find(id)
+        switch *ev {
+            case WindowEvent.CloseRequested {
+                if i >= 0 { self.closeAt(el, i as usize) }
+            }
+            case WindowEvent.Focused(f) {
+                if f { println("window {} focused", id.id) }
+            }
+            case WindowEvent.KeyboardInput(_, k, _) {
+                if k.state != ElementState.Pressed { return }
+                switch k.logicalKey {
+                    case Key.Named(n) {
+                        if n == NamedKey.Space {
+                            self.open(el)
+                        } else if n == NamedKey.Escape && i >= 0 {
+                            self.closeAt(el, i as usize)
+                        }
+                    }
+                    default { }
+                }
+            }
+            case WindowEvent.Destroyed { println("window {} destroyed", id.id) }
+            default { }
+        }
+    }
+
+    override fn aboutToWait(self, el: *ActiveEventLoop) {
+        if !self.auto { return }
+        self.ticks += 1
+        // Close one window every 20 iterations.
+        if self.ticks % 20 == 0 && self.windows.length() > 0 {
+            self.closeAt(el, 0)
+        }
+    }
+
+    override fn exiting(self, el: *ActiveEventLoop) {
+        while self.windows.length() > 0 {
+            local w = self.windows.pop()
+            delete w
+        }
+    }
+}
+
+@entry fn main(argc: i32, argv: **u8) -> i32 {
+    local el = EventLoop()
+    if !el.isAvailable() {
+        println("no display")
+        return 1
+    }
+    local app = new Multi()
+    for i in 1..argc {
+        if eq(fromC(argv[i]), "--auto") { app.auto = true }
+    }
+    local rc = el.runApp(app as *ApplicationHandler)
+    delete app
+    return rc
+}

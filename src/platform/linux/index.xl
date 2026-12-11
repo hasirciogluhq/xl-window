@@ -1,0 +1,654 @@
+// Linux backend of xl-window: Xlib (libX11) and the EWMH hints of the window manager.
+// Implements the contract of docs/backend.md. Event translation is in events.xl; the shared
+// state is in state.xl; the foreign functions are in xlib.xl and the raw syscalls in syscalls.xl.
+//
+// Not done here: Wayland (a separate backend), XInput2 raw motion (DeviceEvent.MouseMotion),
+// drag and drop of files, IME events (Xutf8LookupString gives committed text only, delivered as
+// KeyboardInput), Xcursor themes, XRandR monitors and the system theme.
+// Build on Linux: xlc --crt --link-arg -lX11 (see the report of the X11 backend).
+
+from "std" import Option, Vec, String
+from "../../dpi" import Size, Position, PhysicalSize, PhysicalPosition, sizeToPhysical, positionToPhysical, logical
+from "../../window" import WindowAttributes, MonitorInfo, Theme, Fullscreen, WindowLevel, CursorIcon,
+    CursorGrabMode, UserAttentionType, RawWindowHandle, RawDisplayHandle
+from "../../core" import coreSetError
+from "xlib" import XInitThreads, XOpenDisplay, XCloseDisplay, XDefaultScreen, XRootWindow,
+    XDisplayWidth, XDisplayHeight, XConnectionNumber, XInternAtom, XSetErrorHandler, XFlush, XPending,
+    XNextEvent, XFilterEvent, XCreateWindow, XDestroyWindow, XMapWindow, XMapRaised, XUnmapWindow,
+    XRaiseWindow, XMoveWindow, XResizeWindow, XIconifyWindow, XGetWindowAttributes, XStoreName,
+    XSetWMProtocols, XSetClassHint, XChangeProperty, XFreeColormap, XCreateColormap, XMatchVisualInfo,
+    XkbSetDetectableAutoRepeat, XResourceManagerString, XOpenIM, XCloseIM, XCreateIC, XDestroyIC,
+    XSetInputFocus, XTranslateCoordinates, XWarpPointer, XGrabPointer, XUngrabPointer, XSendEvent,
+    XClassHint, XSetWindowAttributes, evU32, X_CURRENT_TIME, X_REVERT_TO_PARENT,
+    X_TRUE_COLOR, X_INPUT_OUTPUT, X_CW_BACK_PIXEL, X_CW_BORDER_PIXEL, X_CW_COLORMAP, X_CW_EVENT_MASK,
+    X_PROP_MODE_REPLACE, X_XA_ATOM, X_GRAB_MODE_ASYNC, X_GRAB_SUCCESS, XIM_STYLE_NOTHING,
+    NET_STATE_ADD, NET_STATE_REMOVE, NET_MOVERESIZE_MOVE, MASK_KEY_PRESS, MASK_KEY_RELEASE,
+    MASK_BUTTON_PRESS, MASK_BUTTON_RELEASE, MASK_ENTER_WINDOW, MASK_LEAVE_WINDOW, MASK_POINTER_MOTION,
+    MASK_EXPOSURE, MASK_VISIBILITY_CHANGE, MASK_STRUCTURE_NOTIFY, MASK_FOCUS_CHANGE, MASK_PROPERTY_CHANGE
+from "state" import X11State, XWin, xs, xsSet, unlinkWin, linkWin, rootMonitor, propLongs,
+    hasState, setWmState, sendRootMessage, requestActivate, applyHints, applyDecorations, applyCursor,
+    freeCursors, parseXftDpi
+from "events" import handleEvent
+from "syscalls" import sysMonotonicNanos, sysEventFd, sysEventFdSignal, sysEventFdDrain, sysPoll, sysClose
+
+/// The events every window selects.
+define WINDOW_EVENT_MASK = MASK_KEY_PRESS | MASK_KEY_RELEASE | MASK_BUTTON_PRESS | MASK_BUTTON_RELEASE | MASK_ENTER_WINDOW | MASK_LEAVE_WINDOW | MASK_POINTER_MOTION | MASK_EXPOSURE | MASK_VISIBILITY_CHANGE | MASK_STRUCTURE_NOTIFY | MASK_FOCUS_CHANGE | MASK_PROPERTY_CHANGE
+
+/// The pointer events a confining grab selects.
+define GRAB_MASK = MASK_BUTTON_PRESS | MASK_BUTTON_RELEASE | MASK_POINTER_MOTION
+
+/// The size of a window created without an inner size (logical units).
+define DEFAULT_WIDTH = 800
+define DEFAULT_HEIGHT = 600
+
+/// Xlib errors are reported to the handler; the backend ignores them (a window the server
+/// destroyed, a property that vanished). The default handler would exit the program.
+fn ignoreError(d: *void, ev: *void) -> i32 {
+    return 0
+}
+
+fn storeMin(x: *XWin, o: Option<Size>, scale: f64) {
+    switch o {
+        case Option.Some(sz) {
+            local p = sizeToPhysical(sz, scale)
+            x.hasMin = true
+            x.minW = p.width
+            x.minH = p.height
+        }
+        default { x.hasMin = false }
+    }
+}
+
+fn storeMax(x: *XWin, o: Option<Size>, scale: f64) {
+    switch o {
+        case Option.Some(sz) {
+            local p = sizeToPhysical(sz, scale)
+            x.hasMax = true
+            x.maxW = p.width
+            x.maxH = p.height
+        }
+        default { x.hasMax = false }
+    }
+}
+
+fn initialSize(o: Option<Size>, scale: f64) -> PhysicalSize {
+    switch o {
+        case Option.Some(sz) { return sizeToPhysical(sz, scale) }
+        default { return sizeToPhysical(logical(DEFAULT_WIDTH as f64, DEFAULT_HEIGHT as f64), scale) }
+    }
+}
+
+fn actionOf(on: bool) -> i64 {
+    if on { return NET_STATE_ADD }
+    return NET_STATE_REMOVE
+}
+
+// ---- process level -------------------------------------------------------------------------
+
+/// Connects to the X server and interns the atoms. False when there is no display.
+/// The record is kept in `gX` until `platformShutdown` (it is not deleted here on purpose).
+@allow(W0775) export fn platformInit() -> bool {
+    if xs() != nil { return true }
+    // Must come before any other Xlib call: platformWakeUp may run on another thread.
+    XInitThreads()
+    local d = XOpenDisplay(nil)
+    if d == nil { return false }
+
+    local s = new X11State()
+    s.display = d
+    s.screen = XDefaultScreen(d)
+    s.root = XRootWindow(d, s.screen)
+    s.atomWmProtocols = XInternAtom(d, "WM_PROTOCOLS", 0)
+    s.atomWmDelete = XInternAtom(d, "WM_DELETE_WINDOW", 0)
+    s.atomWmPing = XInternAtom(d, "_NET_WM_PING", 0)
+    s.atomNetWmName = XInternAtom(d, "_NET_WM_NAME", 0)
+    s.atomUtf8 = XInternAtom(d, "UTF8_STRING", 0)
+    s.atomNetWmState = XInternAtom(d, "_NET_WM_STATE", 0)
+    s.atomStateFullscreen = XInternAtom(d, "_NET_WM_STATE_FULLSCREEN", 0)
+    s.atomStateMaxVert = XInternAtom(d, "_NET_WM_STATE_MAXIMIZED_VERT", 0)
+    s.atomStateMaxHorz = XInternAtom(d, "_NET_WM_STATE_MAXIMIZED_HORZ", 0)
+    s.atomStateAbove = XInternAtom(d, "_NET_WM_STATE_ABOVE", 0)
+    s.atomStateBelow = XInternAtom(d, "_NET_WM_STATE_BELOW", 0)
+    s.atomStateHidden = XInternAtom(d, "_NET_WM_STATE_HIDDEN", 0)
+    s.atomStateAttention = XInternAtom(d, "_NET_WM_STATE_DEMANDS_ATTENTION", 0)
+    s.atomNetActiveWindow = XInternAtom(d, "_NET_ACTIVE_WINDOW", 0)
+    s.atomMotifHints = XInternAtom(d, "_MOTIF_WM_HINTS", 0)
+    s.atomFrameExtents = XInternAtom(d, "_NET_FRAME_EXTENTS", 0)
+    s.atomWmCheck = XInternAtom(d, "_NET_SUPPORTING_WM_CHECK", 0)
+    s.atomMoveResize = XInternAtom(d, "_NET_MOVERESIZE_WINDOW", 0)
+    s.atomWmMoveResize = XInternAtom(d, "_NET_WM_MOVERESIZE", 0)
+
+    s.wakeFd = sysEventFd()
+    if s.wakeFd < 0 {
+        XCloseDisplay(d)
+        return false
+    }
+    xsSet(s)
+
+    XSetErrorHandler(ignoreError)
+    // Auto-repeat comes as repeated KeyPress events, so a key release is always a release.
+    XkbSetDetectableAutoRepeat(d, 1, nil)
+
+    // The visual of the root window: the one an opaque window uses.
+    local attrs: [u64; 15] = [0; 15]
+    if XGetWindowAttributes(d, s.root, &attrs[0] as *void) != 0 {
+        s.rootVisualId = evU32(attrs[3] as *u8, 8) as u64
+    }
+
+    s.im = XOpenIM(d, nil, nil, nil)
+
+    // The scale factor from the Xft.dpi resource (dpi / 96), 1.0 when not set.
+    s.scale = parseXftDpi(XResourceManagerString(d))
+    if s.scale <= 0.0 { s.scale = 1.0 }
+
+    local vals: [i64; 1] = [0; 1]
+    s.wmPresent = propLongs(s.root, s.atomWmCheck, &vals[0], 1) > 0
+    return true
+}
+
+/// Closes the input method and the connection. Windows the application did not close are
+/// left to the server, which destroys them with the connection.
+export fn platformShutdown() {
+    local s = xs()
+    if s == nil { return }
+    if s.im != nil { XCloseIM(s.im) }
+    XCloseDisplay(s.display)
+    sysClose(s.wakeFd)
+    xsSet(nil)
+}
+
+/// Nanoseconds of the monotonic clock.
+export fn platformNowNanos() -> i64 {
+    return sysMonotonicNanos()
+}
+
+/// Waits at most `timeoutNanos` (negative: forever) for an X event or a wake-up, then handles
+/// every queued X event.
+export fn platformPump(timeoutNanos: i64) {
+    local s = xs()
+    if s == nil { return }
+    if XPending(s.display) == 0 {
+        // pollfd entries: fd, then events (POLLIN = 1) in the low half of the next word.
+        local pfd: [u32; 4] = [0; 4]
+        pfd[0] = XConnectionNumber(s.display) as u32
+        pfd[1] = 1
+        pfd[2] = s.wakeFd as u32
+        pfd[3] = 1
+        sysPoll(&pfd[0], 2, timeoutNanos)
+        if (pfd[3] >> 16) != 0 { sysEventFdDrain(s.wakeFd) }
+    }
+    local buf: [u64; 24] = [0; 24]
+    local bp = &buf[0] as *u8
+    while XPending(s.display) > 0 {
+        XNextEvent(s.display, bp as *void)
+        // The input method keeps the events it uses for composing text.
+        if XFilterEvent(bp as *void, 0) != 0 { continue }
+        handleEvent(bp)
+    }
+}
+
+/// Makes a waiting `platformPump` return. Safe from any thread.
+export fn platformWakeUp() {
+    local s = xs()
+    if s != nil { sysEventFdSignal(s.wakeFd) }
+}
+
+export fn platformMonitors(out: *Vec<MonitorInfo>) {
+    if xs() == nil { return }
+    out.push(rootMonitor())
+}
+
+export fn platformPrimaryMonitor() -> Option<MonitorInfo> {
+    if xs() == nil { return Option.None }
+    return Option.Some(rootMonitor())
+}
+
+/// X11 has no system-wide theme setting that the backend reads: None.
+export fn platformSystemTheme() -> Option<Theme> {
+    return Option.None
+}
+
+export fn platformRawDisplayHandle() -> RawDisplayHandle {
+    local s = xs()
+    if s == nil { return RawDisplayHandle.Unavailable }
+    return RawDisplayHandle.Xlib(s.display, s.screen)
+}
+
+// ---- one window ----------------------------------------------------------------------------
+
+/// Creates the window. Initial state (fullscreen, maximized, level) is written as properties
+/// before the window is mapped, where the window manager reads it.
+export fn pwCreate(attrs: *WindowAttributes, id: u64) -> *void {
+    local s = xs()
+    if s == nil {
+        coreSetError(0, "the X11 backend is not initialized")
+        return nil
+    }
+    local size = initialSize(attrs.innerSize, s.scale)
+    local px: i32 = 0
+    local py: i32 = 0
+    local hasPos = false
+    switch attrs.position {
+        case Option.Some(p) {
+            local pp = positionToPhysical(p, s.scale)
+            px = pp.x
+            py = pp.y
+            hasPos = true
+        }
+        default { }
+    }
+
+    // A transparent window needs a 32-bit ARGB visual; without one the window is opaque.
+    local transparent = attrs.transparent
+    local visual: *void = nil
+    local depth: i32 = 0
+    local visualId = s.rootVisualId
+    local colormap: u64 = 0
+    local vinfo: [u64; 8] = [0; 8]
+    if transparent {
+        if XMatchVisualInfo(s.display, s.screen, 32, X_TRUE_COLOR, &vinfo[0] as *void) != 0 {
+            visual = vinfo[0] as *void
+            visualId = vinfo[1]
+            depth = 32
+            colormap = XCreateColormap(s.display, s.root, visual, 0)
+        } else {
+            transparent = false
+        }
+    }
+    local swa = XSetWindowAttributes {
+        backgroundPixmap: 0, backgroundPixel: 0, borderPixmap: 0, borderPixel: 0,
+        bitGravity: 0, winGravity: 0, backingStore: 0, backingPlanes: 0, backingPixel: 0,
+        saveUnder: 0, eventMask: WINDOW_EVENT_MASK, doNotPropagateMask: 0, overrideRedirect: 0,
+        colormap: colormap, cursor: 0
+    }
+    local valueMask: u64 = X_CW_EVENT_MASK
+    if colormap != 0 {
+        valueMask = valueMask | X_CW_BACK_PIXEL | X_CW_BORDER_PIXEL | X_CW_COLORMAP
+    }
+    local win = XCreateWindow(s.display, s.root, px, py, size.width, size.height, 0, depth, X_INPUT_OUTPUT, visual, valueMask, &swa as *void)
+    if win == 0 {
+        if colormap != 0 { XFreeColormap(s.display, colormap) }
+        coreSetError(0, "XCreateWindow failed")
+        return nil
+    }
+
+    local x = new XWin(id, attrs.title)
+    x.win = win
+    x.visualId = visualId
+    x.colormap = colormap
+    x.width = size.width
+    x.height = size.height
+    x.transparent = transparent
+    x.resizable = attrs.resizable
+    x.decorated = attrs.decorations
+    x.wantVisible = attrs.visible
+    x.icon = attrs.cursor
+    x.level = attrs.windowLevel
+    x.hasPos = hasPos
+    x.outerX = px
+    x.outerY = py
+    storeMin(x, attrs.minInnerSize, s.scale)
+    storeMax(x, attrs.maxInnerSize, s.scale)
+    linkWin(x)
+
+    XStoreName(s.display, win, x.title.cstr())
+    XChangeProperty(s.display, win, s.atomNetWmName, s.atomUtf8, 8, X_PROP_MODE_REPLACE, x.title.cstr() as *void, x.title.length() as i32)
+    local protos: [u64; 2] = [s.atomWmDelete, s.atomWmPing]
+    XSetWMProtocols(s.display, win, &protos[0], 2)
+    local ch = XClassHint { resName: "xl-window", resClass: "xl-window" }
+    XSetClassHint(s.display, win, &ch)
+    applyHints(x, size.width, size.height)
+    if !attrs.decorations { applyDecorations(x) }
+
+    local st: [u64; 4] = [0; 4]
+    local n: usize = 0
+    if attrs.fullscreen == Fullscreen.Borderless {
+        st[n] = s.atomStateFullscreen
+        n += 1
+    }
+    if attrs.maximized {
+        st[n] = s.atomStateMaxVert
+        n += 1
+        st[n] = s.atomStateMaxHorz
+        n += 1
+    }
+    if attrs.windowLevel == WindowLevel.AlwaysOnTop {
+        st[n] = s.atomStateAbove
+        n += 1
+    }
+    if attrs.windowLevel == WindowLevel.AlwaysOnBottom {
+        st[n] = s.atomStateBelow
+        n += 1
+    }
+    if n > 0 {
+        XChangeProperty(s.display, win, s.atomNetWmState, X_XA_ATOM, 32, X_PROP_MODE_REPLACE, &st[0] as *void, n as i32)
+    }
+
+    if s.im != nil {
+        x.ic = XCreateIC(s.im, "inputStyle", XIM_STYLE_NOTHING, "clientWindow", win, nil)
+    }
+    applyCursor(x)
+    if x.wantVisible {
+        if attrs.active {
+            XMapRaised(s.display, win)
+        } else {
+            XMapWindow(s.display, win)
+        }
+        if attrs.active && s.wmPresent { requestActivate(x) }
+    }
+    XFlush(s.display)
+    return x as *void
+}
+
+/// Destroys the window and frees its record. The window leaves the list first, so the
+/// DestroyNotify of this call is not reported as a close.
+export fn pwDestroy(w: *void) {
+    local x = w as *XWin
+    local s = xs()
+    unlinkWin(x)
+    if x.ic != nil {
+        XDestroyIC(x.ic)
+        x.ic = nil
+    }
+    freeCursors(x)
+    if !x.dead { XDestroyWindow(s.display, x.win) }
+    if x.colormap != 0 { XFreeColormap(s.display, x.colormap) }
+    XFlush(s.display)
+    delete x
+}
+
+export fn pwTitle(w: *void) -> str {
+    local x = w as *XWin
+    return x.title.asStr()
+}
+
+export fn pwSetTitle(w: *void, title: str) {
+    local x = w as *XWin
+    local s = xs()
+    x.title = String(title)
+    XStoreName(s.display, x.win, x.title.cstr())
+    XChangeProperty(s.display, x.win, s.atomNetWmName, s.atomUtf8, 8, X_PROP_MODE_REPLACE, x.title.cstr() as *void, x.title.length() as i32)
+    XFlush(s.display)
+}
+
+/// The client area, as last reported by ConfigureNotify (or the requested size at creation).
+export fn pwInnerSize(w: *void) -> PhysicalSize {
+    local x = w as *XWin
+    return PhysicalSize { width: x.width, height: x.height }
+}
+
+export fn pwOuterSize(w: *void) -> PhysicalSize {
+    local x = w as *XWin
+    return PhysicalSize {
+        width: x.width + (x.frameL + x.frameR) as u32,
+        height: x.height + (x.frameT + x.frameB) as u32
+    }
+}
+
+/// The client area's top-left corner on the desktop, asked from the server.
+export fn pwInnerPosition(w: *void) -> PhysicalPosition {
+    local x = w as *XWin
+    local s = xs()
+    local rx: i32 = 0
+    local ry: i32 = 0
+    local child: u64 = 0
+    XTranslateCoordinates(s.display, x.win, s.root, 0, 0, &rx, &ry, &child)
+    return PhysicalPosition { x: rx, y: ry }
+}
+
+export fn pwOuterPosition(w: *void) -> PhysicalPosition {
+    local x = w as *XWin
+    local p = pwInnerPosition(w)
+    return PhysicalPosition { x: p.x - x.frameL, y: p.y - x.frameT }
+}
+
+/// Moves the frame. With a window manager the request goes through _NET_MOVERESIZE_WINDOW (the
+/// position of the client area is given, the frame is moved around it); without one the
+/// window is moved directly.
+export fn pwSetOuterPosition(w: *void, p: Position) {
+    local x = w as *XWin
+    local s = xs()
+    local pp = positionToPhysical(p, s.scale)
+    if s.wmPresent {
+        // Gravity 10 (static) with the x and y flags, from an application (source 1 << 12).
+        local flags: i64 = 10 | (1 << 8) | (1 << 9) | (1 << 12)
+        sendRootMessage(x.win, s.atomMoveResize, flags, (pp.x + x.frameL) as i64, (pp.y + x.frameT) as i64, 0, 0)
+    } else {
+        XMoveWindow(s.display, x.win, pp.x, pp.y)
+    }
+    XFlush(s.display)
+}
+
+/// Asks for a new client area size. The size changes later, when the server reports it.
+export fn pwRequestInnerSize(w: *void, sz: Size) -> bool {
+    local x = w as *XWin
+    local s = xs()
+    local p = sizeToPhysical(sz, s.scale)
+    if !x.resizable { applyHints(x, p.width, p.height) }
+    XResizeWindow(s.display, x.win, p.width, p.height)
+    XFlush(s.display)
+    return false
+}
+
+export fn pwSetMinInnerSize(w: *void, sz: Option<Size>) {
+    local x = w as *XWin
+    local s = xs()
+    storeMin(x, sz, s.scale)
+    applyHints(x, x.width, x.height)
+    XFlush(s.display)
+}
+
+export fn pwSetMaxInnerSize(w: *void, sz: Option<Size>) {
+    local x = w as *XWin
+    local s = xs()
+    storeMax(x, sz, s.scale)
+    applyHints(x, x.width, x.height)
+    XFlush(s.display)
+}
+
+export fn pwScaleFactor(w: *void) -> f64 {
+    return xs().scale
+}
+
+export fn pwSetVisible(w: *void, v: bool) {
+    local x = w as *XWin
+    local s = xs()
+    x.wantVisible = v
+    if v {
+        XMapWindow(s.display, x.win)
+    } else {
+        XUnmapWindow(s.display, x.win)
+    }
+    XFlush(s.display)
+}
+
+export fn pwIsVisible(w: *void) -> bool {
+    return (w as *XWin).wantVisible
+}
+
+export fn pwSetResizable(w: *void, v: bool) {
+    local x = w as *XWin
+    local s = xs()
+    x.resizable = v
+    applyHints(x, x.width, x.height)
+    XFlush(s.display)
+}
+
+export fn pwIsResizable(w: *void) -> bool {
+    return (w as *XWin).resizable
+}
+
+/// Minimizing iconifies the window; restoring maps it again.
+export fn pwSetMinimized(w: *void, v: bool) {
+    local x = w as *XWin
+    local s = xs()
+    if v {
+        XIconifyWindow(s.display, x.win, s.screen)
+    } else {
+        XMapRaised(s.display, x.win)
+    }
+    XFlush(s.display)
+}
+
+export fn pwIsMinimized(w: *void) -> bool {
+    local x = w as *XWin
+    return hasState(x.win, xs().atomStateHidden)
+}
+
+export fn pwSetMaximized(w: *void, v: bool) {
+    local s = xs()
+    setWmState(w as *XWin, actionOf(v), s.atomStateMaxVert, s.atomStateMaxHorz)
+}
+
+export fn pwIsMaximized(w: *void) -> bool {
+    local x = w as *XWin
+    local s = xs()
+    return hasState(x.win, s.atomStateMaxVert) && hasState(x.win, s.atomStateMaxHorz)
+}
+
+export fn pwSetFullscreen(w: *void, f: Fullscreen) {
+    local on = f == Fullscreen.Borderless
+    setWmState(w as *XWin, actionOf(on), xs().atomStateFullscreen, 0)
+}
+
+export fn pwFullscreen(w: *void) -> Fullscreen {
+    local x = w as *XWin
+    if hasState(x.win, xs().atomStateFullscreen) { return Fullscreen.Borderless }
+    return Fullscreen.Windowed
+}
+
+export fn pwSetDecorations(w: *void, v: bool) {
+    local x = w as *XWin
+    x.decorated = v
+    applyDecorations(x)
+    XFlush(xs().display)
+}
+
+export fn pwIsDecorated(w: *void) -> bool {
+    return (w as *XWin).decorated
+}
+
+/// X11 cannot change the visual of a window, so the transparency is the one the window was
+/// created with. Does nothing.
+export fn pwSetTransparent(w: *void, v: bool) { }
+
+/// Stacking: the window manager keeps the window above or below the others. The other level
+/// is removed first, so a window is never in both.
+export fn pwSetWindowLevel(w: *void, l: WindowLevel) {
+    local x = w as *XWin
+    local s = xs()
+    x.level = l
+    setWmState(x, NET_STATE_REMOVE, s.atomStateAbove, s.atomStateBelow)
+    if l == WindowLevel.AlwaysOnTop { setWmState(x, NET_STATE_ADD, s.atomStateAbove, 0) }
+    if l == WindowLevel.AlwaysOnBottom { setWmState(x, NET_STATE_ADD, s.atomStateBelow, 0) }
+    XFlush(s.display)
+}
+
+export fn pwFocus(w: *void) {
+    local x = w as *XWin
+    local s = xs()
+    XRaiseWindow(s.display, x.win)
+    if s.wmPresent {
+        requestActivate(x)
+    } else {
+        XSetInputFocus(s.display, x.win, X_REVERT_TO_PARENT, X_CURRENT_TIME)
+    }
+    XFlush(s.display)
+}
+
+export fn pwHasFocus(w: *void) -> bool {
+    return (w as *XWin).focused
+}
+
+/// Some request starts the demands-attention state of the window manager, None stops it.
+export fn pwRequestUserAttention(w: *void, t: Option<UserAttentionType>) {
+    local on = false
+    switch t {
+        case Option.Some(_) { on = true }
+        default { }
+    }
+    setWmState(w as *XWin, actionOf(on), xs().atomStateAttention, 0)
+}
+
+/// X11 has no window theme: the frame is the window manager's. Does nothing.
+export fn pwSetTheme(w: *void, t: Option<Theme>) { }
+
+export fn pwTheme(w: *void) -> Theme {
+    return Theme.Light
+}
+
+export fn pwSetCursorIcon(w: *void, c: CursorIcon) {
+    local x = w as *XWin
+    x.icon = c
+    applyCursor(x)
+}
+
+export fn pwSetCursorVisible(w: *void, v: bool) {
+    local x = w as *XWin
+    x.cursorVisible = v
+    applyCursor(x)
+}
+
+/// Warps the pointer to a position in the client area.
+export fn pwSetCursorPosition(w: *void, p: Position) -> bool {
+    local x = w as *XWin
+    local s = xs()
+    local pp = positionToPhysical(p, s.scale)
+    XWarpPointer(s.display, 0, x.win, 0, 0, 0, 0, pp.x, pp.y)
+    XFlush(s.display)
+    return true
+}
+
+/// Confined: a pointer grab limited to the window. None: releases it. Locked needs the relative
+/// motion of XInput2 (not used), so it is refused.
+export fn pwSetCursorGrab(w: *void, m: CursorGrabMode) -> bool {
+    local x = w as *XWin
+    local s = xs()
+    if m == CursorGrabMode.None {
+        if x.grabMode != CursorGrabMode.None { XUngrabPointer(s.display, X_CURRENT_TIME) }
+        x.grabMode = CursorGrabMode.None
+        XFlush(s.display)
+        return true
+    }
+    if m == CursorGrabMode.Confined {
+        local r = XGrabPointer(s.display, x.win, 1, GRAB_MASK, X_GRAB_MODE_ASYNC, X_GRAB_MODE_ASYNC, x.win, 0, X_CURRENT_TIME)
+        if r == X_GRAB_SUCCESS {
+            x.grabMode = CursorGrabMode.Confined
+            XFlush(s.display)
+            return true
+        }
+    }
+    return false
+}
+
+/// Starts a window move with the pointer: the window manager takes over the press that the
+/// application saw last (its root position).
+export fn pwDragWindow(w: *void) -> bool {
+    local x = w as *XWin
+    local s = xs()
+    XUngrabPointer(s.display, X_CURRENT_TIME)
+    sendRootMessage(x.win, s.atomWmMoveResize, x.pressRootX as i64, x.pressRootY as i64, NET_MOVERESIZE_MOVE, 1, 1)
+    XFlush(s.display)
+    return true
+}
+
+/// The IME candidate window position. Not used: the input context gets no spot location yet
+/// (XSetICValues with XNSpotLocation would do it). Does nothing.
+export fn pwSetImeCursorArea(w: *void, position: Position, size: Size) { }
+
+/// Recorded only: IME composition events are not produced (see the header of this file).
+export fn pwSetImeAllowed(w: *void, v: bool) {
+    (w as *XWin).imeAllowed = v
+}
+
+export fn pwCurrentMonitor(w: *void) -> Option<MonitorInfo> {
+    return Option.Some(rootMonitor())
+}
+
+export fn pwRawWindowHandle(w: *void) -> RawWindowHandle {
+    local x = w as *XWin
+    return RawWindowHandle.Xlib(x.win, x.visualId)
+}
+
+/// X11 sends Expose when a repaint is needed; the core keeps the request. Does nothing.
+export fn pwRequestRedraw(w: *void) { }

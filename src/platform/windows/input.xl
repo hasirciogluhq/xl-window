@@ -1,0 +1,227 @@
+// Input of the Windows backend: keys (scan code to physical key, ToUnicode for the text), the
+// mouse (moves, buttons, wheel, capture), raw mouse motion, dropped files and focus.
+//
+// The window procedure in index.xl calls these with the message and its wParam and lParam.
+
+from "std" import Option
+from "../../dpi" import PhysicalPositionF64
+from "../../event" import WindowEvent, DeviceEvent, DeviceId, ElementState, MouseButton, MouseScrollDelta,
+    TouchPhase, KeyEvent
+from "../../keyboard" import PhysicalKey, KeyCode, Key, KeyLocation, Modifiers, keyLocationOf,
+    namedKeyOf, usLayoutText, modifiersState
+from "../../core" import coreIntern, coreDeviceEvent
+from "../keymap/windows" import windowsScanCodeToKey, windowsVirtualKeyToNamed
+from "text" import utf16ToUtf8
+from "state" import WinState, emit, sendModifiers, applyCursor, applyGrab, keyDown, setCursorNow
+import * from "win32"
+
+// Scratch buffers. The window procedure runs on the loop thread only, and each use finishes
+// before the next one starts, so one copy of each is enough.
+global kbState: [u8; 256]
+global keyWide: [u16; 16]
+global keyUtf8: [u8; 64]
+global rawBuf: [u8; 256]
+global dropWide: [u16; 32768]
+global dropUtf8: [u8; 131072]
+
+/// The physical key of a key message. Pause is sent with its own virtual key and the NumLock
+/// scan code, so the virtual key decides it.
+fn physicalOf(vk: u32, sc: u32, ext: bool) -> PhysicalKey {
+    if vk == VK_PAUSE { return PhysicalKey.Code(KeyCode.Pause) }
+    return windowsScanCodeToKey(sc, ext)
+}
+
+/// ToUnicode on the key: the number of units left in keyWide (>0 text, <0 a dead key whose
+/// character is in keyWide[0], 0 none). Key up uses flag 4, which leaves the dead-key state alone.
+fn translate(vk: u32, sc: u32, down: bool) -> i32 {
+    GetKeyboardState(&kbState[0])
+    local flags: u32 = 0
+    if !down { flags = 4 }
+    return ToUnicode(vk, sc, &kbState[0], &keyWide[0], 8, flags)
+}
+
+/// The text of the units in keyWide, "" for none and for control characters.
+fn textOf(n: i32) -> str {
+    if n <= 0 { return "" }
+    if keyWide[0] < 0x20 || keyWide[0] == 0x7F { return "" }
+    local m = utf16ToUtf8(&keyWide[0], n as usize, &keyUtf8[0], 64)
+    return coreIntern(&keyUtf8[0], m)
+}
+
+/// The logical key. A named key comes first, then the character, then a dead key; a control
+/// character (Ctrl+letter) falls back to the letter of the US layout.
+fn logicalOf(code: KeyCode, hasCode: bool, vk: u32, n: i32, text: str, shift: bool) -> Key {
+    if hasCode {
+        local nk = namedKeyOf(code)
+        switch nk {
+            case Option.Some(k) { return Key.Named(k) }
+            default { }
+        }
+    }
+    if n < 0 { return Key.Dead(keyWide[0] as u32) }
+    if text.len > 0 { return Key.Character(text) }
+    if hasCode && n > 0 {
+        local t = usLayoutText(code, shift)
+        if t.len > 0 { return Key.Character(t) }
+    }
+    local o = windowsVirtualKeyToNamed(vk)
+    switch o {
+        case Option.Some(k) { return Key.Named(k) }
+        default { }
+    }
+    return Key.Unidentified(vk)
+}
+
+/// A key message: WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN or WM_SYSKEYUP.
+export fn handleKey(st: *WinState, msg: u32, wp: usize, lp: isize) {
+    local vk: u32 = wp as u32
+    local sc: u32 = ((lp >> 16) & 0xFF) as u32
+    local ext: bool = ((lp >> 24) & 1) != 0
+    local down: bool = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN
+    local rep: bool = down && ((lp >> 30) & 1) != 0
+    local pk = physicalOf(vk, sc, ext)
+    // ModifiersChanged comes before the key that changed them.
+    sendModifiers(st)
+
+    local code = KeyCode.Space
+    local hasCode = false
+    switch pk {
+        case PhysicalKey.Code(c) {
+            code = c
+            hasCode = true
+        }
+        default { }
+    }
+    local n = translate(vk, sc, down)
+    local text = ""
+    if down { text = textOf(n) }
+    local shift = keyDown(VK_SHIFT)
+    local logical = logicalOf(code, hasCode, vk, n, text, shift)
+    local loc = KeyLocation.Standard
+    if hasCode { loc = keyLocationOf(code) }
+    local es = ElementState.Released
+    if down { es = ElementState.Pressed }
+    local ke = KeyEvent { physicalKey: pk, logicalKey: logical, text: text, location: loc, state: es, repeat: rep }
+    emit(st, WindowEvent.KeyboardInput(DeviceId { id: 0 }, ke, false))
+}
+
+/// WM_MOUSEMOVE: the first move after the cursor entered sends CursorEntered and asks for
+/// WM_MOUSELEAVE.
+export fn handleMouseMove(st: *WinState, lp: isize) {
+    local x: i32 = ((lp & 0xFFFF) as i16) as i32
+    local y: i32 = (((lp >> 16) & 0xFFFF) as i16) as i32
+    if !st.cursorInside {
+        st.cursorInside = true
+        local tme = TrackMouseEventW { cbSize: 24, dwFlags: TME_LEAVE, hwndTrack: st.hwnd, dwHoverTime: 0 }
+        TrackMouseEvent(&tme)
+        applyCursor(st)
+        emit(st, WindowEvent.CursorEntered(DeviceId { id: 0 }))
+    }
+    emit(st, WindowEvent.CursorMoved(DeviceId { id: 0 }, PhysicalPositionF64 { x: x as f64, y: y as f64 }))
+}
+
+/// WM_MOUSELEAVE.
+export fn handleMouseLeave(st: *WinState) {
+    st.cursorInside = false
+    emit(st, WindowEvent.CursorLeft(DeviceId { id: 0 }))
+}
+
+fn buttonEvent(st: *WinState, down: bool, b: MouseButton) {
+    if down {
+        st.buttonsDown = st.buttonsDown + 1
+        SetCapture(st.hwnd)
+    } else {
+        if st.buttonsDown > 0 { st.buttonsDown = st.buttonsDown - 1 }
+        if st.buttonsDown == 0 { ReleaseCapture() }
+    }
+    local es = ElementState.Released
+    if down { es = ElementState.Pressed }
+    emit(st, WindowEvent.MouseInput(DeviceId { id: 0 }, es, b))
+}
+
+/// The X button of WM_XBUTTONDOWN or WM_XBUTTONUP (wParam high word).
+fn xButtonOf(wp: usize) -> MouseButton {
+    local which = ((wp >> 16) & 0xFFFF) as u32
+    if which == XBUTTON2 { return MouseButton.Forward }
+    return MouseButton.Back
+}
+
+/// The button messages: WM_LBUTTON*, WM_RBUTTON*, WM_MBUTTON* and WM_XBUTTON*.
+export fn handleButton(st: *WinState, msg: u32, wp: usize) {
+    switch msg {
+        case WM_LBUTTONDOWN { buttonEvent(st, true, MouseButton.Left) }
+        case WM_LBUTTONUP { buttonEvent(st, false, MouseButton.Left) }
+        case WM_RBUTTONDOWN { buttonEvent(st, true, MouseButton.Right) }
+        case WM_RBUTTONUP { buttonEvent(st, false, MouseButton.Right) }
+        case WM_MBUTTONDOWN { buttonEvent(st, true, MouseButton.Middle) }
+        case WM_MBUTTONUP { buttonEvent(st, false, MouseButton.Middle) }
+        case WM_XBUTTONDOWN { buttonEvent(st, true, xButtonOf(wp)) }
+        case WM_XBUTTONUP { buttonEvent(st, false, xButtonOf(wp)) }
+        default { }
+    }
+}
+
+/// WM_MOUSEWHEEL and WM_MOUSEHWHEEL. One notch is 120 units; a notch turned away from the
+/// user is a positive y. The horizontal delta is negated, as winit does.
+export fn handleWheel(st: *WinState, msg: u32, wp: usize) {
+    local d: i32 = (((wp >> 16) & 0xFFFF) as i16) as i32
+    local v: f32 = (d as f32) / (WHEEL_DELTA as f32)
+    if msg == WM_MOUSEWHEEL {
+        emit(st, WindowEvent.MouseWheel(DeviceId { id: 0 }, MouseScrollDelta.LineDelta(0.0, v), TouchPhase.Moved))
+    } else {
+        emit(st, WindowEvent.MouseWheel(DeviceId { id: 0 }, MouseScrollDelta.LineDelta(-v, 0.0), TouchPhase.Moved))
+    }
+}
+
+/// WM_INPUT: the relative motion of the mouse becomes DeviceEvent.MouseMotion. Absolute
+/// devices (remote desktop) and other device types are ignored.
+export fn handleRawInput(lp: isize) {
+    local size: u32 = 0
+    GetRawInputData(lp as usize, RID_INPUT, nil, &size, RAW_HEADER_SIZE)
+    if size == 0 || size > 256 { return }
+    local got: u32 = GetRawInputData(lp as usize, RID_INPUT, &rawBuf[0] as *void, &size, RAW_HEADER_SIZE)
+    if got != size { return }
+    // RAWINPUTHEADER is 24 bytes; RAWMOUSE follows it: usFlags at 0, lLastX at 12, lLastY at 16.
+    local base: usize = (&rawBuf[0]) as usize
+    local typ: *u32 = base as *u32
+    if typ[0] != RIM_TYPEMOUSE { return }
+    local flags: *u16 = (base + 24) as *u16
+    if (flags[0] & MOUSE_MOVE_ABSOLUTE) != 0 { return }
+    local dx: *i32 = (base + 36) as *i32
+    local dy: *i32 = (base + 40) as *i32
+    local ev = DeviceEvent.MouseMotion(dx[0] as f64, dy[0] as f64)
+    coreDeviceEvent(0, &ev)
+}
+
+/// WM_DROPFILES: one DroppedFile per path, in UTF-8.
+export fn handleDrop(st: *WinState, wp: usize) {
+    local h: *void = wp as *void
+    local count: u32 = DragQueryFileW(h, 0xFFFFFFFF, nil, 0)
+    local i: u32 = 0
+    while i < count {
+        local n: u32 = DragQueryFileW(h, i, &dropWide[0], 32768)
+        local m = utf16ToUtf8(&dropWide[0], n as usize, &dropUtf8[0], 131072)
+        local path = coreIntern(&dropUtf8[0], m)
+        emit(st, WindowEvent.DroppedFile(path))
+        i = i + 1
+    }
+    DragFinish(h)
+}
+
+/// WM_SETFOCUS (gained) and WM_KILLFOCUS (lost). Losing focus releases a clipped cursor and
+/// the modifiers that were down.
+export fn handleFocus(st: *WinState, gained: bool) {
+    if gained {
+        applyGrab(st)
+        sendModifiers(st)
+        emit(st, WindowEvent.Focused(true))
+    } else {
+        ClipCursor(nil)
+        if st.modBits != 0 || st.modPressed != 0 {
+            st.modBits = 0
+            st.modPressed = 0
+            emit(st, WindowEvent.ModifiersChanged(Modifiers { state: modifiersState(0), pressed: 0 }))
+        }
+        emit(st, WindowEvent.Focused(false))
+    }
+}

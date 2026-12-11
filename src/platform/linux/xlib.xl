@@ -1,0 +1,277 @@
+// Xlib (libX11): the foreign functions, the C structs and constants the X11 backend uses, and
+// byte accessors for the XEvent union.
+//
+// Every X type is an integer: Window, Atom, Time, KeySym and VisualID are `unsigned long` (u64
+// here), Bool and int are i32. Field offsets are those of LP64 (x86-64, arm64 Linux). The
+// functions bind to libX11 with `--crt --link-arg -lX11`; a static link does not bind them.
+
+// ---- foreign functions ----------------------------------------------------------------------
+
+@library("X11") export declare fn XInitThreads() -> i32
+@library("X11") export declare fn XOpenDisplay(name: *u8) -> *void
+@library("X11") export declare fn XCloseDisplay(d: *void) -> i32
+@library("X11") export declare fn XDefaultScreen(d: *void) -> i32
+@library("X11") export declare fn XRootWindow(d: *void, screen: i32) -> u64
+@library("X11") export declare fn XDisplayWidth(d: *void, screen: i32) -> i32
+@library("X11") export declare fn XDisplayHeight(d: *void, screen: i32) -> i32
+@library("X11") export declare fn XConnectionNumber(d: *void) -> i32
+@library("X11") export declare fn XInternAtom(d: *void, name: *u8, onlyIfExists: i32) -> u64
+@library("X11") export declare fn XSetErrorHandler(handler: fn(*void, *void) -> i32) -> *void
+@library("X11") export declare fn XSync(d: *void, discard: i32) -> i32
+@library("X11") export declare fn XFlush(d: *void) -> i32
+@library("X11") export declare fn XPending(d: *void) -> i32
+@library("X11") export declare fn XNextEvent(d: *void, ev: *void) -> i32
+@library("X11") export declare fn XFilterEvent(ev: *void, w: u64) -> i32
+@library("X11") export declare fn XSelectInput(d: *void, w: u64, mask: i64) -> i32
+@library("X11") export declare fn XCreateWindow(d: *void, parent: u64, x: i32, y: i32, w: u32, h: u32, border: u32, depth: i32, cls: u32, visual: *void, valueMask: u64, attrs: *void) -> u64
+@library("X11") export declare fn XDestroyWindow(d: *void, w: u64) -> i32
+@library("X11") export declare fn XMapWindow(d: *void, w: u64) -> i32
+@library("X11") export declare fn XMapRaised(d: *void, w: u64) -> i32
+@library("X11") export declare fn XUnmapWindow(d: *void, w: u64) -> i32
+@library("X11") export declare fn XRaiseWindow(d: *void, w: u64) -> i32
+@library("X11") export declare fn XMoveWindow(d: *void, w: u64, x: i32, y: i32) -> i32
+@library("X11") export declare fn XResizeWindow(d: *void, w: u64, width: u32, height: u32) -> i32
+@library("X11") export declare fn XIconifyWindow(d: *void, w: u64, screen: i32) -> i32
+@library("X11") export declare fn XGetWindowAttributes(d: *void, w: u64, attrs: *void) -> i32
+@library("X11") export declare fn XStoreName(d: *void, w: u64, name: *u8) -> i32
+@library("X11") export declare fn XSetWMProtocols(d: *void, w: u64, protocols: *u64, count: i32) -> i32
+@library("X11") export declare fn XSetWMNormalHints(d: *void, w: u64, hints: *XSizeHints)
+@library("X11") export declare fn XSetClassHint(d: *void, w: u64, hint: *XClassHint) -> i32
+@library("X11") export declare fn XChangeProperty(d: *void, w: u64, property: u64, typ: u64, format: i32, mode: i32, data: *void, n: i32) -> i32
+@library("X11") export declare fn XGetWindowProperty(d: *void, w: u64, property: u64, offset: i64, length: i64, del: i32, reqType: u64, actualType: *u64, actualFormat: *i32, nItems: *u64, bytesAfter: *u64, data: **u8) -> i32
+@library("X11") export declare fn XFree(p: *void) -> i32
+@library("X11") export declare fn XSendEvent(d: *void, w: u64, propagate: i32, mask: i64, ev: *void) -> i32
+@library("X11") export declare fn XTranslateCoordinates(d: *void, src: u64, dst: u64, sx: i32, sy: i32, dx: *i32, dy: *i32, child: *u64) -> i32
+@library("X11") export declare fn XWarpPointer(d: *void, src: u64, dst: u64, sx: i32, sy: i32, sw: u32, sh: u32, dx: i32, dy: i32) -> i32
+@library("X11") export declare fn XGrabPointer(d: *void, w: u64, ownerEvents: i32, mask: u32, pointerMode: i32, keyboardMode: i32, confineTo: u64, cursor: u64, time: u64) -> i32
+@library("X11") export declare fn XUngrabPointer(d: *void, time: u64) -> i32
+@library("X11") export declare fn XDefineCursor(d: *void, w: u64, c: u64) -> i32
+@library("X11") export declare fn XCreateFontCursor(d: *void, shape: u32) -> u64
+@library("X11") export declare fn XFreeCursor(d: *void, c: u64) -> i32
+@library("X11") export declare fn XCreateBitmapFromData(d: *void, w: u64, data: *u8, width: u32, height: u32) -> u64
+@library("X11") export declare fn XCreatePixmapCursor(d: *void, src: u64, mask: u64, fg: *void, bg: *void, x: u32, y: u32) -> u64
+@library("X11") export declare fn XFreePixmap(d: *void, p: u64) -> i32
+@library("X11") export declare fn XSetInputFocus(d: *void, w: u64, revertTo: i32, time: u64) -> i32
+@library("X11") export declare fn XMatchVisualInfo(d: *void, screen: i32, depth: i32, cls: i32, info: *void) -> i32
+@library("X11") export declare fn XCreateColormap(d: *void, w: u64, visual: *void, alloc: i32) -> u64
+@library("X11") export declare fn XFreeColormap(d: *void, cm: u64) -> i32
+@library("X11") export declare fn XkbSetDetectableAutoRepeat(d: *void, detectable: i32, supported: *i32) -> i32
+@library("X11") export declare fn XResourceManagerString(d: *void) -> *u8
+@library("X11") export declare fn XOpenIM(d: *void, db: *void, resName: *u8, resClass: *u8) -> *void
+@library("X11") export declare fn XCloseIM(im: *void) -> i32
+// XCreateIC is variadic in C. Its arguments here are all integer class (pointers and
+// unsigned longs), which the variadic and the fixed convention pass alike on x86-64 and arm64.
+@library("X11") export declare fn XCreateIC(im: *void, a: *u8, style: u64, b: *u8, w: u64, end: *void) -> *void
+@library("X11") export declare fn XDestroyIC(ic: *void)
+@library("X11") export declare fn XSetICFocus(ic: *void)
+@library("X11") export declare fn XUnsetICFocus(ic: *void)
+@library("X11") export declare fn Xutf8LookupString(ic: *void, ev: *void, buf: *u8, bytes: i32, keysym: *u64, status: *i32) -> i32
+@library("X11") export declare fn XLookupString(ev: *void, buf: *u8, bytes: i32, keysym: *u64, compose: *void) -> i32
+
+// ---- C structs (@repr(c): the C layout) -----------------------------------------------------
+
+/// Xlib's XSizeHints (LP64: 80 bytes).
+@repr(c) export struct XSizeHints {
+    flags: i64
+    x: i32
+    y: i32
+    width: i32
+    height: i32
+    minWidth: i32
+    minHeight: i32
+    maxWidth: i32
+    maxHeight: i32
+    widthInc: i32
+    heightInc: i32
+    minAspectX: i32
+    minAspectY: i32
+    maxAspectX: i32
+    maxAspectY: i32
+    baseWidth: i32
+    baseHeight: i32
+    winGravity: i32
+}
+
+/// Xlib's XClassHint.
+@repr(c) export struct XClassHint {
+    resName: *u8
+    resClass: *u8
+}
+
+/// Xlib's XSetWindowAttributes (LP64: 112 bytes).
+@repr(c) export struct XSetWindowAttributes {
+    backgroundPixmap: u64
+    backgroundPixel: u64
+    borderPixmap: u64
+    borderPixel: u64
+    bitGravity: i32
+    winGravity: i32
+    backingStore: i32
+    backingPlanes: u64
+    backingPixel: u64
+    saveUnder: i32
+    eventMask: i64
+    doNotPropagateMask: i64
+    overrideRedirect: i32
+    colormap: u64
+    cursor: u64
+}
+
+// ---- event types, masks and constants ------------------------------------------------------
+
+export define X_KEY_PRESS = 2
+export define X_KEY_RELEASE = 3
+export define X_BUTTON_PRESS = 4
+export define X_BUTTON_RELEASE = 5
+export define X_MOTION_NOTIFY = 6
+export define X_ENTER_NOTIFY = 7
+export define X_LEAVE_NOTIFY = 8
+export define X_FOCUS_IN = 9
+export define X_FOCUS_OUT = 10
+export define X_EXPOSE = 12
+export define X_VISIBILITY_NOTIFY = 15
+export define X_DESTROY_NOTIFY = 17
+export define X_UNMAP_NOTIFY = 18
+export define X_MAP_NOTIFY = 19
+export define X_CONFIGURE_NOTIFY = 22
+export define X_PROPERTY_NOTIFY = 28
+export define X_CLIENT_MESSAGE = 33
+
+export define MASK_KEY_PRESS = 1
+export define MASK_KEY_RELEASE = 2
+export define MASK_BUTTON_PRESS = 4
+export define MASK_BUTTON_RELEASE = 8
+export define MASK_ENTER_WINDOW = 16
+export define MASK_LEAVE_WINDOW = 32
+export define MASK_POINTER_MOTION = 64
+export define MASK_EXPOSURE = 32768
+export define MASK_VISIBILITY_CHANGE = 65536
+export define MASK_STRUCTURE_NOTIFY = 131072
+export define MASK_SUBSTRUCTURE_NOTIFY = 524288
+export define MASK_SUBSTRUCTURE_REDIRECT = 1048576
+export define MASK_FOCUS_CHANGE = 2097152
+export define MASK_PROPERTY_CHANGE = 4194304
+
+/// The state bits of an X key or button event.
+export define X_SHIFT_MASK = 1
+export define X_CONTROL_MASK = 4
+export define X_MOD1_MASK = 8
+export define X_MOD4_MASK = 64
+
+export define X_CW_BACK_PIXEL = 2
+export define X_CW_BORDER_PIXEL = 8
+export define X_CW_EVENT_MASK = 2048
+export define X_CW_COLORMAP = 8192
+
+export define X_CURRENT_TIME = 0
+export define X_REVERT_TO_PARENT = 2
+export define X_TRUE_COLOR = 4
+export define X_INPUT_OUTPUT = 1
+export define X_PROP_MODE_REPLACE = 0
+export define X_XA_ATOM = 4
+export define X_GRAB_MODE_ASYNC = 1
+export define X_GRAB_SUCCESS = 0
+export define X_NOTIFY_NORMAL = 0
+export define X_NOTIFY_INFERIOR = 2
+export define X_NOTIFY_GRAB = 1
+export define X_NOTIFY_UNGRAB = 2
+export define X_VISIBILITY_FULLY_OBSCURED = 2
+
+/// `_NET_WM_STATE` actions and the `_NET_WM_MOVERESIZE` move direction.
+export define NET_STATE_REMOVE = 0
+export define NET_STATE_ADD = 1
+export define NET_MOVERESIZE_MOVE = 8
+
+/// `_MOTIF_WM_HINTS` flags and the decorations bit.
+export define MWM_HINTS_DECORATIONS = 2
+
+/// `XSizeHints.flags`.
+export define SIZE_US_POSITION = 1
+export define SIZE_US_SIZE = 2
+export define SIZE_P_POSITION = 4
+export define SIZE_P_SIZE = 8
+export define SIZE_P_MIN_SIZE = 16
+export define SIZE_P_MAX_SIZE = 32
+
+/// The input method style: preedit and status drawn by nobody (XIMPreeditNothing | XIMStatusNothing).
+export define XIM_STYLE_NOTHING = 1032
+
+// ---- byte access to XEvent (192 bytes) and to the other C structs ----------------------------
+
+// Offsets common to every event: type (int) at 0, serial at 8, send_event at 16, display at 24.
+// The XEvent union is read by these offsets:
+//   KeyPress/KeyRelease (XKeyEvent)     window 32, root 40, time 56, x 64, y 68, x_root 72,
+//                                       y_root 76, state 80, keycode 84
+//   ButtonPress/ButtonRelease           window 32, time 56, x 64, y 68, x_root 72, y_root 76,
+//                                       state 80, button 84
+//   MotionNotify (XMotionEvent)         window 32, time 56, x 64, y 68, x_root 72, y_root 76, state 80
+//   EnterNotify/LeaveNotify (XCrossing) window 32, x 64, y 68, mode 80, detail 84
+//   FocusIn/FocusOut (XFocusChange)     window 32, mode 40, detail 44
+//   Expose (XExposeEvent)               window 32, width 48, height 52, count 56
+//   ConfigureNotify (XConfigureEvent)   event 32, window 40, x 48, y 52, width 56, height 60
+//   DestroyNotify (XDestroyWindowEvent) event 32, window 40
+//   MapNotify/UnmapNotify               event 32, window 40
+//   VisibilityNotify (XVisibility)      window 32, state 40
+//   PropertyNotify (XPropertyEvent)     window 32, atom 40, time 48, state 56
+//   ClientMessage (XClientMessageEvent) window 32, message_type 40, format 48, data.l[0] 56,
+//                                       data.l[1..4] at 64, 72, 80, 88
+export define EV_SIZE = 192
+
+export fn evI32(p: *u8, off: usize) -> i32 {
+    local q: *i32 = ((p as usize) + off) as *i32
+    return *q
+}
+
+export fn evU32(p: *u8, off: usize) -> u32 {
+    local q: *u32 = ((p as usize) + off) as *u32
+    return *q
+}
+
+export fn evU64(p: *u8, off: usize) -> u64 {
+    local q: *u64 = ((p as usize) + off) as *u64
+    return *q
+}
+
+export fn evI64(p: *u8, off: usize) -> i64 {
+    local q: *i64 = ((p as usize) + off) as *i64
+    return *q
+}
+
+export fn evPutI32(p: *u8, off: usize, v: i32) {
+    local q: *i32 = ((p as usize) + off) as *i32
+    *q = v
+}
+
+export fn evPutU64(p: *u8, off: usize, v: u64) {
+    local q: *u64 = ((p as usize) + off) as *u64
+    *q = v
+}
+
+/// The event type (XEvent.type).
+export fn evType(p: *u8) -> i32 {
+    return evI32(p, 0)
+}
+
+/// Clears a 192-byte event buffer and sets its type.
+export fn evInit(p: *u8, kind: i32) {
+    local i: usize = 0
+    while i < 192 {
+        p[i] = 0
+        i += 1
+    }
+    evPutI32(p, 0, kind)
+}
+
+/// A ClientMessage (format 32) for `win` with the message type and five longs. The caller
+/// sends it with XSendEvent.
+export fn evClientMessage(p: *u8, win: u64, msgType: u64, l0: i64, l1: i64, l2: i64, l3: i64, l4: i64) {
+    evInit(p, X_CLIENT_MESSAGE)
+    evPutU64(p, 32, win)
+    evPutU64(p, 40, msgType)
+    evPutI32(p, 48, 32)
+    evPutU64(p, 56, l0 as u64)
+    evPutU64(p, 64, l1 as u64)
+    evPutU64(p, 72, l2 as u64)
+    evPutU64(p, 80, l3 as u64)
+    evPutU64(p, 88, l4 as u64)
+}
