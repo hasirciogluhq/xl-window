@@ -191,6 +191,10 @@ backend.
 - macOS: `CursorGrabMode.Confined` (AppKit has no confinement).
 - `suspended` and `memoryWarning` are never sent (desktop platforms).
 
+## Releases
+
+Releases are made by [release-please](https://github.com/googleapis/release-please) from [Conventional Commits](https://www.conventionalcommits.org/) on `main` (`feat: ...`, `fix: ...`). It keeps a release pull request open; merging it writes `CHANGELOG.md`, tags the merge commit and creates the GitHub release.
+
 ## Compiler issues
 
 Found while writing this package, with xlc main at commit e89c97e:
