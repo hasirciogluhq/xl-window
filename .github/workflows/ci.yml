@@ -1,0 +1,30 @@
+name: ci
+
+# test/run.sh on Linux and Windows, with the newest xl and xlc releases and the stdlib and packages of xlang.toml
+# (https://hasirciogluhq.github.io/xlang-docs/compiler/ci/).
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}-${{ github.event_name }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    uses: hasirciogluhq/xlang/.github/workflows/xl-ci.yml@ci-v0
+    with:
+      # On Linux the examples open real windows on a virtual X server.
+      run: |
+        if [ "$RUNNER_OS" = Linux ]; then
+          sudo apt-get update && sudo apt-get install -y xvfb libx11-dev
+          xvfb-run -a test/run.sh
+        else
+          test/run.sh
+        fi

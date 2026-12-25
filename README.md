@@ -119,23 +119,17 @@ Sizes (src/dpi.xl): `PhysicalSize`, `LogicalSize`, `PhysicalPosition`, `Physical
 
 ## Building
 
-The package is a module root: a program imports `"github.com/hasirciogluhq/xl-window"` (with
-`xl`) or the src directory by path. scripts/build.sh calls xlc with the stdlib of the package
-cache:
+A program imports `"github.com/hasirciogluhq/xl-window"` and is built with `xl`:
 
 ```
-XLC=/path/to/xlc scripts/build.sh examples/window.xl -o window
-XLC=/path/to/xlc scripts/build.sh examples/window.xl --target x86_64-apple-darwin -o window-x64
-XLC=/path/to/xlc scripts/build.sh examples/window.xl --target x86_64-pc-windows-msvc -o window.exe
-XLC=/path/to/xlc scripts/build.sh examples/window.xl --target x86_64-unknown-linux-gnu --emit=obj -o window.o
+xl pkg install
+xl run examples/window.xl
+xl build examples/window.xl --target x86_64-pc-windows-msvc -o window.exe
 ```
 
-- macOS needs an xlc that loads the `@library` libraries of every reached module (xlc main
-  from commit e89c97e on; release v1.0.0-rc.16 and older do not load AppKit and the program
-  fails at start).
-- Linux: xlc links Linux programs statically and has no dynamic ELF linking yet, so an X11
-  program is linked by the system C driver: on a Linux host,
-  `scripts/build.sh examples/window.xl --crt --link-arg -lX11 -o window`.
+- macOS programs are built on a Mac, because they link AppKit.
+- Linux programs link libX11 (Debian and Ubuntu: `libx11-dev`) through the C runtime:
+  `xl build examples/window.xl --crt dynamic --link-arg -lX11 -o window`.
 
 Examples: examples/window.xl (one window, `--frames N`), examples/input_logger.xl (prints
 every event, `--seconds N`, `--poll`), examples/multi_window.xl (several windows, `--auto`).
@@ -143,11 +137,10 @@ every event, `--seconds N`, `--poll`), examples/multi_window.xl (several windows
 Tests:
 
 ```
-scripts/build.sh test/dpi.test.xl -o /tmp/dpi && /tmp/dpi
-scripts/build.sh test/keyboard.test.xl -o /tmp/kb && /tmp/kb
-scripts/build.sh test/keymap_windows.test.xl -o /tmp/kw && /tmp/kw
-scripts/build.sh test/keymap_linux.test.xl -o /tmp/kl && /tmp/kl
-scripts/build.sh test/macos_events.xl -o /tmp/me && /tmp/me    # macOS, needs a GUI session
+xl test                       # the unit tests
+test/run.sh                   # what CI runs: also type-checks every backend
+xvfb-run -a test/run.sh       # Linux: also opens the example windows on a virtual X server
+xl run test/macos_events.xl   # macOS, needs a GUI session
 ```
 
 The key tables of every backend are pure functions (src/platform/keymap), so their tests run
