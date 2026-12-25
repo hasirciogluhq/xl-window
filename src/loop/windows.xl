@@ -25,6 +25,9 @@ const RIDEV_REMOVE: u32 = 0x00000001
 const HID_PAGE_GENERIC: u16 = 0x01
 const HID_USAGE_MOUSE: u16 = 0x02
 
+/// Bits 30 and 31 of the lParam of a key message: the key was down, and it goes up.
+const KEY_RELEASED: isize = 0xC0000000
+
 /// A virtual key without a meaning (winuser.h).
 const VK_NONAME: usize = 0xFC
 
@@ -136,10 +139,18 @@ export fn pump(waitNanos: i64) {
             break
         }
         if takenByMenu(&msg) { continue }
+        markRelease(&msg)
         TranslateMessage(&msg)
         DispatchMessageW(&msg)
     }
     freeDead()
+}
+
+/// Sets the bits that say a key goes up in the lParam of a release. The keyboard always sets them; a program that posts the
+/// message may not. TranslateMessage looks at the bit and not at the message, so without it the release types the character
+/// a second time, and the next key press takes that character for its own.
+fn markRelease(msg: *WinMsg) {
+    if msg.message == WM_KEYUP || msg.message == WM_SYSKEYUP { msg.lParam = msg.lParam | KEY_RELEASED }
 }
 
 /// The key of a menu shortcut belongs to the menu alone, as on macOS: neither its press nor its release reaches the
