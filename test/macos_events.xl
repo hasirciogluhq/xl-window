@@ -1,7 +1,7 @@
 // macOS end-to-end test: opens a real window, posts synthetic AppKit events to it and drives
 // window methods, then checks the events the handler received. Needs a logged-in GUI session.
 //
-//   scripts/build.sh test/macos_events.xl -o /tmp/macos_events && /tmp/macos_events
+//   xl run test/macos_events.xl
 //
 // Exit status 0 when every check passed.
 
