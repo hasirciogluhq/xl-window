@@ -9,7 +9,7 @@
 // - When the focus is lost, the modifiers are reset before `Focused(false)`: their releases go to another window.
 // - After `close` nothing is sent, so a backend may go on with its native event when a callback closed the window.
 
-from "std" import Option
+from "std" import Option, String
 from "../core" import windowEvent
 from "../dpi" import PhysicalPositionF64
 from "../event" import WindowEvent, DeviceId, KeyEvent, ElementState, MouseButton, MouseScrollDelta, TouchPhase, Ime
@@ -92,9 +92,8 @@ export class InputState {
         self.setModifiers(mods, sides)
     }
 
-    /// A key went down or up. `text` is what it types, "" for none and for every release; it comes from `intern` or is a
-    /// literal, as the text in `logical` does.
-    fn key(self, physical: PhysicalKey, logical: Key, text: str, pressed: bool) {
+    /// A key went down or up. `text` is what it types, empty for none and for every release.
+    fn key(self, physical: PhysicalKey, logical: Key, text: String, pressed: bool) {
         local location = KeyLocation.Standard
         local again = false
         switch physical {

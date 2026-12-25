@@ -69,19 +69,20 @@ const INVALID_HANDLE_VALUE: usize = 0xFFFFFFFFFFFFFFFF
 /// True when the shell may get `text` as a file or a URL. A quote would end the argument in the command line of the
 /// program that opens it, and a NUL would cut off what the caller checked. Neither a file name nor a valid URL has a
 /// quote or a control character.
-export fn isPlain(text: str) -> bool {
-    for c in text {
+export fn isPlain(text: *String) -> bool {
+    for i in 0..text.length() {
+        local c = text.at(i)
         if c < 0x20 || c == 0x7F || c == b'"' { return false }
     }
     return true
 }
 
 /// Runs the shell's "open" on a URL or a path.
-fn shellOpen(target: str) -> bool {
+fn shellOpen(target: *String) -> bool {
     if !isPlain(target) { return false }
     // Some handlers of the shell are COM objects. The others work without it, so a failure is no reason to stop.
     comInit()
-    local verb = toWide("open")
+    local verb = toWide(&String("open"))
     local file = toWide(target)
     local info = ShellExecuteInfoW {
         cbSize: sizeOf(ShellExecuteInfoW) as u32,
@@ -104,12 +105,12 @@ fn shellOpen(target: str) -> bool {
 }
 
 /// Opens a URL; the index lets only http, https and mailto through.
-export fn open(url: str) -> bool { return shellOpen(url) }
+export fn open(url: *String) -> bool { return shellOpen(url) }
 
-export fn openPath(path: str) -> bool { return shellOpen(path) }
+export fn openPath(path: *String) -> bool { return shellOpen(path) }
 
 /// Selects the file in its folder in the Explorer.
-export fn reveal(path: str) -> bool {
+export fn reveal(path: *String)-> bool {
     if !isPlain(path) || !comInit() { return false }
     local full = fullPath(path)
     local item: *void = nil
@@ -123,8 +124,8 @@ export fn beep() { MessageBeep(BEEP_DEFAULT) }
 
 /// The accent color of the settings, or the color of the window frames, which Windows derives from it.
 export fn accentColor() -> Option<Color> {
-    local key = toWide("Software\\Microsoft\\Windows\\DWM")
-    local name = toWide("AccentColor")
+    local key = toWide(&String("Software\\Microsoft\\Windows\\DWM"))
+    local name = toWide(&String("AccentColor"))
     local abgr: u32 = 0
     local size: u32 = 4
     if RegGetValueW(HKEY_CURRENT_USER as usize as *void, key.get(0), name.get(0), RRF_RT_REG_DWORD, nil, &abgr as *void,
@@ -163,7 +164,7 @@ global gAwake: *void = nil
 global gAwakeEnds: bool = false
 
 /// Keeps the display and the system awake. `reason` is what `powercfg /requests` shows.
-export fn keepAwake(awake: bool, reason: str) -> bool {
+export fn keepAwake(awake: bool, reason: *String) -> bool {
     if servicesReleased() { return false }
     // The new request comes before the old one ends, so there is no gap when only the reason changes.
     local old = gAwake
@@ -181,7 +182,7 @@ export fn keepAwake(awake: bool, reason: str) -> bool {
 }
 
 /// A request that holds the display and the system on until its handle is closed; nil when Windows refuses it.
-fn powerRequest(reason: str) -> *void {
+fn powerRequest(reason: *String) -> *void {
     local text = toWide(reason)
     local context = ReasonContext {
         version: POWER_REQUEST_CONTEXT_VERSION, flags: POWER_REQUEST_CONTEXT_SIMPLE_STRING, reason: text.get(0),

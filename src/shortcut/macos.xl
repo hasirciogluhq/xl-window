@@ -4,7 +4,7 @@
 // The handler sends `AppEvent.Shortcut(id, state)` for a key press (`kEventHotKeyPressed`) and a release. It answers
 // `eventNotHandledErr` for a hot key that this module did not register.
 
-from "std" import Vec, Option
+from "std" import Vec, Option, String
 from "../error" import OsError, osError
 from "../event" import AppEvent, ElementState
 from "../core" import appEvent
@@ -128,16 +128,16 @@ fn installHandler(s: *ShortcutState) -> bool {
 /// (it is taken, or not allowed). `id` must not be registered already: `registerShortcut` removes it first.
 export fn registerKey(id: u32, keys: Accelerator) -> Option<OsError> {
     local code = macosKeyCodeOf(keys.key)
-    if code == NO_KEY_CODE { return Option.Some(osError("this key has no macOS key code")) }
+    if code == NO_KEY_CODE { return Option.Some(osError(String("this key has no macOS key code"))) }
     local s = state()
-    if !installHandler(s) { return Option.Some(osError("the shortcut handler could not be installed")) }
+    if !installHandler(s) { return Option.Some(osError(String("the shortcut handler could not be installed"))) }
     local ref: *void = nil
     local status = RegisterEventHotKey(code as u32, carbonModifiers(keys.modifiers),
         HotKeyId { signature: SIGNATURE, id: id }, GetApplicationEventTarget(), 0, &ref)
     if status != 0 {
         return Option.Some(OsError {
             code: status as i64,
-            message: "the system refused the shortcut: it is taken or not allowed",
+            message: String("the system refused the shortcut: it is taken or not allowed"),
         })
     }
     s.keys.push(HotKey { id: id, ref: ref })

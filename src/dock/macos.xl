@@ -3,6 +3,7 @@
 // The progress bar is drawn by a content view of the Dock tile: the application icon, then a track and a fill along the
 // lower part of the tile. Indeterminate progress fills the whole bar and does not move. Paused is orange, failed red.
 
+from "std" import String
 from "../handle" import RawWindowHandle
 from "../image" import Image
 from "../menu" import Menu
@@ -53,16 +54,16 @@ export fn setIcon(icon: *Image) -> bool {
     return true
 }
 
-/// The badge text on the Dock icon; "" removes it.
-export fn setBadge(text: str) -> bool {
+/// The badge text on the Dock icon; an empty one removes it.
+export fn setBadge(text: *String) -> bool {
     local tile = send(app(), "dockTile")
     if tile == nil { return false }
-    msgP(tile, sel("setBadgeLabel:"), text.len == 0 ? nil : nsString(text))
+    msgP(tile, sel("setBadgeLabel:"), text.length() == 0 ? nil : nsString(text))
     return true
 }
 
 /// Windows only: the Dock has no overlay.
-export fn setOverlay(window: RawWindowHandle, icon: *Image, description: str) -> bool { return false }
+export fn setOverlay(window: RawWindowHandle, icon: *Image, description: *String) -> bool { return false }
 
 /// Items above the standard ones in the Dock menu; nil removes them.
 export fn setMenu(menu: *Menu) -> bool {

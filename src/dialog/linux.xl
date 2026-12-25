@@ -4,7 +4,7 @@ from "std" import Vec, String, Option, Result
 from "../error" import OsError, unsupported
 from "index" import MessageDialog, MessageChoice, FileDialog
 
-fn refusal() -> OsError { return unsupported("dialogs are not supported on Linux") }
+fn refusal() -> OsError { return unsupported(String("dialogs are not supported on Linux")) }
 
 export fn showMessage(dialog: *MessageDialog) -> Result<MessageChoice, OsError> { return Result.Err(refusal()) }
 

@@ -1,6 +1,6 @@
 // Unit tests of the X11 window property values. No OS call: they run on any host.
 
-from "std" import assert, Result
+from "std" import assert, Result, Vec
 from "../src/image" import Color, imageFromRgba
 from "../src/window/linux_hints" import motifFunctions, windowSide, premultipliedPixel, backgroundPixel, iconWords,
     opacityValue
@@ -31,7 +31,10 @@ from "../src/window/linux_hints" import motifFunctions, windowSide, premultiplie
 }
 
 @test fn iconHasTheSizeAndStraightAlpha() {
-    switch imageFromRgba(2, 1, "\x01\x02\x03\x04\xFF\xFE\xFD\xFC") {
+    local bytes: [u8; 8] = [0x01, 0x02, 0x03, 0x04, 0xFF, 0xFE, 0xFD, 0xFC]
+    local pixels = Vec<u8>()
+    for b in bytes { pixels.push(*b) }
+    switch imageFromRgba(2, 1, pixels) {
         case Result.Ok(image) {
             local words = iconWords(&image)
             assert!(words.length() == 4)

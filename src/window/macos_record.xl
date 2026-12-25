@@ -53,7 +53,7 @@ export class MacWindow {
     cursorVisible: bool
     cursorInside: bool
     imeAllowed: bool
-    /// The text being composed by the input method ("" when none) and its UTF-16 length.
+    /// The text being composed by the input method (empty when none) and its UTF-16 length.
     marked: String
     markedUtf16: u64
     /// Set while keyDown runs interpretKeyEvents: text the input method passes back belongs to the key event, not to a

@@ -1,7 +1,7 @@
 // Unit tests of the X11 mappings that have no OS call but live in modules which import Xlib, so they run on Linux only.
 
 #if os == "linux"
-from "std" import assert, Option
+from "std" import assert, Option, String
 from "../src/cursor" import CursorIcon
 from "../src/cursor/linux" import cursorGlyph
 from "../src/event" import MouseButton, MouseScrollDelta
@@ -84,13 +84,13 @@ fn scrolls(button: u32, x: f32, y: f32) -> bool {
 }
 
 @test fn pathsForXdgOpen() {
-    assert!(pathArgument("-rf").equals("./-rf"))
-    assert!(pathArgument("/a b").equals("/a b"))
-    assert!(folderOf("/a/b.txt").equals("/a"))
-    assert!(folderOf("/a/b/").equals("/a"))
-    assert!(folderOf("/a//b").equals("/a"))
-    assert!(folderOf("/a").equals("/"))
-    assert!(folderOf("/").equals("/"))
-    assert!(folderOf("name").equals("."))
+    assert!(pathArgument(&String("-rf")).equals("./-rf"))
+    assert!(pathArgument(&String("/a b")).equals("/a b"))
+    assert!(folderOf(&String("/a/b.txt")).equals("/a"))
+    assert!(folderOf(&String("/a/b/")).equals("/a"))
+    assert!(folderOf(&String("/a//b")).equals("/a"))
+    assert!(folderOf(&String("/a")).equals("/"))
+    assert!(folderOf(&String("/")).equals("/"))
+    assert!(folderOf(&String("name")).equals("."))
 }
 #endif

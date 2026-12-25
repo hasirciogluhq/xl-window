@@ -15,7 +15,7 @@ There is no Wayland backend. On a Wayland desktop the X11 backend needs XWayland
 ## Example
 
 ```
-from "std" import Option, Result
+from "std" import Option, Result, String
 from "github.com/hasirciogluhq/xl-window" import EventLoop, ActiveEventLoop, ApplicationHandler,
     Window, WindowId, WindowEvent, windowAttributes, logical
 
@@ -24,7 +24,7 @@ class App : ApplicationHandler {
 
     override fn resumed(self, el: *ActiveEventLoop) {
         local attrs = windowAttributes()
-        attrs.title = "hello"
+        attrs.title = String("hello")
         attrs.innerSize = Option.Some(logical(800.0, 600.0))
         switch el.createWindow(&attrs) {
             case Result.Ok(w) { self.window = w }
@@ -68,7 +68,7 @@ Everything is exported from `src/index.xl`; the `index.xl` of each folder docume
 | `loop` | `EventLoop`, `ActiveEventLoop`, `ApplicationHandler`, `ControlFlow`, `EventLoopProxy` |
 | `window` | `Window`, `WindowAttributes`: size, position, state, title bar, icon, theme, transparency, material, level, parent |
 | `event` | `WindowEvent`, `DeviceEvent`, `AppEvent` |
-| `input` | `KeyCode`, `NamedKey`, `Key`, `Modifiers`, and `Accelerator` with `parseAccelerator("CmdOrCtrl+Shift+K")` |
+| `input` | `KeyCode`, `NamedKey`, `Key`, `Modifiers`, and `Accelerator` with `parseAccelerator(&String("CmdOrCtrl+Shift+K"))` |
 | `cursor` | `CursorIcon`, `CursorGrabMode`; the window has the functions, also for a cursor image |
 | `monitor`, `theme` | `availableMonitors`, `primaryMonitor`, `systemTheme` |
 | `menu` | `Menu`, `StandardAction`, `setAppMenu`, `setWindowMenu`, `showContextMenu`, `setMenuItem*` |
@@ -86,7 +86,9 @@ Rules that hold on every platform:
 - One loop iteration is `newEvents`, the events, one `RedrawRequested` for each window that asked, then `aboutToWait`.
 - An event that comes while a window or device event is handled is delivered after that callback, not inside it.
 - Events use physical pixels, from the top-left, y down.
-- A `str` in an event is valid during the callback only.
+- Text is a `String` everywhere. A `*String` parameter is only read; a `String` parameter, field or result has a new owner.
+- `switch *ev` lends what is in the event: `case WindowEvent.DroppedFile(path) { open(&path) }`. Text that is kept is a
+  `path.clone()`.
 - A window may be closed in any callback, also in one of its own events.
 - What a platform does not have returns `false`, `None` or an error for which `isUnsupported()` is true.
 

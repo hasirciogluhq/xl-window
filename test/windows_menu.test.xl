@@ -57,19 +57,20 @@ fn textAt(menu: *void, pos: u32) -> String {
 }
 
 fn hiddenWindow() -> *void {
-    local name = toWide("STATIC")
+    local name = toWide(&String("STATIC"))
     return CreateWindowExW(0, name.get(0), nil, WS_OVERLAPPEDWINDOW, 0, 0, 300, 200, nil, nil, GetModuleHandleW(nil),
         nil)
 }
 
 @test fn textsKeepEveryCharacter() {
-    assert!(backend.itemText("Save & Quit", Option.None).asStr() == "Save && Quit")
-    assert!(backend.itemText("a\tb\0c", parseAccelerator("Ctrl+Shift+K")).asStr() == "a b c\tCtrl+Shift+K")
-    switch parseAccelerator("Alt+,") {
+    assert!(backend.itemText(&String("Save & Quit"), Option.None).equals("Save && Quit"))
+    local shortcut = parseAccelerator(&String("Ctrl+Shift+K"))
+    assert!(backend.itemText(&String("a\tb\0c"), shortcut).equals("a b c\tCtrl+Shift+K"))
+    switch parseAccelerator(&String("Alt+,")) {
         case Option.Some(acc) { assert!(backend.acceleratorText(acc).asStr() == "Alt+,") }
         case Option.None { assert!(false) }
     }
-    switch parseAccelerator("Ctrl+F5") {
+    switch parseAccelerator(&String("Ctrl+F5")) {
         case Option.Some(acc) { assert!(backend.acceleratorText(acc).asStr() == "Ctrl+F5") }
         case Option.None { assert!(false) }
     }
@@ -78,17 +79,17 @@ fn hiddenWindow() -> *void {
 @test fn aPopupHasTheItemsOfTheMenu() {
     local long = String()
     for i in 0..600 { long.append("😀") }
-    local more = Menu("More")
-    more.add(2, "Copy", "")
-    local menu = Menu("")
-    menu.add(1, "Öffnen", "Ctrl+O")
+    local more = Menu(String("More"))
+    more.add(2, String("Copy"), &String())
+    local menu = Menu(String())
+    menu.add(1, String("Öffnen"), &String("Ctrl+O"))
     menu.separator()
     // About has no counterpart here, and Close has no window to act on.
     menu.standard(StandardAction.About)
     menu.standard(StandardAction.CloseWindow)
     menu.submenu(more)
-    menu.add(3, long.asStr(), "")
-    menu.command(4, "Off", Option.None, false, true)
+    menu.add(3, long, &String())
+    menu.command(4, String("Off"), Option.None, false, true)
     local root = backend.menuBuild(&menu, false, nil)
     assert!(GetMenuItemCount(root) == 5)
     assert!(textAt(root, 0).asStr() == "Öffnen\tCtrl+O")
@@ -96,12 +97,13 @@ fn hiddenWindow() -> *void {
     // A title of 1200 units is not cut, so no surrogate pair is.
     assert!(GetMenuStringW(root, 3, nil, 0, MF_BYPOSITION) == 1200)
     assert!((GetMenuState(root, 4, MF_BYPOSITION) & (MF_GRAYED | MF_CHECKED)) == (MF_GRAYED | MF_CHECKED))
-    assert!(backend.setItemChecked(4, false) && backend.setItemEnabled(4, true) && backend.setItemTitle(2, "Copy it"))
+    assert!(backend.setItemChecked(4, false) && backend.setItemEnabled(4, true))
+    assert!(backend.setItemTitle(2, &String("Copy it")))
     assert!((GetMenuState(root, 4, MF_BYPOSITION) & (MF_GRAYED | MF_CHECKED)) == 0)
     assert!(textAt(GetSubMenu(root, 2), 0).asStr() == "Copy it")
     backend.menuRelease(root)
     assert!(IsMenu(root) == 0)
-    assert!(!backend.setItemEnabled(1, false) && !backend.setItemTitle(2, "x"))
+    assert!(!backend.setItemEnabled(1, false) && !backend.setItemTitle(2, &String("x")))
 }
 
 @test fn commandsReachOnlyTheirWindow() {
@@ -109,10 +111,10 @@ fn hiddenWindow() -> *void {
     defer core.stop()
     local hwnd = hiddenWindow()
     local other = hiddenWindow()
-    local file = Menu("File")
-    file.add(11, "Open", "")
-    file.command(12, "Off", Option.None, false, false)
-    local bar = Menu("")
+    local file = Menu(String("File"))
+    file.add(11, String("Open"), &String())
+    file.command(12, String("Off"), Option.None, false, false)
+    local bar = Menu(String())
     bar.submenu(file)
     assert!(setWindowMenu(RawWindowHandle.Win32(hwnd, nil), &bar))
     local sub = GetSubMenu(GetMenu(hwnd), 0)
@@ -125,8 +127,8 @@ fn hiddenWindow() -> *void {
 
     // The new bar destroys the old one and its items.
     local first = GetMenu(hwnd)
-    local next = Menu("")
-    next.add(13, "Next", "")
+    local next = Menu(String())
+    next.add(13, String("Next"), &String())
     assert!(setWindowMenu(RawWindowHandle.Win32(hwnd, nil), &next))
     assert!(IsMenu(first) == 0 && IsMenu(sub) == 0 && !backend.setItemEnabled(11, true))
     assert!(setWindowMenu(RawWindowHandle.Win32(hwnd, nil), nil) && GetMenu(hwnd) == nil)
@@ -144,8 +146,8 @@ fn hiddenWindow() -> *void {
     startRecording()
     defer core.stop()
     local hwnd = hiddenWindow()
-    local bar = Menu("")
-    bar.add(21, "Open", "Ctrl+O")
+    local bar = Menu(String())
+    bar.add(21, String("Open"), &String("Ctrl+O"))
     assert!(setWindowMenu(RawWindowHandle.Win32(hwnd, nil), &bar))
     local msg = WinMsg {
         hwnd: hwnd, message: WM_KEYDOWN, wParam: 0x4F, lParam: 0, time: 0, pt: WinPoint { x: 0, y: 0 }
@@ -169,13 +171,13 @@ fn hiddenWindow() -> *void {
 }
 
 @test fn commandIdsOfLivingItemsAreNotReused() {
-    local lasting = Menu("")
-    lasting.add(31, "Lasting", "")
+    local lasting = Menu(String())
+    lasting.add(31, String("Lasting"), &String())
     local root = backend.menuBuild(&lasting, false, nil)
     local id = GetMenuItemID(root, 0)
     // More items than there are ids, in menus that go again.
-    local many = Menu("")
-    for i in 0..1000 { many.add(32, "x", "") }
+    local many = Menu(String())
+    for i in 0..1000 { many.add(32, String("x"), &String()) }
     for round in 0..62 {
         local passing = backend.menuBuild(&many, false, nil)
         for pos in 0..1000 {

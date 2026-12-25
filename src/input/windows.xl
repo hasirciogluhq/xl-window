@@ -2,14 +2,13 @@
 // wParam and the lParam of its message; each reads the native data and calls `InputState`, which keeps the rules. The
 // keyboard is in windows_keys.xl, the input method in windows_ime.xl.
 
-from "std" import Vec
 import "../core" as core
 from "../dpi" import PhysicalPositionF64
 from "../event" import WindowEvent, DeviceEvent, DeviceId, MouseButton, MouseScrollDelta, TouchPhase, Touch
 from "index" import elementState
 from "windows_keys" import syncModifiers
 from "../platform/windows/state" import WinState, clientSize, stillOpen
-from "../platform/windows/wide" import fromWide
+from "../platform/windows/wide" import fromWide, zeroUnits
 import * from "../platform/windows/win32"
 import "../cursor/windows" as cursor
 
@@ -154,11 +153,9 @@ export fn handleDrop(st: *WinState, wp: usize) {
     for i in 0..count {
         // The length comes without the NUL that the copy gets.
         local len = DragQueryFileW(drop, i, nil, 0) as usize
-        local path = Vec<u16>()
-        path.reserve(len + 1)
-        for k in 0..len + 1 { path.push(0) }
+        local path = zeroUnits(len + 1)
         DragQueryFileW(drop, i, path.get(0), (len + 1) as u32)
-        st.input.emit(WindowEvent.DroppedFile(core.intern(fromWide(path.get(0), len).asStr())))
+        st.input.emit(WindowEvent.DroppedFile(fromWide(path.get(0), len)))
     }
     DragFinish(drop)
 }

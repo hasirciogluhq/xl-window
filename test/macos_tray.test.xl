@@ -2,7 +2,7 @@
 // performed on the status button (`performClick:`), so no menu opens and no pointer moves. The icons may show briefly.
 
 #if os == "macos"
-from "std" import assert, Result
+from "std" import assert, Result, String, Vec
 import "../src/core" as core
 from "../src/error" import OsError
 from "../src/event" import AppEvent, MouseButton, StartCause
@@ -43,7 +43,9 @@ fn startCause() -> StartCause { return StartCause.Init }
 /// Four pixels of one color, as the icon of the tests.
 fn testImage() -> Result<Image, OsError> {
     local bytes: [u8; 16] = [255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255]
-    return imageFromRgba(2, 2, bytes[..])
+    local pixels = Vec<u8>()
+    for b in bytes { pixels.push(*b) }
+    return imageFromRgba(2, 2, pixels)
 }
 
 @test fn anIconIsMadeChangedAndRemoved() {
@@ -55,8 +57,8 @@ fn testImage() -> Result<Image, OsError> {
             switch tray.create(5, &image, true) {
                 case Result.Ok(native) {
                     assert!(tray.setIcon(native, &image, true))
-                    assert!(tray.setTitle(native, "T"))
-                    assert!(tray.setTooltip(native, "tip"))
+                    assert!(tray.setTitle(native, &String("T")))
+                    assert!(tray.setTooltip(native, &String("tip")))
                     assert!(tray.setVisible(native, true))
                     tray.destroy(native)
                 }
@@ -95,8 +97,8 @@ fn testImage() -> Result<Image, OsError> {
     local pool = objc_autoreleasePoolPush()
     defer objc_autoreleasePoolPop(pool)
     initApp()
-    local menu = Menu("")
-    menu.add(4, "Quit", "")
+    local menu = Menu(String())
+    menu.add(4, String("Quit"), &String())
     switch testImage() {
         case Result.Ok(image) {
             switch tray.create(4, &image, false) {

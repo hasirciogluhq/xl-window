@@ -12,10 +12,9 @@
 // - Locked clips the cursor to one pixel; the motion comes as DeviceEvent.MouseMotion.
 // - HoveredFile and HoveredFileCancelled are not sent (they need an OLE drop target); DroppedFile is.
 
-from "std" import Option, Result, Vec
-import "../core" as core
+from "std" import Option, Result, String
 from "../dpi" import Size, Position, PhysicalSize, PhysicalPosition, LogicalPosition, logical, positionToPhysical
-from "../error" import OsError
+from "../error" import OsError, osError
 from "../event" import Theme
 from "../handle" import RawWindowHandle
 from "../image" import Image, Color
@@ -29,7 +28,7 @@ from "../platform/windows/frame" import computeStyle, applyStyle, applyEnabledBu
     resolveTheme, extentOf, isFrameless, isFullscreen
 from "../platform/windows/display" import monitorInfoOf, applyDarkMode
 from "../platform/windows/icon" import iconOf
-from "../platform/windows/wide" import toWide, fromWide
+from "../platform/windows/wide" import toWide, fromWide, zeroUnits
 import * from "../platform/windows/win32"
 import "windows_proc" as proc
 import "windows_show" as show
@@ -49,7 +48,7 @@ const VK_LBUTTON: i32 = 0x01
 /// Creates the native window for `attrs` and returns its record. Its input is opened last, so the size and the position
 /// it is created with are not events. The focus it got meanwhile is one.
 export fn create(attrs: *WindowAttributes, id: u64) -> Result<*void, OsError> {
-    if loopWindow() == nil { return Result.Err(OsError { code: 0, message: "the event loop is not running" }) }
+    if loopWindow() == nil { return Result.Err(osError(String("the event loop is not running"))) }
     local st = newRecord(id, proc.instance())
     st.decorations = attrs.decorations
     st.titlebarHidden = attrs.titlebar == TitlebarStyle.Hidden
@@ -63,7 +62,7 @@ export fn create(attrs: *WindowAttributes, id: u64) -> Result<*void, OsError> {
     st.transparent = attrs.transparent
     st.pendingMaximized = attrs.maximized
     st.theme = resolveTheme(st)
-    local title = toWide(attrs.title)
+    local title = toWide(&attrs.title)
     // The size is set below, when the DPI of the monitor is known.
     local hwnd = CreateWindowExW(0, proc.classNameWide(), title.get(0), computeStyle(st), CW_USEDEFAULT, CW_USEDEFAULT,
         800, 600, nil, nil, proc.instance(), st as *void)
@@ -71,7 +70,7 @@ export fn create(attrs: *WindowAttributes, id: u64) -> Result<*void, OsError> {
         local code = GetLastError() as i64
         delete st.input
         delete st
-        return Result.Err(OsError { code: code, message: "CreateWindowExW failed" })
+        return Result.Err(OsError { code: code, message: String("CreateWindowExW failed") })
     }
     ime.detachIme(st)
     DragAcceptFiles(hwnd, 1)
@@ -122,19 +121,17 @@ export fn rawHandle(native: *void) -> RawWindowHandle {
     return st == nil ? RawWindowHandle.Unavailable : RawWindowHandle.Win32(st.hwnd, st.hinstance)
 }
 
-/// The title, read from the window; valid until the end of the loop iteration.
-export fn title(native: *void) -> str {
+/// The title, read from the window.
+export fn title(native: *void) -> String {
     local st = liveOf(native)
-    if st == nil { return "" }
+    if st == nil { return String() }
     local cap = GetWindowTextLengthW(st.hwnd) + 1
-    local units = Vec<u16>()
-    units.reserve(cap as usize)
-    for i in 0..cap { units.push(0) }
+    local units = zeroUnits(cap as usize)
     local len = GetWindowTextW(st.hwnd, units.get(0), cap)
-    return core.intern(fromWide(units.get(0), len as usize).asStr())
+    return fromWide(units.get(0), len as usize)
 }
 
-export fn setTitle(native: *void, text: str) {
+export fn setTitle(native: *void, text: *String) {
     local st = liveOf(native)
     if st == nil { return }
     local wide = toWide(text)
@@ -207,7 +204,7 @@ export fn setIcon(native: *void, icon: *Image) -> bool {
 
 export fn setDocumentEdited(native: *void, edited: bool) -> bool { return false }
 
-export fn setRepresentedFile(native: *void, path: str) -> bool { return false }
+export fn setRepresentedFile(native: *void, path: *String) -> bool { return false }
 
 export fn setTabbingMode(native: *void, mode: TabbingMode) -> bool { return false }
 

@@ -4,7 +4,7 @@
 //
 // Arguments: `--auto` opens the windows, closes them one by one and exits (for automated runs).
 
-from "std" import println, Option, Result, Vec
+from "std" import println, Option, Result, String, Vec
 from "std/str" import eq, fromC
 from "../src" import EventLoop, ActiveEventLoop, ApplicationHandler, Window, WindowId, WindowEvent,
     windowAttributes, logical, Position, LogicalPosition, Key, NamedKey, ElementState, ControlFlow
@@ -18,7 +18,7 @@ class Multi : ApplicationHandler {
     fn open(self, el: *ActiveEventLoop) {
         local attrs = windowAttributes()
         self.opened += 1
-        attrs.title = "xl-window: multi"
+        attrs.title = String("xl-window: multi")
         attrs.innerSize = Option.Some(logical(360.0, 240.0))
         local offset = 80.0 + 60.0 * (self.opened as f64)
         attrs.position = Option.Some(Position.Logical(LogicalPosition { x: offset, y: offset }))
@@ -27,7 +27,7 @@ class Multi : ApplicationHandler {
                 println("opened window {}", w.id().id)
                 self.windows.push(w)
             }
-            case Result.Err(e) { println("could not create a window: {}", e.message) }
+            case Result.Err(e) { println("could not create a window: {}", &e.message) }
         }
     }
 

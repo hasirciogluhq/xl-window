@@ -1,5 +1,7 @@
 // The error every fallible call of the library returns.
 
+from "std" import String
+
 /// The `code` of an error that means "this platform cannot do it".
 export const UNSUPPORTED = -1
 
@@ -7,17 +9,18 @@ export const UNSUPPORTED = -1
 export struct OsError {
     /// The platform error code (GetLastError, an X error code), 0 when none, `UNSUPPORTED` when the platform has no such feature.
     code: i64
-    /// A literal: it stays valid for the whole program.
-    message: str
+    message: String
 }
 
 impl OsError {
     /// True when the platform has no such feature, so trying again cannot help.
-    fn isUnsupported(self) -> bool { return self.code == UNSUPPORTED }
+    fn isUnsupported(self: *OsError) -> bool { return self.code == UNSUPPORTED }
+
+    fn clone(self: *OsError) -> OsError { return OsError { code: self.code, message: self.message.clone() } }
 }
 
-/// An error without a platform code. `message` must be a literal.
-export fn osError(message: str) -> OsError { return OsError { code: 0, message: message } }
+/// An error without a platform code.
+export fn osError(message: String) -> OsError { return OsError { code: 0, message: message } }
 
-/// The error of a feature the platform does not have. `message` must be a literal.
-export fn unsupported(message: str) -> OsError { return OsError { code: UNSUPPORTED, message: message } }
+/// The error of a feature the platform does not have.
+export fn unsupported(message: String) -> OsError { return OsError { code: UNSUPPORTED, message: message } }

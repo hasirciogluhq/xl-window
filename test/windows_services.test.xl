@@ -3,7 +3,7 @@
 // test.
 
 #if os == "windows"
-from "std" import Option, Vec, assert
+from "std" import Option, String, Vec, assert
 from "../src/clipboard/windows" import readText, writeText
 from "../src/dock/windows" import progressSteps, setProgress, setOverlay
 from "../src/dock" import Progress
@@ -35,7 +35,7 @@ global gOrder: i32 = 0
     // The parent of a message-only window is another one, and it would get no broadcast.
     assert!(GetAncestor(hwnd, GA_PARENT) == GetDesktopWindow())
     setTaskbarHandler(|| { gRestarts += 1 })
-    local name = toWide("TaskbarCreated")
+    local name = toWide(&String("TaskbarCreated"))
     SendMessageW(hwnd, RegisterWindowMessageW(name.get(0)), 0, 0)
     assert!(gRestarts == 1)
     SendMessageW(hwnd, WM_CLOSE, 0, 0)
@@ -52,7 +52,7 @@ global gOrder: i32 = 0
     // The window has no button, so nothing is seen: the calls go through the vtable and report success.
     local window = RawWindowHandle.Win32(messageWindow(), nil)
     assert!(setProgress(window, Progress.Indeterminate) && setProgress(window, Progress.Failed(0.25)))
-    assert!(setOverlay(window, nil, "") && setProgress(window, Progress.None))
+    assert!(setOverlay(window, nil, &String()) && setProgress(window, Progress.None))
 }
 
 @test fn releaseEndsEveryService() {
@@ -68,7 +68,7 @@ global gOrder: i32 = 0
     // Everything may still be called and does nothing.
     releaseServices()
     assert!(gOrder == 21 && !comInit() && !unregister(1) && registerKey(1, keys).isSome())
-    assert!(!writeText("x") && readText().isNone() && !keepAwake(true, "test"))
+    assert!(!writeText(&String("x")) && readText().isNone() && !keepAwake(true, &String("test")))
     assert!(!setProgress(RawWindowHandle.Win32(hwnd, nil), Progress.Indeterminate))
 }
 #endif

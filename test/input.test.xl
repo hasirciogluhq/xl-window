@@ -39,7 +39,7 @@ fn begin() {
 }
 
 fn press(input: *InputState, code: KeyCode, down: bool) {
-    input.key(PhysicalKey.Code(code), Key.Unidentified(0), "", down)
+    input.key(PhysicalKey.Code(code), Key.Unidentified(0), String(), down)
 }
 
 @test fn aSecondPressIsARepeat() {
@@ -112,18 +112,18 @@ fn press(input: *InputState, code: KeyCode, down: bool) {
 }
 
 @test fn namedKeysIgnoreTheLayout() {
-    switch logicalKeyOf(PhysicalKey.Code(KeyCode.Enter), Key.Character("x")) {
+    switch logicalKeyOf(PhysicalKey.Code(KeyCode.Enter), Key.Character(String("x"))) {
         case Key.Named(n) { assert!(n == NamedKey.Enter) }
         default { assert!(false) }
     }
-    switch logicalKeyOf(PhysicalKey.Code(KeyCode.KeyA), Key.Character("q")) {
-        case Key.Character(c) { assert!(c == "q") }
+    switch logicalKeyOf(PhysicalKey.Code(KeyCode.KeyA), Key.Character(String("q"))) {
+        case Key.Character(c) { assert!(c.equals("q")) }
         default { assert!(false) }
     }
 }
 
 fn reads(text: str, modifiers: u32, key: KeyCode) -> bool {
-    switch parseAccelerator(text) {
+    switch parseAccelerator(&String(text)) {
         case Option.Some(a) { return a.modifiers == modifiers && a.key == key }
         case Option.None { return false }
     }
@@ -137,9 +137,7 @@ fn reads(text: str, modifiers: u32, key: KeyCode) -> bool {
 }
 
 @test fn wrongAcceleratorsAreRefused() {
-    assert!(parseAccelerator("").isNone())
-    assert!(parseAccelerator("Shift+").isNone())
-    assert!(parseAccelerator("Shift").isNone())
-    assert!(parseAccelerator("K+Shift").isNone())
-    assert!(parseAccelerator("Hyper2+K").isNone())
+    for text in ["", "Shift+", "Shift", "K+Shift", "Hyper2+K"] {
+        assert!(parseAccelerator(&String(*text)).isNone())
+    }
 }

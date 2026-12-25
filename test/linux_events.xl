@@ -139,14 +139,14 @@ class Check : ApplicationHandler {
     /// Opens a window of 300 x 200 at `x`, `y`; nil when it could not be created.
     fn openWindow(self, el: *ActiveEventLoop, title: str, x: i32, y: i32, active: bool) -> *Window {
         local attrs = windowAttributes()
-        attrs.title = title
+        attrs.title = String(title)
         attrs.innerSize = Option.Some(logical(300.0, 200.0))
         attrs.position = Option.Some(Position.Physical(PhysicalPosition { x: x, y: y }))
         attrs.active = active
         switch el.createWindow(&attrs) {
             case Result.Ok(w) { return w }
             case Result.Err(e) {
-                self.check(false, e.message)
+                self.check(false, e.message.asStr())
                 return nil
             }
         }
@@ -184,8 +184,8 @@ class Check : ApplicationHandler {
         local s = self.window.innerSize()
         local scale = self.window.scaleFactor()
         self.check(s.width as f64 == 300.0 * scale && s.height as f64 == 200.0 * scale, "innerSize")
-        self.window.setTitle("ba\xC5\x9Fl\xC4\xB1k")
-        self.check(self.window.title() == "ba\xC5\x9Fl\xC4\xB1k", "setTitle")
+        self.window.setTitle(&String("ba\xC5\x9Fl\xC4\xB1k"))
+        self.check(self.window.title().equals("ba\xC5\x9Fl\xC4\xB1k"), "setTitle")
         self.monitorChecks(el)
         self.window.focus()
         self.rest(el)
@@ -234,7 +234,7 @@ class Check : ApplicationHandler {
             case 6 { self.cursorChecks() }
             case 7 { self.lockChecks() }
             case 8 {
-                self.check(writeClipboardText("caf\xC3\xA9 \xE2\x82\xAC"), "writeClipboardText")
+                self.check(writeClipboardText(&String("caf\xC3\xA9 \xE2\x82\xAC")), "writeClipboardText")
                 self.check(self.clipboardIs("caf\xC3\xA9 \xE2\x82\xAC"), "the own text is read back")
                 peer.request("UTF8_STRING")
             }
@@ -253,7 +253,7 @@ class Check : ApplicationHandler {
             case 12 {
                 self.check(peer.done && peer.received.length() == 40, "TARGETS lists five targets")
                 self.long = longText()
-                self.check(writeClipboardText(self.long.asStr()), "a long text is written")
+                self.check(writeClipboardText(&self.long), "a long text is written")
                 peer.request("UTF8_STRING")
             }
             // The transfer gets a second step.
@@ -438,7 +438,9 @@ class Check : ApplicationHandler {
     }
 
     fn iconChecks(self, main: u64) {
-        switch imageFromRgba(2, 2, "aaaaaaaaaaaaaaaa") {
+        local pixels = Vec<u8>()
+        for i in 0..16 { pixels.push(b'a') }
+        switch imageFromRgba(2, 2, pixels) {
             case Result.Ok(image) {
                 local v: [i64; 6] = [0; 6]
                 self.check(self.window.setIcon(&image), "setIcon")
@@ -515,7 +517,7 @@ class Check : ApplicationHandler {
         owner.takeClipboard(Answer.Silent)
         self.check(readClipboardText().isNone(), "a silent owner gives None")
         self.check(clearClipboard() && readClipboardText().isNone(), "clearClipboard")
-        self.check(writeClipboardText("mine") && self.clipboardIs("mine"), "the clipboard is taken again")
+        self.check(writeClipboardText(&String("mine")) && self.clipboardIs("mine"), "the clipboard is taken again")
     }
 
     fn readFrom(self, owner: *Peer, answer: Answer, expected: str, what: str) {
@@ -551,7 +553,7 @@ class Check : ApplicationHandler {
     /// The server destroyed this window, and the application does not know yet: each call must do nothing.
     fn callDead(self) {
         local w = self.victim
-        w.setTitle("gone")
+        w.setTitle(&String("gone"))
         w.setVisible(false)
         w.setVisible(true)
         w.requestInnerSize(logical(50.0, 50.0))
@@ -599,7 +601,7 @@ class Check : ApplicationHandler {
     fn secondEvent(self, ev: *WindowEvent) {
         switch *ev {
             case WindowEvent.KeyboardInput(_, k, _) {
-                if k.state == ElementState.Pressed && k.text == "z" {
+                if k.state == ElementState.Pressed && k.text.equals("z") {
                     self.second.close()
                     self.closedInKey = !self.second.isOpen()
                 }
@@ -651,7 +653,7 @@ class Check : ApplicationHandler {
             case WindowEvent.HoveredFileCancelled { self.seen.hoverCancelled = true }
             case WindowEvent.DroppedFile(path) {
                 self.seen.dropped += 1
-                if path == "/tmp/one file" { self.seen.droppedName = true }
+                if path.equals("/tmp/one file") { self.seen.droppedName = true }
             }
             case WindowEvent.Ime(ime) {
                 switch ime {
@@ -668,9 +670,9 @@ class Check : ApplicationHandler {
         local down = k.state == ElementState.Pressed
         switch k.physicalKey {
             case PhysicalKey.Code(c) {
-                if c == KeyCode.KeyB && k.text == "b" { self.seen.textB = true }
-                if c == KeyCode.KeyA && down && k.text == "A" { self.seen.upperA = true }
-                if c == KeyCode.KeyA && down && k.text == "a" { self.seen.textA = true }
+                if c == KeyCode.KeyB && k.text.equals("b") { self.seen.textB = true }
+                if c == KeyCode.KeyA && down && k.text.equals("A") { self.seen.upperA = true }
+                if c == KeyCode.KeyA && down && k.text.equals("a") { self.seen.textA = true }
                 if c == KeyCode.KeyA && down { self.seen.pressedA = true }
                 if c == KeyCode.KeyA && !down { self.seen.releasedA = true }
             }
@@ -679,10 +681,10 @@ class Check : ApplicationHandler {
         switch k.logicalKey {
             case Key.Named(n) {
                 if n == NamedKey.Enter { self.seen.enter = true }
-                if n == NamedKey.Space && k.text == " " { self.seen.space = true }
+                if n == NamedKey.Space && k.text.equals(" ") { self.seen.space = true }
             }
             case Key.Character(text) {
-                if down && text == "a" && k.text == "" { self.seen.controlA = true }
+                if down && text.equals("a") && k.text.length() == 0 { self.seen.controlA = true }
             }
             default { }
         }
@@ -691,15 +693,15 @@ class Check : ApplicationHandler {
     /// The connection is closed: each call must answer as documented and touch nothing.
     fn afterLoop(self) {
         self.check(!self.late.isOpen() && self.late.innerSize().width == 0, "the loop closed the window left open")
-        self.late.setTitle("closed")
+        self.late.setTitle(&String("closed"))
         self.check(xidOf(self.late) == 0, "a closed window has no handle")
-        self.check(readClipboardText().isNone() && !writeClipboardText("x") && !clearClipboard(),
+        self.check(readClipboardText().isNone() && !writeClipboardText(&String("x")) && !clearClipboard(),
             "clipboard after the loop")
         self.check(readClipboardFiles().isEmpty(), "clipboard files after the loop")
         self.check(availableMonitors().isEmpty() && primaryMonitor().isNone(), "monitors after the loop")
         local keys = accelerator(MOD_CONTROL, KeyCode.F9)
         self.check(registerShortcut(1, keys).isSome() && !unregisterShortcut(1), "shortcuts after the loop")
-        self.check(idleNanos().isNone() && !keepAwake(true, "test") && !activateApp(), "system after the loop")
+        self.check(idleNanos().isNone() && !keepAwake(true, &String("test")) && !activateApp(), "system after the loop")
         beep()
         self.proxy.wakeUp()
         systemTheme()

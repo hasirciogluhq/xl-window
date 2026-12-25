@@ -9,7 +9,7 @@ from "std" import println, print, Option, Result, String
 from "std/str" import eq, fromC
 from "std/str/num" import toI64
 from "../src" import EventLoop, ActiveEventLoop, ApplicationHandler, Window, WindowId, WindowEvent,
-    DeviceEvent, DeviceId, AppEvent, StartCause, windowAttributes, logical, Key, PhysicalKey, KeyCode, ElementState,
+    DeviceEvent, DeviceId, AppEvent, StartCause, windowAttributes, logical, Key, KeyEvent, PhysicalKey, KeyCode, ElementState,
     MouseScrollDelta, Ime, ControlFlow, Fullscreen, CursorIcon, CURSOR_ICON_COUNT, CursorGrabMode, Theme, RawWindowHandle,
     appEventName, keyCodeName, namedKeyName, mouseButtonName
 
@@ -46,7 +46,7 @@ class Logger : ApplicationHandler {
             case Option.None { }
         }
         local attrs = windowAttributes()
-        attrs.title = "xl-window: input logger (Esc quits)"
+        attrs.title = String("xl-window: input logger (Esc quits)")
         attrs.innerSize = Option.Some(logical(720.0, 480.0))
         switch el.createWindow(&attrs) {
             case Result.Ok(w) {
@@ -63,7 +63,7 @@ class Logger : ApplicationHandler {
                 }
             }
             case Result.Err(e) {
-                println("could not create the window: {}", e.message)
+                println("could not create the window: {}", &e.message)
                 el.exit()
             }
         }
@@ -80,25 +80,11 @@ class Logger : ApplicationHandler {
                 el.exit()
             }
             case WindowEvent.Destroyed { println("Destroyed") }
-            case WindowEvent.DroppedFile(path) { println("DroppedFile {}", path) }
-            case WindowEvent.HoveredFile(path) { println("HoveredFile {}", path) }
+            case WindowEvent.DroppedFile(path) { println("DroppedFile {}", &path) }
+            case WindowEvent.HoveredFile(path) { println("HoveredFile {}", &path) }
             case WindowEvent.HoveredFileCancelled { println("HoveredFileCancelled") }
             case WindowEvent.Focused(f) { println("Focused {}", f) }
-            case WindowEvent.KeyboardInput(_, k, synthetic) {
-                print("KeyboardInput {} ", k.state == ElementState.Pressed ? "pressed " : "released")
-                switch k.physicalKey {
-                    case PhysicalKey.Code(c) { print("physical={} ", keyCodeName(c)) }
-                    case PhysicalKey.Unidentified(n) { print("physical=?{} ", n as u64) }
-                }
-                switch k.logicalKey {
-                    case Key.Named(n) { print("logical={} ", namedKeyName(n)) }
-                    case Key.Character(c) { print("logical='{}' ", c) }
-                    case Key.Dead(c) { print("logical=dead({}) ", c as u64) }
-                    case Key.Unidentified(n) { print("logical=?{} ", n as u64) }
-                }
-                println("text='{}' repeat={} location={}", k.text, k.repeat, k.location as i64)
-                if k.state == ElementState.Pressed && !k.repeat { self.onKey(el, k.physicalKey) }
-            }
+            case WindowEvent.KeyboardInput(_, k, synthetic) { self.keyboardInput(el, &k) }
             case WindowEvent.ModifiersChanged(m) {
                 println("ModifiersChanged shift={} control={} alt={} super={} sides={}", m.state.shift(), m.state.control(),
                     m.state.alt(), m.state.superKey(), m.pressed as u64)
@@ -106,8 +92,8 @@ class Logger : ApplicationHandler {
             case WindowEvent.Ime(ime) {
                 switch ime {
                     case Ime.Enabled { println("Ime Enabled") }
-                    case Ime.Preedit(t, a, b) { println("Ime Preedit '{}' {}..{}", t, a, b) }
-                    case Ime.Commit(t) { println("Ime Commit '{}'", t) }
+                    case Ime.Preedit(t, a, b) { println("Ime Preedit '{}' {}..{}", &t, a, b) }
+                    case Ime.Commit(t) { println("Ime Commit '{}'", &t) }
                     case Ime.Disabled { println("Ime Disabled") }
                 }
             }
@@ -131,6 +117,22 @@ class Logger : ApplicationHandler {
             case WindowEvent.Occluded(o) { println("Occluded {}", o) }
             case WindowEvent.RedrawRequested { println("RedrawRequested") }
         }
+    }
+
+    fn keyboardInput(self, el: *ActiveEventLoop, k: *KeyEvent) {
+        print("KeyboardInput {} ", k.state == ElementState.Pressed ? "pressed " : "released")
+        switch k.physicalKey {
+            case PhysicalKey.Code(c) { print("physical={} ", keyCodeName(c)) }
+            case PhysicalKey.Unidentified(n) { print("physical=?{} ", n as u64) }
+        }
+        switch k.logicalKey {
+            case Key.Named(n) { print("logical={} ", namedKeyName(n)) }
+            case Key.Character(c) { print("logical='{}' ", &c) }
+            case Key.Dead(c) { print("logical=dead({}) ", c as u64) }
+            case Key.Unidentified(n) { print("logical=?{} ", n as u64) }
+        }
+        println("text='{}' repeat={} location={}", &k.text, k.repeat, k.location as i64)
+        if k.state == ElementState.Pressed && !k.repeat { self.onKey(el, k.physicalKey) }
     }
 
     fn onKey(self, el: *ActiveEventLoop, key: PhysicalKey) {

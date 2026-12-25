@@ -2,7 +2,7 @@
 // appearance and parent, and the two fullscreen modes. The style is not changed while the window is
 // fullscreen: AppKit owns the frame then, and `Simple` restores it when it ends.
 
-from "std" import Option
+from "std" import Option, String
 from "../dpi" import LogicalPosition
 from "../event" import Theme
 from "../image" import Color
@@ -198,8 +198,8 @@ export fn levelOf(l: WindowLevel) -> i64 {
 export fn appearanceFor(t: Option<Theme>) -> *void {
     switch t {
         case Option.Some(th) {
-            local name = th == Theme.Dark ? "NSAppearanceNameDarkAqua" : "NSAppearanceNameAqua"
-            return msgP(cls("NSAppearance"), sel("appearanceNamed:"), nsString(name))
+            local name = String(th == Theme.Dark ? "NSAppearanceNameDarkAqua" : "NSAppearanceNameAqua")
+            return msgP(cls("NSAppearance"), sel("appearanceNamed:"), nsString(&name))
         }
         case Option.None { return nil }
     }

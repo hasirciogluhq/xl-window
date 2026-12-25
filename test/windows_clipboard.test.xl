@@ -126,7 +126,7 @@ const PNG: [u8; 74] = [
 @test fn textRoundTrip() {
     local long = String()
     for i in 0..500 { long.append("Türkçe 😀") }
-    assert!(writeText(long.asStr()))
+    assert!(writeText(&long))
     switch readText() {
         case Option.Some(s) { assert!(s.equals(&long)) }
         case Option.None { assert!(false) }

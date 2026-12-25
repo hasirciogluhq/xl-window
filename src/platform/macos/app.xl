@@ -1,12 +1,12 @@
 // The NSApplication object, its delegate and what every macOS module shares: building Objective-C classes and
 // turning an `Image` into an NSImage. The delegate sends the `AppEvent`s that come from AppKit itself.
 
-from "std" import Option
+from "std" import Option, String
 import "../../core" as core
 from "../../error" import OsError, osError
 from "../../event" import AppEvent
 from "../../image" import Image
-from "objc" import cls, sel, send, msgB, msgI, msgP, msgPB, msgPRetB, msgU, msgRetU, msgSize, msgOtherEvent, strOf, nsString, NSPoint, NSSize, NSApplicationLoad, objc_getClass, objc_allocateClassPair,
+from "objc" import cls, sel, send, msgB, msgI, msgP, msgPB, msgPRetB, msgU, msgRetU, msgSize, msgOtherEvent, stringOf, nsString, NSPoint, NSSize, NSApplicationLoad, objc_getClass, objc_allocateClassPair,
     objc_registerClassPair, class_addMethod, objc_autoreleasePoolPush, objc_autoreleasePoolPop
 
 /// `NSEventTypeApplicationDefined`: the event `wakeUp` posts. The pump drops it.
@@ -62,7 +62,7 @@ fn shouldReopen(obj: *void, cmd: *void, sender: *void, hasVisible: u8) -> u8 {
 fn openUrls(obj: *void, cmd: *void, sender: *void, urls: *void) {
     for i in 0..msgRetU(urls, sel("count")) {
         local url = msgU(urls, sel("objectAtIndex:"), i)
-        core.appEvent(AppEvent.OpenUrl(core.intern(strOf(send(url, "absoluteString")))))
+        core.appEvent(AppEvent.OpenUrl(stringOf(send(url, "absoluteString"))))
     }
 }
 
@@ -91,7 +91,7 @@ export fn initApp() -> Option<OsError> {
     if gApp != nil { return Option.None }
     NSApplicationLoad()
     local a = send(cls("NSApplication"), "sharedApplication")
-    if a == nil { return Option.Some(osError("NSApplication is not available")) }
+    if a == nil { return Option.Some(osError(String("NSApplication is not available"))) }
     msgP(a, sel("setDelegate:"), send(send(delegateClass(), "alloc"), "init"))
     // Regular: a Dock icon and a menu bar, even for a program started from a terminal.
     msgI(a, sel("setActivationPolicy:"), POLICY_REGULAR)
@@ -136,7 +136,7 @@ const FORMAT_STRAIGHT_ALPHA = 2
 export fn bitmapOf(image: *Image) -> *void {
     local rep = msgInitBitmap(send(cls("NSBitmapImageRep"), "alloc"),
         sel("initWithBitmapDataPlanes:pixelsWide:pixelsHigh:bitsPerSample:samplesPerPixel:hasAlpha:isPlanar:colorSpaceName:bitmapFormat:bytesPerRow:bitsPerPixel:"),
-        nil, image.width as i64, image.height as i64, 8, 4, true, false, nsString("NSDeviceRGBColorSpace"),
+        nil, image.width as i64, image.height as i64, 8, 4, true, false, nsString(&String("NSDeviceRGBColorSpace")),
         FORMAT_STRAIGHT_ALPHA, (image.width as i64) * 4, 32)
     if rep == nil { return nil }
     local to = send(rep, "bitmapData") as *u8

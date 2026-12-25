@@ -1,12 +1,12 @@
 // The macOS dialogs: the alert and the panels are built and inspected, never run. Nothing is shown.
 
 #if os == "macos"
-from "std" import assert
+from "std" import assert, String
 from "../src/dialog" import MessageDialog, MessageLevel, MessageButtons, MessageChoice, FileDialog, FileFilter, fileDialog
 from "../src/handle" import RawWindowHandle
 from "../src/dialog/macos" import buildMessage, buildOpenPanel, buildSavePanel, allowedTypes, buttonCount, choiceAt,
     escapeIndex, appKitWindow
-from "../src/platform/macos/objc" import send, sel, msgRetI, msgRetU, msgRetB, msgU, strOf, objc_autoreleasePoolPush,
+from "../src/platform/macos/objc" import send, sel, msgRetI, msgRetU, msgRetB, msgU, stringOf, objc_autoreleasePoolPush,
     objc_autoreleasePoolPop
 
 @test fn aWarningAlertHasItsTextsStyleAndButtons() {
@@ -15,22 +15,22 @@ from "../src/platform/macos/objc" import send, sel, msgRetI, msgRetU, msgRetB, m
     local dialog = MessageDialog {
         parent: RawWindowHandle.Unavailable,
         level: MessageLevel.Warning,
-        title: "Save",
-        text: "Unsaved changes",
+        title: String("Save"),
+        text: String("Unsaved changes"),
         buttons: MessageButtons.YesNoCancel,
     }
     local alert = buildMessage(&dialog)
     assert!(alert != nil)
     assert!(msgRetI(alert, sel("alertStyle")) == 0)
-    assert!(strOf(send(alert, "messageText")) == "Save")
-    assert!(strOf(send(alert, "informativeText")) == "Unsaved changes")
+    assert!(stringOf(send(alert, "messageText")).equals("Save"))
+    assert!(stringOf(send(alert, "informativeText")).equals("Unsaved changes"))
     local buttons = send(alert, "buttons")
     assert!(msgRetU(buttons, sel("count")) == 3)
-    assert!(strOf(send(msgU(buttons, sel("objectAtIndex:"), 0), "title")) == "Yes")
+    assert!(stringOf(send(msgU(buttons, sel("objectAtIndex:"), 0), "title")).equals("Yes"))
     local cancel = msgU(buttons, sel("objectAtIndex:"), 2)
-    assert!(strOf(send(cancel, "title")) == "Cancel")
+    assert!(stringOf(send(cancel, "title")).equals("Cancel"))
     // Escape is bound to the button that answers Cancel.
-    assert!(strOf(send(cancel, "keyEquivalent")) == "\x1b")
+    assert!(stringOf(send(cancel, "keyEquivalent")).equals("\x1b"))
 }
 
 @test fn aTextWithoutTitleIsTheMessage() {
@@ -39,13 +39,13 @@ from "../src/platform/macos/objc" import send, sel, msgRetI, msgRetU, msgRetB, m
     local dialog = MessageDialog {
         parent: RawWindowHandle.Unavailable,
         level: MessageLevel.Error,
-        title: "",
-        text: "Disk full",
+        title: String(),
+        text: String("Disk full"),
         buttons: MessageButtons.Ok,
     }
     local alert = buildMessage(&dialog)
     assert!(msgRetI(alert, sel("alertStyle")) == 2)
-    assert!(strOf(send(alert, "messageText")) == "Disk full")
+    assert!(stringOf(send(alert, "messageText")).equals("Disk full"))
     assert!(msgRetU(send(alert, "buttons"), sel("count")) == 1)
 }
 
@@ -71,12 +71,12 @@ from "../src/platform/macos/objc" import send, sel, msgRetI, msgRetU, msgRetB, m
     local pool = objc_autoreleasePoolPush()
     defer objc_autoreleasePoolPop(pool)
     local dialog = fileDialog()
-    dialog.title = "Pick"
+    dialog.title = String("Pick")
     local files = buildOpenPanel(&dialog, false, true)
     assert!(msgRetB(files, sel("canChooseFiles")) != 0)
     assert!(msgRetB(files, sel("canChooseDirectories")) == 0)
     assert!(msgRetB(files, sel("allowsMultipleSelection")) != 0)
-    assert!(strOf(send(files, "title")) == "Pick")
+    assert!(stringOf(send(files, "title")).equals("Pick"))
     local folders = buildOpenPanel(&dialog, true, false)
     assert!(msgRetB(folders, sel("canChooseFiles")) == 0)
     assert!(msgRetB(folders, sel("canChooseDirectories")) != 0)
@@ -87,21 +87,21 @@ from "../src/platform/macos/objc" import send, sel, msgRetI, msgRetU, msgRetB, m
     local pool = objc_autoreleasePoolPush()
     defer objc_autoreleasePoolPop(pool)
     local dialog = fileDialog()
-    dialog.folder = "/usr/bin"
-    dialog.fileName = "notes.txt"
+    dialog.folder = String("/usr/bin")
+    dialog.fileName = String("notes.txt")
     local panel = buildSavePanel(&dialog)
-    assert!(strOf(send(panel, "nameFieldStringValue")) == "notes.txt")
-    assert!(strOf(send(send(panel, "directoryURL"), "path")) == "/usr/bin")
+    assert!(stringOf(send(panel, "nameFieldStringValue")).equals("notes.txt"))
+    assert!(stringOf(send(send(panel, "directoryURL"), "path")).equals("/usr/bin"))
 }
 
 @test fn filtersBecomeContentTypes() {
     local pool = objc_autoreleasePoolPush()
     defer objc_autoreleasePoolPop(pool)
     local empty = fileDialog()
-    assert!(allowedTypes(empty.filters) == nil)
+    assert!(allowedTypes(empty.filters.asSlice()) == nil)
     local filters: [FileFilter; 2] = [
-        FileFilter { name: "Images", extensions: "png,jpg" },
-        FileFilter { name: "Text", extensions: "txt" },
+        FileFilter { name: String("Images"), extensions: String("png,jpg") },
+        FileFilter { name: String("Text"), extensions: String("txt") },
     ]
     local types = allowedTypes(filters[..])
     assert!(types != nil)

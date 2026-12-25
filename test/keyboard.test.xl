@@ -6,8 +6,8 @@ from "../src/input/keyboard" import KeyCode, NamedKey, KeyLocation, ModifiersSta
     MODKEY_LSHIFT, MODKEY_RSHIFT, MODKEY_RCONTROL, KEY_CODE_COUNT
 
 @test fn everyKeyCodeHasItsOwnName() {
-    assert!(keyCodeName(KeyCode.KeyA) == "KeyA")
-    assert!(keyCodeName(KeyCode.NumpadEnter) == "NumpadEnter")
+    assert!(keyCodeName(KeyCode.KeyA).equals("KeyA"))
+    assert!(keyCodeName(KeyCode.NumpadEnter).equals("NumpadEnter"))
     assert!((KeyCode.F35 as i32) + 1 == KEY_CODE_COUNT)
     for i in 0..KEY_CODE_COUNT {
         for j in 0..i { assert!(keyCodeName(i as KeyCode) != keyCodeName(j as KeyCode)) }
@@ -15,7 +15,7 @@ from "../src/input/keyboard" import KeyCode, NamedKey, KeyLocation, ModifiersSta
 }
 
 @test fn everyNamedKeyHasItsOwnName() {
-    assert!(namedKeyName(NamedKey.ArrowLeft) == "ArrowLeft")
+    assert!(namedKeyName(NamedKey.ArrowLeft).equals("ArrowLeft"))
     for i in 0..=(NamedKey.F35 as i32) {
         for j in 0..i { assert!(namedKeyName(i as NamedKey) != namedKeyName(j as NamedKey)) }
     }
@@ -62,10 +62,11 @@ fn isNamed(code: KeyCode, want: NamedKey) -> bool {
 }
 
 @test fn usLayout() {
-    assert!(usLayoutText(KeyCode.KeyA, false) == "a")
-    assert!(usLayoutText(KeyCode.KeyA, true) == "A")
-    assert!(usLayoutText(KeyCode.Digit2, true) == "@")
-    assert!(usLayoutText(KeyCode.Quote, true) == "\"")
-    assert!(usLayoutText(KeyCode.NumpadAdd, false) == "+")
-    assert!(usLayoutText(KeyCode.F1, false) == "")
+    assert!(usLayoutText(KeyCode.KeyA, false).equals("a"))
+    assert!(usLayoutText(KeyCode.KeyZ, true).equals("Z"))
+    assert!(usLayoutText(KeyCode.Digit2, true).equals("@"))
+    assert!(usLayoutText(KeyCode.Quote, true).equals("\""))
+    assert!(usLayoutText(KeyCode.NumpadAdd, false).equals("+"))
+    assert!(usLayoutText(KeyCode.Numpad9, true).equals("9"))
+    assert!(usLayoutText(KeyCode.F1, false).length() == 0)
 }

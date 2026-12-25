@@ -102,8 +102,8 @@ export fn acceleratorText(acc: Accelerator) -> String {
     if (acc.modifiers & MOD_SHIFT) != 0 { out.append("Shift+") }
     if (acc.modifiers & MOD_SUPER) != 0 { out.append("Win+") }
     local typed = usLayoutText(acc.key, false)
-    if typed.len == 1 && typed[0] > b' ' {
-        out.append(String(typed).toUpperAscii())
+    if typed.length() == 1 && typed.at(0) > b' ' {
+        out.append(typed.toUpperAscii())
     } else {
         out.append(keyCodeName(acc.key))
     }
@@ -112,9 +112,10 @@ export fn acceleratorText(acc: Accelerator) -> String {
 
 /// The text of an item as Windows reads it: the shortcut stands after a tab, and a single "&" would underline the next
 /// letter. A tab or a NUL in the title becomes a space, because they would end the title there.
-export fn itemText(title: str, shortcut: Option<Accelerator>) -> String {
+export fn itemText(title: *String, shortcut: Option<Accelerator>) -> String {
     local out = String()
-    for c in title {
+    for i in 0..title.length() {
+        local c = title.at(i)
         if c == b'&' { out.push(b'&') }
         out.push(c == b'\t' || c == 0 ? b' ' : c)
     }
@@ -133,18 +134,20 @@ fn fill(h: *void, menu: *Menu, tree: *Tree) {
     for e in menu.entries {
         switch *e {
             case MenuEntry.Command(c) {
-                addItem(h, tree, c.title.asStr(), ItemRec {
+                addItem(h, tree, &c.title, ItemRec {
                     appId: c.id, cmd: newCmd(), owner: h, tree: *tree, action: Option.None, enabled: c.enabled,
                     checked: c.checked, shortcut: c.shortcut
                 })
             }
             case MenuEntry.Standard(action) {
-                local title = standardTitle(action, tree.window != nil)
-                if title.len != 0 {
-                    addItem(h, tree, title, ItemRec {
-                        appId: 0, cmd: newCmd(), owner: h, tree: *tree, action: Option.Some(action), enabled: true,
-                        checked: false, shortcut: Option.None
-                    })
+                switch standardTitle(action, tree.window != nil) {
+                    case Option.Some(title) {
+                        addItem(h, tree, &title, ItemRec {
+                            appId: 0, cmd: newCmd(), owner: h, tree: *tree, action: Option.Some(action), enabled: true,
+                            checked: false, shortcut: Option.None
+                        })
+                    }
+                    case Option.None { }
                 }
             }
             case MenuEntry.Submenu(b) {
@@ -152,7 +155,7 @@ fn fill(h: *void, menu: *Menu, tree: *Tree) {
                 local sub = CreatePopupMenu()
                 if sub != nil {
                     fill(sub, child, tree)
-                    local text = toWide(itemText(child.title.asStr(), Option.None).asStr())
+                    local text = toWide(&itemText(&child.title, Option.None))
                     // The parent owns the submenu from here on.
                     if AppendMenuW(h, MF_POPUP, sub as usize, text.get(0)) == 0 { DestroyMenu(sub) }
                 }
@@ -162,25 +165,26 @@ fn fill(h: *void, menu: *Menu, tree: *Tree) {
     }
 }
 
-fn addItem(h: *void, tree: *Tree, title: str, rec: ItemRec) {
+fn addItem(h: *void, tree: *Tree, title: *String, rec: ItemRec) {
     if rec.cmd == 0 { return }
-    local text = toWide(itemText(title, rec.shortcut).asStr())
+    local text = toWide(&itemText(title, rec.shortcut))
     if AppendMenuW(h, MF_STRING, rec.cmd as usize, text.get(0)) == 0 { return }
     applyState(&rec)
     items().push(rec)
 }
 
-/// The title of a standard item, "" when Windows has no such action or it needs a window and there is none.
-fn standardTitle(action: StandardAction, hasWindow: bool) -> str {
+/// The title of a standard item, None when Windows has no such action or it needs a window and there is none.
+fn standardTitle(action: StandardAction, hasWindow: bool) -> Option<String> {
+    if action == StandardAction.Quit { return Option.Some(String("Exit")) }
+    if !hasWindow { return Option.None }
     switch action {
-        case StandardAction.Quit { return "Exit" }
-        case StandardAction.CloseWindow { return hasWindow ? "Close" : "" }
-        case StandardAction.Minimize { return hasWindow ? "Minimize" : "" }
-        case StandardAction.Zoom { return hasWindow ? "Maximize" : "" }
-        case StandardAction.About, StandardAction.Services, StandardAction.Hide, StandardAction.HideOthers,
-            StandardAction.ShowAll, StandardAction.ToggleFullscreen, StandardAction.BringAllToFront,
-            StandardAction.Undo, StandardAction.Redo, StandardAction.Cut, StandardAction.Copy, StandardAction.Paste,
-            StandardAction.SelectAll { return "" }
+        case StandardAction.CloseWindow { return Option.Some(String("Close")) }
+        case StandardAction.Minimize { return Option.Some(String("Minimize")) }
+        case StandardAction.Zoom { return Option.Some(String("Maximize")) }
+        case StandardAction.Quit, StandardAction.About, StandardAction.Services, StandardAction.Hide,
+            StandardAction.HideOthers, StandardAction.ShowAll, StandardAction.ToggleFullscreen,
+            StandardAction.BringAllToFront, StandardAction.Undo, StandardAction.Redo, StandardAction.Cut,
+            StandardAction.Copy, StandardAction.Paste, StandardAction.SelectAll { return Option.None }
     }
 }
 
@@ -354,9 +358,9 @@ export fn setItemEnabled(id: u32, enabled: bool) -> bool { return changeItems(id
 
 export fn setItemChecked(id: u32, checked: bool) -> bool { return changeItems(id, |r| { r.checked = checked }) }
 
-export fn setItemTitle(id: u32, title: str) -> bool {
+export fn setItemTitle(id: u32, title: *String) -> bool {
     return changeItems(id, |r| {
-        local text = toWide(itemText(title, r.shortcut).asStr())
+        local text = toWide(&itemText(title, r.shortcut))
         ModifyMenuW(r.owner, r.cmd, MF_BYCOMMAND | MF_STRING, r.cmd as usize, text.get(0))
     })
 }

@@ -14,7 +14,7 @@ import "linux" as backend
 export fn readClipboardText() -> Option<String> { return backend.readText() }
 
 /// Replaces the content of the clipboard. False when another program holds it.
-export fn writeClipboardText(text: str) -> bool { return backend.writeText(text) }
+export fn writeClipboardText(text: *String) -> bool { return backend.writeText(text) }
 
 /// The image, `None` when the clipboard holds none or the platform cannot read it.
 export fn readClipboardImage() -> Option<Image> { return backend.readImage() }

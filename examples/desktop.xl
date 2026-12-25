@@ -21,7 +21,7 @@ const ICON_SIDE = 32
 
 /// A filled circle, black on transparent: a template image takes its color from the menu bar.
 fn circleIcon() -> Option<Image> {
-    local pixels = String()
+    local pixels = Vec<u8>()
     local middle = ((ICON_SIDE - 1) as f64) / 2.0
     for y in 0..ICON_SIDE {
         for x in 0..ICON_SIDE {
@@ -32,20 +32,20 @@ fn circleIcon() -> Option<Image> {
             pixels.push(inside ? 255 : 0)
         }
     }
-    switch imageFromRgba(ICON_SIDE, ICON_SIDE, pixels.asStr()) {
+    switch imageFromRgba(ICON_SIDE, ICON_SIDE, pixels) {
         case Result.Ok(image) { return Option.Some(image) }
         case Result.Err(e) {
-            println("icon: {}", e.message)
+            println("icon: {}", &e.message)
             return Option.None
         }
     }
 }
 
 fn fileMenu() -> Menu {
-    local menu = Menu("File")
-    menu.add(ITEM_NEW, "New", "CmdOrCtrl+N")
-    menu.add(ITEM_CHECK, "Checked", "")
-    menu.add(ITEM_PASTE, "Print the clipboard", "CmdOrCtrl+Shift+V")
+    local menu = Menu(String("File"))
+    menu.add(ITEM_NEW, String("New"), &String("CmdOrCtrl+N"))
+    menu.add(ITEM_CHECK, String("Checked"), &String())
+    menu.add(ITEM_PASTE, String("Print the clipboard"), &String("CmdOrCtrl+Shift+V"))
     menu.separator()
     menu.standard(StandardAction.CloseWindow)
     return menu
@@ -53,11 +53,11 @@ fn fileMenu() -> Menu {
 
 /// The first menu of the bar is the application menu on macOS.
 fn menuBar() -> Menu {
-    local app = Menu("Desktop")
+    local app = Menu(String("Desktop"))
     app.standard(StandardAction.About)
     app.separator()
     app.standard(StandardAction.Quit)
-    local bar = Menu("")
+    local bar = Menu(String())
     bar.submenu(app)
     bar.submenu(fileMenu())
     return bar
@@ -72,14 +72,14 @@ class Desktop : ApplicationHandler {
 
     override fn resumed(self, el: *ActiveEventLoop) {
         local attrs = windowAttributes()
-        attrs.title = "xl-window: desktop (right-click for a menu)"
+        attrs.title = String("xl-window: desktop (right-click for a menu)")
         attrs.innerSize = Option.Some(logical(560.0, 360.0))
         attrs.titlebar = TitlebarStyle.Overlay
         attrs.transparent = true
         switch el.createWindow(&attrs) {
             case Result.Ok(w) { self.window = w }
             case Result.Err(e) {
-                println("could not create the window: {}", e.message)
+                println("could not create the window: {}", &e.message)
                 el.exit()
                 return
             }
@@ -88,7 +88,7 @@ class Desktop : ApplicationHandler {
         local bar = menuBar()
         println("menu bar: {}", setAppMenu(&bar) || setWindowMenu(self.window.rawWindowHandle(), &bar))
         self.addTray()
-        println("dock badge: {}", setDockBadge("3"))
+        println("dock badge: {}", setDockBadge(&String("3")))
         println("progress: {}", setDockProgress(self.window.rawWindowHandle(), Progress.Normal(0.4)))
         self.addShortcut()
         switch accentColor() {
@@ -104,9 +104,9 @@ class Desktop : ApplicationHandler {
                 switch createTrayIcon(TRAY_MAIN, &icon, true) {
                     case Result.Ok(tray) {
                         self.tray = tray
-                        tray.setTooltip("xl-window")
+                        tray.setTooltip(&String("xl-window"))
                     }
-                    case Result.Err(e) { println("tray: {}", e.message) }
+                    case Result.Err(e) { println("tray: {}", &e.message) }
                 }
             }
             case Option.None { }
@@ -114,10 +114,10 @@ class Desktop : ApplicationHandler {
     }
 
     fn addShortcut(self) {
-        switch parseAccelerator("CmdOrCtrl+Alt+Shift+F9") {
+        switch parseAccelerator(&String("CmdOrCtrl+Alt+Shift+F9")) {
             case Option.Some(keys) {
                 switch registerShortcut(SHORTCUT_SHOW, keys) {
-                    case Option.Some(e) { println("shortcut: {}", e.message) }
+                    case Option.Some(e) { println("shortcut: {}", &e.message) }
                     case Option.None { println("CmdOrCtrl+Alt+Shift+F9 brings the window to the front") }
                 }
             }

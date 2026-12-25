@@ -24,29 +24,31 @@ export enum MessageChoice: i32 { Ok, Cancel, Yes, No }
 export struct MessageDialog {
     parent: RawWindowHandle
     level: MessageLevel
-    title: str
-    text: str
+    title: String
+    text: String
     buttons: MessageButtons
 }
 
 /// One entry of the file type list: a name and extensions without dots, "png,jpg".
-export struct FileFilter { name: str, extensions: str }
+export struct FileFilter { name: String, extensions: String }
 
 /// The fields of the file dialogs. Start from `fileDialog()` and change fields.
 export struct FileDialog {
     parent: RawWindowHandle
-    /// "" for the title of the platform.
-    title: str
-    /// The folder shown first, "" for the one the platform chooses.
-    folder: str
+    /// Empty for the title of the platform.
+    title: String
+    /// The folder shown first, empty for the one the platform chooses.
+    folder: String
     /// The file name `saveFile` proposes.
-    fileName: str
+    fileName: String
     /// Empty for every file.
-    filters: []FileFilter
+    filters: Vec<FileFilter>
 }
 
 export fn fileDialog() -> FileDialog {
-    return FileDialog { parent: RawWindowHandle.Unavailable, title: "", folder: "", fileName: "", filters: [] }
+    return FileDialog {
+        parent: RawWindowHandle.Unavailable, title: String(), folder: String(), fileName: String(), filters: Vec<FileFilter>()
+    }
 }
 
 export fn showMessage(dialog: *MessageDialog) -> Result<MessageChoice, OsError> { return backend.showMessage(dialog) }

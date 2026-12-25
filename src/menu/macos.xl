@@ -16,7 +16,7 @@ from "../input/accelerator" import Accelerator
 from "../input/keyboard" import KeyCode, usLayoutText, MOD_SHIFT, MOD_CONTROL, MOD_ALT, MOD_SUPER
 from "../platform/macos/app" import app, newClass, addMethod
 from "../platform/macos/objc" import cls, sel, send, msgP, msgPPP, msgI, msgU, msgB, msgRetI, msgRetB, msgRetD,
-    msgRetRect, NSPoint, strOf, nsString, objc_registerClassPair
+    msgRetRect, NSPoint, stringOf, nsString, objc_registerClassPair
 from "index" import Menu, MenuEntry, MenuCommand, StandardAction
 
 // NSEventModifierFlag bits, as NSEvent.h defines them.
@@ -139,7 +139,7 @@ export fn setItemChecked(id: u32, checked: bool) -> bool {
     return !items.isEmpty()
 }
 
-export fn setItemTitle(id: u32, title: str) -> bool {
+export fn setItemTitle(id: u32, title: *String) -> bool {
     local items = itemsWithId(id)
     for it in items { msgP(*it, sel("setTitle:"), nsString(title)) }
     return !items.isEmpty()
@@ -148,12 +148,12 @@ export fn setItemTitle(id: u32, title: str) -> bool {
 // ---- building ---------------------------------------------------------------------------------
 
 /// A new autoreleased NSMenu.
-fn newMenu(title: str) -> *void {
+fn newMenu(title: *String) -> *void {
     return send(msgP(send(cls("NSMenu"), "alloc"), sel("initWithTitle:"), nsString(title)), "autorelease")
 }
 
-/// A new autoreleased NSMenuItem. Its action is `action` (nil for none), its key equivalent `key` ("" for none).
-fn newItem(title: str, action: *void, key: str) -> *void {
+/// A new autoreleased NSMenuItem. Its action is `action` (nil for none), its key equivalent `key` (empty for none).
+fn newItem(title: *String, action: *void, key: *String) -> *void {
     local alloc = send(cls("NSMenuItem"), "alloc")
     local item = msgPPP(alloc, sel("initWithTitle:action:keyEquivalent:"), nsString(title), action, nsString(key))
     return send(item, "autorelease")
@@ -167,7 +167,7 @@ export fn buildMenu(menu: *Menu) -> *void { return buildTree(menu, nil) }
 
 /// `roles` is nil for a menu that is not a bar: its Services and Window submenus then belong to nobody.
 fn buildTree(menu: *Menu, roles: *Roles) -> *void {
-    local ns = newMenu(menu.title.asStr())
+    local ns = newMenu(&menu.title)
     fillMenu(ns, menu, roles)
     addInstalled(ns)
     return send(ns, "retain")
@@ -186,7 +186,7 @@ fn fillMenu(ns: *void, menu: *Menu, roles: *Roles) {
 
 fn addCommand(ns: *void, c: *MenuCommand) {
     if c.id == 0 { return }
-    local item = newItem(c.title.asStr(), sel("menuItemChosen:"), "")
+    local item = newItem(&c.title, sel("menuItemChosen:"), &String())
     switch c.shortcut {
         case Option.Some(a) { setShortcut(item, a) }
         case Option.None { }
@@ -199,12 +199,12 @@ fn addCommand(ns: *void, c: *MenuCommand) {
 }
 
 fn addSubmenu(ns: *void, child: *Menu, roles: *Roles) {
-    local sub = newMenu(child.title.asStr())
+    local sub = newMenu(&child.title)
     fillMenu(sub, child, roles)
     if roles != nil && (hasStandard(child, StandardAction.Minimize) || hasStandard(child, StandardAction.Zoom)) {
         roles.windows = sub
     }
-    local item = newItem(child.title.asStr(), nil, "")
+    local item = newItem(&child.title, nil, &String())
     msgP(item, sel("setSubmenu:"), sub)
     addItem(ns, item)
 }
@@ -223,10 +223,10 @@ fn hasStandard(menu: *Menu, action: StandardAction) -> bool {
 
 /// The name of the application, as the Dock and the menu bar show it.
 fn appName() -> String {
-    return String(strOf(send(send(cls("NSProcessInfo"), "processInfo"), "processName")))
+    return stringOf(send(send(cls("NSProcessInfo"), "processInfo"), "processName"))
 }
 
-fn standardItem(ns: *void, title: str, action: *u8, key: str, mask: u64) {
+fn standardItem(ns: *void, title: *String, action: *u8, key: *String, mask: u64) {
     local item = newItem(title, sel(action), key)
     if mask != 0 { msgU(item, sel("setKeyEquivalentModifierMask:"), mask) }
     addItem(ns, item)
@@ -237,48 +237,54 @@ fn addStandard(ns: *void, action: StandardAction, roles: *Roles) {
     local command: u64 = FLAG_COMMAND
     switch action {
         case StandardAction.About {
-            local name = appName()
-            standardItem(ns, format("About {}", &name).asStr(), "orderFrontStandardAboutPanel:", "", 0)
+            standardItem(ns, &format("About {}", &appName()), "orderFrontStandardAboutPanel:", &String(), 0)
         }
         case StandardAction.Services {
-            local sub = newMenu("Services")
-            local item = newItem("Services", nil, "")
+            local title = String("Services")
+            local sub = newMenu(&title)
+            local item = newItem(&title, nil, &String())
             msgP(item, sel("setSubmenu:"), sub)
             addItem(ns, item)
             if roles != nil { roles.services = sub }
         }
         case StandardAction.Hide {
-            local name = appName()
-            standardItem(ns, format("Hide {}", &name).asStr(), "hide:", "h", command)
+            standardItem(ns, &format("Hide {}", &appName()), "hide:", &String("h"), command)
         }
         case StandardAction.HideOthers {
-            standardItem(ns, "Hide Others", "hideOtherApplications:", "h", command | FLAG_OPTION)
+            standardItem(ns, &String("Hide Others"), "hideOtherApplications:", &String("h"), command | FLAG_OPTION)
         }
-        case StandardAction.ShowAll { standardItem(ns, "Show All", "unhideAllApplications:", "", 0) }
+        case StandardAction.ShowAll {
+            standardItem(ns, &String("Show All"), "unhideAllApplications:", &String(), 0)
+        }
         case StandardAction.Quit {
-            local name = appName()
-            standardItem(ns, format("Quit {}", &name).asStr(), "terminate:", "q", command)
+            standardItem(ns, &format("Quit {}", &appName()), "terminate:", &String("q"), command)
         }
-        case StandardAction.CloseWindow { standardItem(ns, "Close", "performClose:", "w", command) }
-        case StandardAction.Minimize { standardItem(ns, "Minimize", "performMiniaturize:", "m", command) }
-        case StandardAction.Zoom { standardItem(ns, "Zoom", "performZoom:", "", 0) }
+        case StandardAction.CloseWindow {
+            standardItem(ns, &String("Close"), "performClose:", &String("w"), command)
+        }
+        case StandardAction.Minimize {
+            standardItem(ns, &String("Minimize"), "performMiniaturize:", &String("m"), command)
+        }
+        case StandardAction.Zoom { standardItem(ns, &String("Zoom"), "performZoom:", &String(), 0) }
         case StandardAction.ToggleFullscreen {
-            standardItem(ns, "Toggle Full Screen", "toggleFullScreen:", "f", command | FLAG_CONTROL)
+            standardItem(ns, &String("Toggle Full Screen"), "toggleFullScreen:", &String("f"), command | FLAG_CONTROL)
         }
-        case StandardAction.BringAllToFront { standardItem(ns, "Bring All to Front", "arrangeInFront:", "", 0) }
-        case StandardAction.Undo { standardItem(ns, "Undo", "undo:", "z", command) }
-        case StandardAction.Redo { standardItem(ns, "Redo", "redo:", "z", command | FLAG_SHIFT) }
-        case StandardAction.Cut { standardItem(ns, "Cut", "cut:", "x", command) }
-        case StandardAction.Copy { standardItem(ns, "Copy", "copy:", "c", command) }
-        case StandardAction.Paste { standardItem(ns, "Paste", "paste:", "v", command) }
-        case StandardAction.SelectAll { standardItem(ns, "Select All", "selectAll:", "a", command) }
+        case StandardAction.BringAllToFront {
+            standardItem(ns, &String("Bring All to Front"), "arrangeInFront:", &String(), 0)
+        }
+        case StandardAction.Undo { standardItem(ns, &String("Undo"), "undo:", &String("z"), command) }
+        case StandardAction.Redo { standardItem(ns, &String("Redo"), "redo:", &String("z"), command | FLAG_SHIFT) }
+        case StandardAction.Cut { standardItem(ns, &String("Cut"), "cut:", &String("x"), command) }
+        case StandardAction.Copy { standardItem(ns, &String("Copy"), "copy:", &String("c"), command) }
+        case StandardAction.Paste { standardItem(ns, &String("Paste"), "paste:", &String("v"), command) }
+        case StandardAction.SelectAll { standardItem(ns, &String("Select All"), "selectAll:", &String("a"), command) }
     }
 }
 
 /// The application menu, Edit and Window of a program that gives no menu bar of its own.
 fn defaultMenu() -> Menu {
-    local bar = Menu("")
-    local appMenu = Menu("")
+    local bar = Menu(String())
+    local appMenu = Menu(String())
     appMenu.standard(StandardAction.About)
     appMenu.separator()
     appMenu.standard(StandardAction.Services)
@@ -290,7 +296,7 @@ fn defaultMenu() -> Menu {
     appMenu.standard(StandardAction.Quit)
     bar.submenu(appMenu)
 
-    local edit = Menu("Edit")
+    local edit = Menu(String("Edit"))
     edit.standard(StandardAction.Undo)
     edit.standard(StandardAction.Redo)
     edit.separator()
@@ -300,7 +306,7 @@ fn defaultMenu() -> Menu {
     edit.standard(StandardAction.SelectAll)
     bar.submenu(edit)
 
-    local window = Menu("Window")
+    local window = Menu(String("Window"))
     window.standard(StandardAction.Minimize)
     window.standard(StandardAction.Zoom)
     window.separator()
@@ -317,7 +323,7 @@ fn defaultMenu() -> Menu {
 fn setShortcut(item: *void, a: Accelerator) {
     local key = keyEquivalent(a.key)
     if key.length() == 0 { return }
-    msgP(item, sel("setKeyEquivalent:"), nsString(key.asStr()))
+    msgP(item, sel("setKeyEquivalent:"), nsString(&key))
     msgU(item, sel("setKeyEquivalentModifierMask:"), maskOf(a.modifiers))
 }
 
@@ -325,7 +331,7 @@ fn setShortcut(item: *void, a: Accelerator) {
 fn keyEquivalent(key: KeyCode) -> String {
     local cp = specialKeyCodepoint(key)
     if cp != 0 { return utf8Of(cp) }
-    return String(usLayoutText(key, false))
+    return usLayoutText(key, false)
 }
 
 /// The AppKit code of a key without a character on a US layout, 0 for the others. The values are those of NSText.h and

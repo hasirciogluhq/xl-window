@@ -2,7 +2,7 @@
 // neither activated nor hidden.
 
 #if os == "macos"
-from "std" import assert, Option
+from "std" import assert, Option, String
 from "../src/system/macos" import accentColor, preferredLanguage, idleNanos, keepAwake
 
 @test fn theAccentColorIsOpaqueSrgb() {
@@ -27,10 +27,10 @@ from "../src/system/macos" import accentColor, preferredLanguage, idleNanos, kee
 }
 
 @test fn theDisplayCanBeKeptAwakeAndReleased() {
-    assert!(keepAwake(true, "xl test"))
+    assert!(keepAwake(true, &String("xl test")))
     // A second hold replaces the first one: both calls succeed and only one assertion is kept.
-    assert!(keepAwake(true, "xl test"))
-    assert!(keepAwake(false, ""))
-    assert!(keepAwake(false, ""))
+    assert!(keepAwake(true, &String("xl test")))
+    assert!(keepAwake(false, &String()))
+    assert!(keepAwake(false, &String()))
 }
 #endif

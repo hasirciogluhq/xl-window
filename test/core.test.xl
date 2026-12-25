@@ -12,7 +12,8 @@ global gInside: bool = false
 /// The window a redraw closes, 0 for none.
 global gCloseOnRedraw: u64 = 0
 global gRequestAgain: bool = false
-global gText: str = ""
+/// A copy of the last dropped path.
+global gText: *String = nil
 
 fn cause() -> StartCause { return StartCause.Poll }
 
@@ -39,7 +40,7 @@ fn record(m: *Message) {
                     }
                 }
                 case WindowEvent.Destroyed { gLog.append("D") }
-                case WindowEvent.DroppedFile(path) { gText = path }
+                case WindowEvent.DroppedFile(path) { gText = new String(path.asStr()) }
                 default { gLog.append("F") }
             }
         }
@@ -122,13 +123,15 @@ fn begin() {
     assert!(gLog.equals("SD"))
 }
 
-@test fn textSurvivesMoreTextOfTheSameIteration() {
+@test fn aQueuedEventKeepsItsText() {
     begin()
     defer core.stop()
-    core.windowEvent(1, WindowEvent.DroppedFile(core.intern("/first")))
-    for i in 0..100 { core.intern("more") }
-    assert!(gText == "/first")
-    assert!(core.intern("").len == 0)
+    assert!(core.enter())
+    core.windowEvent(1, WindowEvent.DroppedFile(String("/first")))
+    assert!(gText == nil)
+    core.leave()
+    assert!(gText.equals("/first"))
+    delete gText
 }
 
 @test fn severalWakesAreOne() {

@@ -1,7 +1,7 @@
 // Global shortcuts of the Windows backend, RegisterHotKey on the window of the services, and the two translations the
 // menus share with them: the virtual key of a `KeyCode` and the modifiers that are down now.
 
-from "std" import Vec, Option
+from "std" import Vec, Option, String
 from "../error" import OsError, osError, unsupported
 from "../event" import AppEvent, ElementState
 from "../core" import appEvent
@@ -34,22 +34,22 @@ global gNextId: u32 = 1
 /// Registers `keys` under the application's `id`, which must not be registered (the index removes an earlier one).
 export fn registerKey(id: u32, keys: Accelerator) -> Option<OsError> {
     local vk = vkOfKey(keys.key)
-    if vk == 0 { return Option.Some(unsupported("this key cannot be a global shortcut")) }
+    if vk == 0 { return Option.Some(unsupported(String("this key cannot be a global shortcut"))) }
     local window = messageWindow()
-    if window == nil { return Option.Some(osError("the window of the services cannot be made")) }
+    if window == nil { return Option.Some(osError(String("the window of the services cannot be made"))) }
     if gHotkeys == nil {
         gHotkeys = new Vec<Hotkey>()
         setHotkeyHandler(pressed)
         atRelease(releaseAll)
     }
     local hotkey = newId()
-    if hotkey == 0 { return Option.Some(osError("too many global shortcuts")) }
+    if hotkey == 0 { return Option.Some(osError(String("too many global shortcuts"))) }
     if RegisterHotKey(window, hotkey as i32, hotkeyModifiers(keys.modifiers) | HOTKEY_NOREPEAT, vk) == 0 {
         local code = GetLastError()
         return Option.Some(OsError {
             code: code as i64,
-            message: code == ERROR_HOTKEY_ALREADY_REGISTERED ? "another program already uses this shortcut"
-                : "RegisterHotKey failed"
+            message: String(code == ERROR_HOTKEY_ALREADY_REGISTERED ? "another program already uses this shortcut"
+                : "RegisterHotKey failed")
         })
     }
     gHotkeys.push(Hotkey { appId: id, id: hotkey })

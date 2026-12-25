@@ -1,5 +1,6 @@
 // The launcher icon on Linux: X11 has no common way to change it. Every function refuses.
 
+from "std" import String
 from "../handle" import RawWindowHandle
 from "../image" import Image
 from "../menu" import Menu
@@ -7,9 +8,9 @@ from "index" import Progress
 
 export fn setIcon(icon: *Image) -> bool { return false }
 
-export fn setBadge(text: str) -> bool { return false }
+export fn setBadge(text: *String) -> bool { return false }
 
-export fn setOverlay(window: RawWindowHandle, icon: *Image, description: str) -> bool { return false }
+export fn setOverlay(window: RawWindowHandle, icon: *Image, description: *String) -> bool { return false }
 
 export fn setProgress(window: RawWindowHandle, progress: Progress) -> bool { return false }
 

@@ -3,7 +3,7 @@
 // On other systems it has no test.
 
 #if os == "windows"
-from "std" import Option, Result, String, assert
+from "std" import Option, Result, String, Vec, assert
 import "../src/core" as core
 from "../src/event" import AppEvent, MouseButton, StartCause
 from "../src/image" import imageFromRgba
@@ -53,14 +53,15 @@ fn startCause() -> StartCause { return StartCause.Init }
 @test fn anIconIsAddedChangedAndRemoved() {
     core.start(record, startCause)
     defer core.stop()
-    local pixels: [u8; 4] = [255, 0, 0, 255]
-    switch imageFromRgba(1, 1, pixels[..]) {
+    local pixels = Vec<u8>()
+    for b in [255, 0, 0, 255] { pixels.push(*b as u8) }
+    switch imageFromRgba(1, 1, pixels) {
         case Result.Ok(image) {
             switch create(7001, &image, false) {
                 case Result.Ok(native) {
                     local long = String()
                     for i in 0..200 { long.append("😀") }
-                    assert!(setTooltip(native, "xl-window test") && setTooltip(native, long.asStr()))
+                    assert!(setTooltip(native, &String("xl-window test")) && setTooltip(native, &long))
                     assert!(setVisible(native, false) && setVisible(native, true) && setIcon(native, &image, false))
                     // Its id is the first one, 1, in the high word. A move of the mouse is no click.
                     SendMessageW(messageWindow(), WM_TRAY, 0, 0x10200)
@@ -70,7 +71,7 @@ fn startCause() -> StartCause { return StartCause.Init }
                     destroy(native)
                     SendMessageW(messageWindow(), WM_TRAY, 0, 0x10400)
                     assert!(gClicks == 1)
-                    assert!(!setTooltip(native, "gone") && rect(native).isNone())
+                    assert!(!setTooltip(native, &String("gone")) && rect(native).isNone())
                     destroy(native)
                 }
                 case Result.Err(e) { assert!(false) }
@@ -81,7 +82,7 @@ fn startCause() -> StartCause { return StartCause.Init }
 }
 
 @test fn whatIsNotThereIsRefused() {
-    assert!(!setTitle(nil, "x") && !setVisible(nil, true) && !removeBalloon(1))
-    assert!(showBalloon(1, "", "", false).isSome())
+    assert!(!setTitle(nil, &String("x")) && !setVisible(nil, true) && !removeBalloon(1))
+    assert!(showBalloon(1, &String(), &String(), false).isSome())
 }
 #endif

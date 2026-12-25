@@ -1,7 +1,7 @@
 // X11 global shortcuts: a key grabbed on the root window reaches this program whichever window has the focus. CapsLock
 // and NumLock are modifiers for X, so each combination is grabbed with every mix of them.
 
-from "std" import Option, Vec
+from "std" import Option, String, Vec
 from "../core" import appEvent
 from "../error" import OsError, osError
 from "../event" import AppEvent, ElementState
@@ -69,20 +69,22 @@ fn setGrabs(keycode: u32, mods: u32, on: bool) {
 /// Registers `keys` under `id`. A registration that fails leaves no grab behind.
 export fn registerKey(id: u32, keys: Accelerator) -> Option<OsError> {
     local s = xs()
-    if s == nil { return Option.Some(osError("the X11 connection is not open")) }
+    if s == nil { return Option.Some(osError(String("the X11 connection is not open"))) }
     local evdev = evdevOfKey(keys.key)
-    if evdev == 0 { return Option.Some(osError("the key has no X11 keycode")) }
+    if evdev == 0 { return Option.Some(osError(String("the key has no X11 keycode"))) }
     local keycode = evdev + KEYCODE_OFFSET
     local mods = stateBitsOf(keys.modifiers)
     for g in table().grabs {
         // The server allows a second grab of the same program, but the event cannot tell the two apart.
-        if g.keycode == keycode && g.mods == mods { return Option.Some(osError("the shortcut has another id already")) }
+        if g.keycode == keycode && g.mods == mods {
+            return Option.Some(osError(String("the shortcut has another id already")))
+        }
     }
     clearXError(s)
     setGrabs(keycode, mods, true)
     if hadXError(s) {
         setGrabs(keycode, mods, false)
-        return Option.Some(osError("another program holds the shortcut"))
+        return Option.Some(osError(String("another program holds the shortcut")))
     }
     table().grabs.push(Grab { id: id, keycode: keycode, mods: mods, down: false })
     return Option.None

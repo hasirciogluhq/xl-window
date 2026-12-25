@@ -1,7 +1,7 @@
 // The macOS Dock: badge, progress, icon, menu and visibility, through the public functions. The icon may show briefly.
 
 #if os == "macos"
-from "std" import assert, Result
+from "std" import assert, Result, String, Vec
 from "../src/dock" import Progress, setDockBadge, setDockProgress, setDockIcon, setDockMenu, setDockVisible,
     setTaskbarOverlay
 from "../src/handle" import RawWindowHandle
@@ -15,15 +15,17 @@ from "../src/platform/macos/objc" import objc_autoreleasePoolPush, objc_autorele
     defer objc_autoreleasePoolPop(pool)
     initApp()
     assert!(app() != nil)
-    assert!(setDockBadge("3"))
-    assert!(setDockBadge(""))
+    assert!(setDockBadge(&String("3")))
+    assert!(setDockBadge(&String()))
     assert!(setDockProgress(RawWindowHandle.Unavailable, Progress.Normal(0.5)))
     assert!(setDockProgress(RawWindowHandle.Unavailable, Progress.Paused(0.25)))
     assert!(setDockProgress(RawWindowHandle.Unavailable, Progress.Failed(2.0)))
     assert!(setDockProgress(RawWindowHandle.Unavailable, Progress.Indeterminate))
     assert!(setDockProgress(RawWindowHandle.Unavailable, Progress.None))
     local bytes: [u8; 16] = [255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 0, 0, 0, 0]
-    switch imageFromRgba(2, 2, bytes[..]) {
+    local pixels = Vec<u8>()
+    for b in bytes { pixels.push(*b) }
+    switch imageFromRgba(2, 2, pixels) {
         case Result.Ok(image) {
             assert!(setDockIcon(&image))
         }
@@ -31,15 +33,15 @@ from "../src/platform/macos/objc" import objc_autoreleasePoolPush, objc_autorele
     }
     assert!(setDockIcon(nil))
     // The overlay is a Windows feature.
-    assert!(!setTaskbarOverlay(RawWindowHandle.Unavailable, nil, ""))
+    assert!(!setTaskbarOverlay(RawWindowHandle.Unavailable, nil, &String()))
 }
 
 @test fn theDockMenuIsSetAndCleared() {
     local pool = objc_autoreleasePoolPush()
     defer objc_autoreleasePoolPop(pool)
     initApp()
-    local menu = Menu("")
-    menu.add(1, "Open", "")
+    local menu = Menu(String())
+    menu.add(1, String("Open"), &String())
     assert!(setDockMenu(&menu))
     assert!(setDockMenu(nil))
 }

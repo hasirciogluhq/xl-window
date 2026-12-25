@@ -2,7 +2,7 @@
 // not call `[NSApp run]`: `pump` returns after the events that are ready, so the loop of `EventLoop` decides
 // when to stop.
 
-from "std" import Option
+from "std" import Option, String
 import "../core" as core
 import "../platform/macos/app" as appkit
 import "../menu/macos" as menu
@@ -59,7 +59,7 @@ export fn pump(timeoutNanos: i64) {
         until = msgD(cls("NSDate"), sel("dateWithTimeIntervalSinceNow:"), (timeoutNanos as f64) / 1.0e9)
     }
     local a = appkit.app()
-    local mode = nsString("kCFRunLoopDefaultMode")
+    local mode = nsString(&String("kCFRunLoopDefaultMode"))
     local nextSel = sel("nextEventMatchingMask:untilDate:inMode:dequeue:")
     local past = send(cls("NSDate"), "distantPast")
     local event = msgNextEvent(a, nextSel, EVENT_MASK_ANY, until, mode, true)

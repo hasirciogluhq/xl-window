@@ -9,6 +9,7 @@
 // Moving, resizing and menus run a loop of Windows inside DefWindowProcW, where `pump` does not return. Messages still
 // arrive here and are delivered; a timer sends the redraws the application asks for meanwhile.
 
+from "std" import String
 import "../core" as core
 from "../dpi" import PhysicalSize, PhysicalPosition
 from "../event" import WindowEvent, AppEvent, MouseButton
@@ -19,7 +20,8 @@ from "windows_nonclient" import wholeClientArea, framelessHit, applyLimits, snap
 from "../platform/windows/state" import WinState, stateOf, stillOpen, zeroRect, loopWindow
 from "../platform/windows/frame" import isFrameless, isFullscreen, hasMenuBar, coverMonitor, resolveTheme
 from "../platform/windows/display" import applyDarkMode
-from "../platform/windows/text" import utf8ToUtf16, wideIs
+from "../platform/windows/text" import wideIs
+from "../platform/windows/wide" import copyWide
 import "../input/windows" as input
 from "../input/windows_keys" import handleKey, handleChar
 from "../input/windows_ime" import imeContextFlags, handleImeStart, handleImeComposition, handleImeEnd
@@ -50,8 +52,7 @@ global gAppActive: bool
 export fn ensureClass() -> bool {
     if gClassReady { return true }
     gHinstance = GetModuleHandleW(nil)
-    local name = "xl-window"
-    utf8ToUtf16(name.ptr, name.len, &gClassName[0], 32)
+    copyWide(&String("xl-window"), &gClassName[0], gClassName.len)
     local wc = WndClassExW {
         cbSize: 80,
         style: CS_HREDRAW | CS_VREDRAW | CS_OWNDC,

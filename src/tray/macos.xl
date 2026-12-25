@@ -1,7 +1,7 @@
 // The macOS tray icons: status items of the menu bar. Without a menu a click sends `AppEvent.TrayClicked`; with a menu
 // the status item opens the menu and sends nothing. The tag of the status button is the icon id.
 
-from "std" import Option, Result
+from "std" import Option, Result, String
 import "../core" as core
 from "../dpi" import PhysicalPosition, PhysicalSize, roundToI32, roundToU32
 from "../error" import OsError, osError
@@ -72,7 +72,7 @@ export fn buttonOf(native: *void) -> *void { return send(itemOf(native), "button
 export fn create(id: u32, icon: *Image, template: bool) -> Result<*void, OsError> {
     local bar = send(cls("NSStatusBar"), "systemStatusBar")
     local item = msgD(bar, sel("statusItemWithLength:"), VARIABLE_LENGTH)
-    if item == nil { return Result.Err(osError("the menu bar has no room for another icon")) }
+    if item == nil { return Result.Err(osError(String("the menu bar has no room for another icon"))) }
     local record = new TrayNative { item: send(item, "retain"), menu: nil }
     local button = send(record.item, "button")
     msgI(button, sel("setTag:"), id as i64)
@@ -94,13 +94,13 @@ export fn setIcon(native: *void, icon: *Image, template: bool) -> bool {
     return true
 }
 
-export fn setTitle(native: *void, title: str) -> bool {
+export fn setTitle(native: *void, title: *String) -> bool {
     msgP(buttonOf(native), sel("setTitle:"), nsString(title))
     return true
 }
 
-export fn setTooltip(native: *void, text: str) -> bool {
-    msgP(buttonOf(native), sel("setToolTip:"), text.len == 0 ? nil : nsString(text))
+export fn setTooltip(native: *void, text: *String) -> bool {
+    msgP(buttonOf(native), sel("setToolTip:"), text.length() == 0 ? nil : nsString(text))
     return true
 }
 

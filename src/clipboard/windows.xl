@@ -11,8 +11,7 @@ from "std" import Vec, String, Option, Result
 from "../image" import Image, MAX_IMAGE_SIDE
 from "../platform/windows/com" import Guid, guid, createObject, comSlot, comRelease, S_OK
 from "../platform/windows/messages" import messageWindow
-from "../platform/windows/text" import utf8ToUtf16
-from "../platform/windows/wide" import toWide, fromWide
+from "../platform/windows/wide" import toWide, copyWide, fromWide
 import * from "../platform/windows/win32"
 
 @library("user32") declare fn OpenClipboard(owner: *void) -> i32
@@ -135,8 +134,8 @@ fn decodeText(p: *u8, size: usize) -> Option<String> {
 }
 
 /// Puts `text` on the clipboard. Other programs read it up to its first NUL.
-export fn writeText(text: str) -> bool {
-    local units = text.len + 1
+export fn writeText(text: *String) -> bool {
+    local units = text.length() + 1
     local mem = GlobalAlloc(GMEM_MOVEABLE, units * 2)
     if mem == nil { return false }
     local p = GlobalLock(mem)
@@ -144,7 +143,7 @@ export fn writeText(text: str) -> bool {
         GlobalFree(mem)
         return false
     }
-    utf8ToUtf16(text.ptr, text.len, p as *u16, units)
+    copyWide(text, p as *u16, units)
     GlobalUnlock(mem)
     return putBlock(CF_UNICODETEXT, mem)
 }
@@ -154,7 +153,7 @@ export fn writeText(text: str) -> bool {
 export fn readImage() -> Option<Image> {
     if !openClipboard() { return Option.None }
     defer CloseClipboard()
-    local name = toWide("PNG")
+    local name = toWide(&String("PNG"))
     local image = readFormat(RegisterClipboardFormatW(name.get(0)), decodePng)
     if image.isSome() { return image }
     return readFormat(CF_DIBV5, decodeDib)

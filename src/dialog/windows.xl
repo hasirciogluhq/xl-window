@@ -4,7 +4,7 @@
 //
 // A dialog setting that Windows refuses is left at its default; only a dialog that cannot be made or shown is an error.
 
-from "std" import Vec, String, Option, Result, split
+from "std" import Vec, String, Option, Result
 from "../error" import OsError
 from "../platform/windows/com" import Guid, guid, createObject, comSlot, comRelease, CoTaskMemFree, S_OK
 from "../platform/windows/messages" import hwndOf
@@ -67,11 +67,11 @@ export enum Ask: i32 { File, Files, Folder, SaveAs }
 /// Shows a message box. Closing it counts as Cancel, or as Ok when that is the only button. Windows has no way to close
 /// a box with only Yes and No.
 export fn showMessage(dialog: *MessageDialog) -> Result<MessageChoice, OsError> {
-    local text = toWide(dialog.text)
-    local title = toWide(dialog.title)
+    local text = toWide(&dialog.text)
+    local title = toWide(&dialog.title)
     local kind = levelFlag(dialog.level) | buttonsFlag(dialog.buttons) | MB_SETFOREGROUND
     switch MessageBoxW(hwndOf(dialog.parent), text.get(0), title.get(0), kind) {
-        case 0 { return Result.Err(OsError { code: GetLastError() as i64, message: "MessageBoxW failed" }) }
+        case 0 { return Result.Err(OsError { code: GetLastError() as i64, message: String("MessageBoxW failed") }) }
         case IDOK { return Result.Ok(MessageChoice.Ok) }
         case IDYES { return Result.Ok(MessageChoice.Yes) }
         case IDNO { return Result.Ok(MessageChoice.No) }
@@ -116,7 +116,7 @@ fn first(paths: Result<Vec<String>, OsError>) -> Result<Option<String>, OsError>
     }
 }
 
-fn failed(hr: i32, message: str) -> OsError { return OsError { code: hr as i64, message: message } }
+fn failed(hr: i32, message: String)-> OsError { return OsError { code: hr as i64, message: message } }
 
 /// CLSID_FileSaveDialog and IID_IFileSaveDialog.
 fn newSaveDialog() -> Result<*void, i32> {
@@ -138,13 +138,13 @@ export fn prepare(dialog: *FileDialog, ask: Ask) -> Result<*void, OsError> {
     switch ask == Ask.SaveAs ? newSaveDialog() : newOpenDialog() {
         case Result.Ok(obj) {
             setOptions(obj, ask)
-            setText(obj, SLOT_SET_TITLE, dialog.title)
-            setText(obj, SLOT_SET_FILE_NAME, dialog.fileName)
-            setFolder(obj, dialog.folder)
-            if ask != Ask.Folder { setFilters(obj, dialog.filters, ask == Ask.SaveAs) }
+            setText(obj, SLOT_SET_TITLE, &dialog.title)
+            setText(obj, SLOT_SET_FILE_NAME, &dialog.fileName)
+            setFolder(obj, &dialog.folder)
+            if ask != Ask.Folder { setFilters(obj, &dialog.filters, ask == Ask.SaveAs) }
             return Result.Ok(obj)
         }
-        case Result.Err(hr) { return Result.Err(failed(hr, "the file dialog cannot be made")) }
+        case Result.Err(hr) { return Result.Err(failed(hr, String("the file dialog cannot be made"))) }
     }
 }
 
@@ -155,7 +155,7 @@ fn run(dialog: *FileDialog, ask: Ask) -> Result<Vec<String>, OsError> {
     local show = comSlot(obj, SLOT_SHOW) as fn(c)(*void, *void) -> i32
     local hr = show(obj, hwndOf(dialog.parent))
     if hr == HRESULT_CANCELLED { return Result.Ok(Vec<String>()) }
-    if hr != S_OK { return Result.Err(failed(hr, "the file dialog failed")) }
+    if hr != S_OK { return Result.Err(failed(hr, String("the file dialog failed"))) }
 
     local paths = Vec<String>()
     if ask == Ask.Files {
@@ -164,7 +164,7 @@ fn run(dialog: *FileDialog, ask: Ask) -> Result<Vec<String>, OsError> {
         hr = appendResult(obj, &paths)
     }
     // Without this an unreadable choice would look like a cancelled dialog.
-    if paths.isEmpty() { return Result.Err(failed(hr, "the choice has no path in the file system")) }
+    if paths.isEmpty() { return Result.Err(failed(hr, String("the choice has no path in the file system"))) }
     return Result.Ok(paths)
 }
 
@@ -184,17 +184,17 @@ fn setOptions(obj: *void, ask: Ask) {
     set(obj, options)
 }
 
-/// Calls a method that takes one string; "" leaves the default.
-fn setText(obj: *void, slot: usize, text: str) {
-    if text.len == 0 { return }
+/// Calls a method that takes one string; an empty one leaves the default.
+fn setText(obj: *void, slot: usize, text: *String) {
+    if text.length() == 0 { return }
     local wide = toWide(text)
     local set = comSlot(obj, slot) as fn(c)(*void, *u16) -> i32
     set(obj, wide.get(0))
 }
 
 /// Sets the folder the dialog starts in. A folder that does not exist is skipped.
-fn setFolder(obj: *void, path: str) {
-    if path.len == 0 { return }
+fn setFolder(obj: *void, path: *String) {
+    if path.length() == 0 { return }
     local full = fullPath(path)
     // IID_IShellItem.
     local iid = guid(0x43826D1E, 0xE718, 0x42EE, 0xBC55A1E261C37BFE)
@@ -206,13 +206,13 @@ fn setFolder(obj: *void, path: str) {
 }
 
 /// The pattern Windows takes for the extensions "png,jpg": "*.png;*.jpg". Every file when there is none.
-export fn filterPattern(extensions: str) -> String {
+export fn filterPattern(extensions: *String) -> String {
     local pattern = String()
-    for ext in split(extensions, ",") {
+    for ext in extensions.split(",") {
         if ext.length() == 0 { continue }
         if pattern.length() != 0 { pattern.append(";") }
         pattern.append("*.")
-        pattern.append(ext.asStr())
+        pattern.append(ext)
     }
     if pattern.length() == 0 { pattern.append("*.*") }
     return pattern
@@ -220,25 +220,25 @@ export fn filterPattern(extensions: str) -> String {
 
 /// Sets the file types. In a save dialog the first extension goes to a name typed without one; when the user picks
 /// another type, the dialog takes the extension of that type.
-fn setFilters(obj: *void, filters: []FileFilter, save: bool) {
-    if filters.len == 0 { return }
+fn setFilters(obj: *void, filters: *Vec<FileFilter>, save: bool) {
+    if filters.isEmpty() { return }
     // The dialog copies the strings, so they live until the call returns.
     local texts = Vec<Vec<u16>>()
-    for f in filters {
-        texts.push(toWide(f.name))
-        texts.push(toWide(filterPattern(f.extensions).asStr()))
+    for f in *filters {
+        texts.push(toWide(&f.name))
+        texts.push(toWide(&filterPattern(&f.extensions)))
     }
     // The buffers of the inner vectors stay where they are now that `texts` does not grow any more.
     local specs = Vec<ComdlgFilterSpec>()
-    for i in 0..filters.len {
+    for i in 0..filters.length() {
         specs.push(ComdlgFilterSpec { pszName: texts.get(i * 2).get(0), pszSpec: texts.get(i * 2 + 1).get(0) })
     }
     local set = comSlot(obj, SLOT_SET_FILE_TYPES) as fn(c)(*void, u32, *ComdlgFilterSpec) -> i32
     set(obj, specs.length() as u32, specs.get(0))
     if !save { return }
-    local extensions = split(filters[0].extensions, ",")
+    local extensions = filters.get(0).extensions.split(",")
     if extensions.isEmpty() || extensions.get(0).equals("*") { return }
-    setText(obj, SLOT_SET_DEFAULT_EXTENSION, extensions.get(0).asStr())
+    setText(obj, SLOT_SET_DEFAULT_EXTENSION, extensions.get(0))
 }
 
 /// Appends the path of the single result; the HRESULT says why there is none.

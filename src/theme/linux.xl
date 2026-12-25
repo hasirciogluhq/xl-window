@@ -12,7 +12,7 @@ export fn systemTheme() -> Option<Theme> {
     switch get(&name) {
         case Option.Some(value) {
             if value.length() == 0 { return Option.None }
-            return Option.Some(namesDarkTheme(value.asStr()) ? Theme.Dark : Theme.Light)
+            return Option.Some(namesDarkTheme(&value) ? Theme.Dark : Theme.Light)
         }
         case Option.None { return Option.None }
     }

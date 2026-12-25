@@ -5,7 +5,7 @@
 
 from "std" import Option, String
 from "../image" import Color
-from "../platform/macos/objc" import cls, sel, send, send1, msgP, msgPRetB, msgRetD, msgRetU, msgU, strOf, nsString,
+from "../platform/macos/objc" import cls, sel, send, send1, msgP, msgPRetB, msgRetD, msgRetU, msgU, stringOf, nsString,
     objc_autoreleasePoolPush, objc_autoreleasePoolPop
 from "../platform/macos/app" import app, activateApp
 
@@ -34,19 +34,19 @@ fn openNsUrl(url: *void) -> bool {
     return url != nil && msgPRetB(workspace(), sel("openURL:"), url) != 0
 }
 
-export fn open(url: str) -> bool {
+export fn open(url: *String) -> bool {
     local pool = objc_autoreleasePoolPush()
     defer objc_autoreleasePoolPop(pool)
     return openNsUrl(send1(cls("NSURL"), "URLWithString:", nsString(url)))
 }
 
-export fn openPath(path: str) -> bool {
+export fn openPath(path: *String) -> bool {
     local pool = objc_autoreleasePoolPush()
     defer objc_autoreleasePoolPop(pool)
     return openNsUrl(send1(cls("NSURL"), "fileURLWithPath:", nsString(path)))
 }
 
-export fn reveal(path: str) -> bool {
+export fn reveal(path: *String) -> bool {
     local pool = objc_autoreleasePoolPush()
     defer objc_autoreleasePoolPop(pool)
     local url = send1(cls("NSURL"), "fileURLWithPath:", nsString(path))
@@ -91,7 +91,7 @@ export fn preferredLanguage() -> Option<String> {
     local languages = send(cls("NSLocale"), "preferredLanguages")
     if languages == nil || msgRetU(languages, sel("count")) == 0 { return Option.None }
     local first = msgU(languages, sel("objectAtIndex:"), 0)
-    return Option.Some(String(strOf(first)))
+    return Option.Some(stringOf(first))
 }
 
 /// The time since the last hardware input, in nanoseconds. Reading it needs no permission.
@@ -102,7 +102,7 @@ export fn idleNanos() -> Option<i64> {
 }
 
 /// Holds or releases the display-awake assertion. A second `true` replaces the first one, so only one is ever held.
-export fn keepAwake(awake: bool, reason: str) -> bool {
+export fn keepAwake(awake: bool, reason: *String) -> bool {
     local pool = objc_autoreleasePoolPush()
     defer objc_autoreleasePoolPop(pool)
     if gAwake {
@@ -111,7 +111,8 @@ export fn keepAwake(awake: bool, reason: str) -> bool {
     }
     if !awake { return true }
     local id: u32 = 0
-    local status = IOPMAssertionCreateWithName(nsString(ASSERTION_TYPE_DISPLAY), ASSERTION_LEVEL_ON, nsString(reason), &id)
+    local status = IOPMAssertionCreateWithName(nsString(&String(ASSERTION_TYPE_DISPLAY)), ASSERTION_LEVEL_ON,
+        nsString(reason), &id)
     if status != 0 { return false }
     gAssertion = id
     gAwake = true

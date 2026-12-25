@@ -2,7 +2,7 @@
 // and set up, and their settings are read back through COM. On other systems it has no test.
 
 #if os == "windows"
-from "std" import assert, Option, Result
+from "std" import assert, Option, Result, String
 from "../src/dialog" import fileDialog, FileDialog, FileFilter
 from "../src/dialog/windows" import prepare, filterPattern, Ask
 from "../src/platform/windows/com" import comSlot, comRelease, CoTaskMemFree
@@ -26,13 +26,11 @@ fn optionsOf(dialog: *FileDialog, ask: Ask) -> u32 {
 }
 
 @test fn eachDialogAsksForItsKind() {
-    local filters: [FileFilter; 2] = [
-        FileFilter { name: "Images", extensions: "png,jpg" }, FileFilter { name: "All", extensions: "" }
-    ]
     local dialog = fileDialog()
-    dialog.title = "Choose"
-    dialog.folder = "C:/windows"
-    dialog.filters = filters[..]
+    dialog.title = String("Choose")
+    dialog.folder = String("C:/windows")
+    dialog.filters.push(FileFilter { name: String("Images"), extensions: String("png,jpg") })
+    dialog.filters.push(FileFilter { name: String("All"), extensions: String() })
     // FOS_FORCEFILESYSTEM, FOS_NOCHANGEDIR and FOS_PATHMUSTEXIST belong to every dialog.
     local common: u32 = 0x40 | 0x8 | 0x800
     local file = optionsOf(&dialog, Ask.File)
@@ -44,7 +42,7 @@ fn optionsOf(dialog: *FileDialog, ask: Ask) -> u32 {
 
 @test fn aSaveDialogProposesTheName() {
     local dialog = fileDialog()
-    dialog.fileName = "görsel.png"
+    dialog.fileName = String("görsel.png")
     switch prepare(&dialog, Ask.SaveAs) {
         case Result.Ok(obj) {
             local name: *u16 = nil
@@ -59,14 +57,14 @@ fn optionsOf(dialog: *FileDialog, ask: Ask) -> u32 {
 }
 
 @test fn patternsComeFromExtensions() {
-    assert!(filterPattern("png,jpg").asStr() == "*.png;*.jpg")
-    assert!(filterPattern("png,").asStr() == "*.png")
-    assert!(filterPattern("").asStr() == "*.*")
+    assert!(filterPattern(&String("png,jpg")).equals("*.png;*.jpg"))
+    assert!(filterPattern(&String("png,")).equals("*.png"))
+    assert!(filterPattern(&String()).equals("*.*"))
 }
 
 @test fn pathsBecomeAbsolute() {
-    local path = fullPath("C:/windows/../a b")
+    local path = fullPath(&String("C:/windows/../a b"))
     assert!(fromWideZ(path.get(0)).asStr() == "C:\\a b")
-    assert!(*fullPath("").get(0) == 0)
+    assert!(*fullPath(&String()).get(0) == 0)
 }
 #endif

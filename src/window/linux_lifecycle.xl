@@ -1,7 +1,7 @@
 // X11 window lifecycle: the creation of the native window, the properties that are written again when the application
 // changes them (title, size hints, frame), showing and hiding, and the destruction.
 
-from "std" import Option, Result
+from "std" import Option, Result, String
 from "../dpi" import Size, sizeToPhysical, positionToPhysical, logical
 from "../error" import OsError, osError
 from "../event" import Theme
@@ -37,14 +37,14 @@ const XDND_VERSION = 5
 /// Creates the native window of `attrs` and, when it is to be visible, shows it. Sends no event: the input opens last.
 export fn create(attrs: *WindowAttributes, id: u64) -> Result<*void, OsError> {
     local s = xs()
-    if s == nil { return Result.Err(osError("the X11 connection is not open")) }
-    local x = new XWin(id, attrs.title)
+    if s == nil { return Result.Err(osError(String("the X11 connection is not open"))) }
+    local x = new XWin(id, attrs.title.clone())
     readAttributes(x, attrs, s.scale)
     openNative(s, x)
     if x.win == 0 {
         if x.colormap != 0 { XFreeColormap(s.display, x.colormap) }
         delete x
-        return Result.Err(osError("XCreateWindow failed"))
+        return Result.Err(osError(String("XCreateWindow failed")))
     }
     s.windows.push(x)
 
@@ -187,9 +187,9 @@ export fn applyThemeVariant(x: *XWin) {
     local variant = atomOf(Atom.GtkThemeVariant)
     switch x.theme {
         case Option.Some(theme) {
-            local name = theme == Theme.Dark ? "dark" : "light"
-            XChangeProperty(d, x.win, variant, atomOf(Atom.Utf8String), 8, X_PROP_MODE_REPLACE, name.ptr as *void,
-                name.len as i32)
+            local name = String(theme == Theme.Dark ? "dark" : "light")
+            XChangeProperty(d, x.win, variant, atomOf(Atom.Utf8String), 8, X_PROP_MODE_REPLACE, name.cstr() as *void,
+                name.length() as i32)
         }
         case Option.None { XDeleteProperty(d, x.win, variant) }
     }

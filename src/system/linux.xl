@@ -55,30 +55,30 @@ fn launch(target: String) -> bool {
 }
 
 /// The URL starts with a scheme that `openUrl` allows, so it cannot be an option of the program.
-export fn open(url: str) -> bool { return launch(String(url)) }
+export fn open(url: *String) -> bool { return launch(url.clone()) }
 
 /// The argument for a path: one that begins with "-" would be an option.
-export fn pathArgument(path: str) -> String {
-    local out = String(path.len != 0 && path[0] == b'-' ? "./" : "")
+export fn pathArgument(path: *String) -> String {
+    local out = String(path.startsWith("-") ? "./" : "")
     out.append(path)
     return out
 }
 
-export fn openPath(path: str) -> bool { return launch(pathArgument(path)) }
+export fn openPath(path: *String) -> bool { return launch(pathArgument(path)) }
 
 /// The folder that holds `path`.
-export fn folderOf(path: str) -> String {
-    local end = path.len
+export fn folderOf(path: *String) -> String {
+    local end = path.length()
     // The slashes at the end of a folder's own path do not count.
-    while end > 1 && path[end - 1] == b'/' { end -= 1 }
-    while end > 0 && path[end - 1] != b'/' { end -= 1 }
+    while end > 1 && path.at(end - 1) == b'/' { end -= 1 }
+    while end > 0 && path.at(end - 1) != b'/' { end -= 1 }
     if end == 0 { return String(".") }
-    while end > 1 && path[end - 1] == b'/' { end -= 1 }
-    return String(path).slice(0, end)
+    while end > 1 && path.at(end - 1) == b'/' { end -= 1 }
+    return path.slice(0, end)
 }
 
 /// Opens the folder that holds the file; `xdg-open` cannot select a file in it.
-export fn reveal(path: str) -> bool { return launch(pathArgument(folderOf(path).asStr())) }
+export fn reveal(path: *String) -> bool { return launch(pathArgument(&folderOf(path))) }
 
 export fn beep() {
     local s = xs()
@@ -99,7 +99,7 @@ export fn preferredLanguage() -> Option<String> {
         switch get(&key) {
             case Option.Some(value) {
                 if value.length() == 0 { continue }
-                local tag = languageTag(value.asStr())
+                local tag = languageTag(&value)
                 return tag.length() == 0 ? Option.None : Option.Some(tag)
             }
             case Option.None { }
@@ -137,7 +137,7 @@ export fn idleNanos() -> Option<i64> {
 
 /// Suspends the screen saver and the power saving of the X server until the connection closes. `reason` has no place in
 /// the request. A desktop that turns the screen off by itself may not follow it.
-export fn keepAwake(awake: bool, reason: str) -> bool {
+export fn keepAwake(awake: bool, reason: *String) -> bool {
     local s = xs()
     if s == nil { return false }
     local suspend = symbolOf(saverLibrary(), "XScreenSaverSuspend")

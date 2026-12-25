@@ -1,23 +1,23 @@
 // Tray icons on Linux: the desktops take them over D-Bus (StatusNotifierItem), which this library does not speak.
 // `create` refuses, so the other functions never get a record.
 
-from "std" import Option, Result
+from "std" import Option, Result, String
 from "../error" import OsError, unsupported
 from "../image" import Image
 from "../menu" import Menu
 from "index" import TrayRect
 
 export fn create(id: u32, icon: *Image, template: bool) -> Result<*void, OsError> {
-    return Result.Err(unsupported("tray icons are not supported on Linux"))
+    return Result.Err(unsupported(String("tray icons are not supported on Linux")))
 }
 
 export fn destroy(native: *void) { }
 
 export fn setIcon(native: *void, icon: *Image, template: bool) -> bool { return false }
 
-export fn setTitle(native: *void, title: str) -> bool { return false }
+export fn setTitle(native: *void, title: *String) -> bool { return false }
 
-export fn setTooltip(native: *void, text: str) -> bool { return false }
+export fn setTooltip(native: *void, text: *String) -> bool { return false }
 
 export fn setMenu(native: *void, menu: *Menu) -> bool { return false }
 

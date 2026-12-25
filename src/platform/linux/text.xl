@@ -1,11 +1,22 @@
 // Text the X11 backend converts: Latin-1 and UTF-8, keysyms, the X resource database and locale names. No OS call, so
 // the tests run on every host.
 
-from "std" import String
-from "std/str" import view, startsWith
+from "std" import String, Vec
+from "std/str" import fromParts, fromC, view, startsWith
 
 /// The dots per inch of scale factor 1.0.
 const BASE_DPI = 96.0
+
+/// A copy of the `n` bytes at `p`.
+export fn textOfParts(p: *u8, n: usize) -> String { return String(fromParts(p, n)) }
+
+/// A copy of the NUL-terminated text at `p`.
+export fn textOfC(p: *u8) -> String { return String(fromC(p)) }
+
+/// A copy of `bytes` as text.
+export fn textOfBytes(bytes: *Vec<u8>) -> String {
+    return bytes.isEmpty() ? String() : textOfParts(bytes.get(0), bytes.length())
+}
 
 /// Appends the UTF-8 form of a code point.
 export fn appendCodePoint(out: *String, c: u32) {
@@ -27,14 +38,15 @@ export fn appendCodePoint(out: *String, c: u32) {
 }
 
 /// The X type STRING is Latin-1, where every byte is its code point.
-export fn latin1ToUtf8(text: str) -> String {
+export fn latin1ToUtf8(text: *String) -> String {
     local out = String()
-    for b in text { appendCodePoint(&out, b as u32) }
+    for b in text.asStr() { appendCodePoint(&out, b as u32) }
     return out
 }
 
 /// The Latin-1 form of UTF-8 text; a character Latin-1 does not have becomes "?".
-export fn utf8ToLatin1(text: str) -> String {
+export fn utf8ToLatin1(utf8: *String) -> String {
+    local text = utf8.asStr()
     local out = String()
     local i: usize = 0
     while i < text.len {
@@ -61,11 +73,12 @@ export fn keysymCodePoint(keysym: u32) -> u32 {
 }
 
 /// True for text a key types: not empty and no control character (Ctrl+C, Tab and Return have none).
-export fn isTypedText(text: str) -> bool { return text.len != 0 && text[0] >= 0x20 && text[0] != 0x7F }
+export fn isTypedText(text: *String) -> bool { return text.length() != 0 && text.at(0) >= 0x20 && text.at(0) != 0x7F }
 
 /// The scale factor of the `Xft.dpi` line of the X resource database (dpi / 96), 0.0 when there is no such line or
 /// it is no positive number.
-export fn parseXftDpi(database: str) -> f64 {
+export fn parseXftDpi(resources: *String) -> f64 {
+    local database = resources.asStr()
     local key = "Xft.dpi:"
     local at: usize = 0
     while at < database.len {
@@ -97,10 +110,10 @@ fn positiveNumber(text: str) -> f64 {
     return value
 }
 
-/// The BCP 47 tag of a locale name ("tr_TR.UTF-8" is "tr-TR"), "" for "C", "POSIX" and an empty name.
-export fn languageTag(locale: str) -> String {
+/// The BCP 47 tag of a locale name ("tr_TR.UTF-8" is "tr-TR"), empty for "C", "POSIX" and an empty name.
+export fn languageTag(locale: *String) -> String {
     local tag = String()
-    for c in locale {
+    for c in locale.asStr() {
         if c == b'.' || c == b'@' { break }
         tag.push(c == b'_' ? b'-' : c)
     }
@@ -109,4 +122,4 @@ export fn languageTag(locale: str) -> String {
 }
 
 /// True when `text` contains "dark" in any case: the name of a dark GTK theme.
-export fn namesDarkTheme(text: str) -> bool { return String(text).toLowerAscii().contains("dark") }
+export fn namesDarkTheme(text: *String) -> bool { return text.toLowerAscii().contains("dark") }

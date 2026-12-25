@@ -1,0 +1,36 @@
+// The names of enum members as text. `@memberName` runs in the compiler and writes a function from the declaration, so a new
+// member has its name at once. An attribute function takes and returns `str`: the compiler calls it so.
+
+from "std" import String
+from "std/meta" import parseDecl, Source
+
+/// `@memberName` on the enum `KeyCode`: `fn nameOfKeyCode(value: *KeyCode) -> String`, the member as the enum writes it,
+/// without its payload. The function stays inside the module: the compiler exports no generated name.
+@attribute export fn memberName(decl: str) -> str {
+    local d = parseDecl(decl)
+    local text = String("TextOf")
+    text.append(&d.name)
+    local src = Source()
+    src.put("from \"std\" import String as ")
+    src.putString(&text)
+    src.put("\nfn nameOf")
+    src.putString(&d.name)
+    src.put("(value: *")
+    src.putString(&d.name)
+    src.put(") -> ")
+    src.putString(&text)
+    src.put(" {\n    switch *value {\n")
+    for m in d.members {
+        src.put("        case ")
+        src.putString(&d.name)
+        src.put(".")
+        src.putString(&m.name)
+        src.put(" { return ")
+        src.putString(&text)
+        src.put("(")
+        src.quoted(&m.name)
+        src.put(") }\n")
+    }
+    src.put("    }\n}\n")
+    return src.finish()
+}

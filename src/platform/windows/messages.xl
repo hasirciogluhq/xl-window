@@ -5,7 +5,7 @@
 // says so with `atRelease`; the shutdown of the loop calls `releaseServices` once, and from then on every service
 // refuses to work.
 
-from "std" import Vec
+from "std" import String, Vec
 from "wide" import toWide
 from "../../handle" import RawWindowHandle
 import * from "win32"
@@ -88,7 +88,7 @@ export fn messageWindow() -> *void {
     if gMessageWindow != nil || gReleased { return gMessageWindow }
     local inst = GetModuleHandleW(nil)
     if gClassAtom == 0 {
-        local name = toWide("xl-window-services")
+        local name = toWide(&String("xl-window-services"))
         local wc = WndClassExW {
             cbSize: sizeOf(WndClassExW) as u32,
             style: 0,
@@ -111,7 +111,7 @@ export fn messageWindow() -> *void {
     local hwnd = CreateWindowExW(WS_EX_TOOLWINDOW, gClassAtom as usize as *u16, nil, WS_POPUP, 0, 0, 0, 0, nil, nil,
         inst, nil)
     if hwnd == nil { return nil }
-    local broadcast = toWide("TaskbarCreated")
+    local broadcast = toWide(&String("TaskbarCreated"))
     gTaskbarCreated = RegisterWindowMessageW(broadcast.get(0))
     // An elevated process gets the message of the Explorer, which is not elevated, only when it asks for it.
     if gTaskbarCreated != 0 { ChangeWindowMessageFilterEx(hwnd, gTaskbarCreated, MSGFLT_ALLOW, nil) }

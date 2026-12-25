@@ -1,5 +1,5 @@
-// The platform-neutral heart of the event loop: the window registry, the event queue and the text arena behind the `str`
-// payloads of events. It makes no OS call and imports no backend, so its tests run on any host.
+// The platform-neutral heart of the event loop: the window registry and the event queue. It makes no OS call and imports no
+// backend, so its tests run on any host.
 //
 // Backends post events from their native callbacks. Such a callback can arrive while the application's handler is already
 // running (a window method the handler calls may make the platform send an event at once); the event is then queued and
@@ -7,7 +7,7 @@
 //
 // Everything here runs on the thread of the event loop, except `requestWake`.
 
-from "std" import Vec, String
+from "std" import Vec, Deque, Option
 from "../event" import WindowEvent, DeviceEvent, AppEvent, StartCause
 
 /// One callback of the application, as data.
@@ -41,8 +41,7 @@ class LoopState {
     exitRequested: bool
     /// In the order of creation, so the ids ascend.
     windows: Vec<WindowEntry>
-    queue: Vec<Message>
-    arena: Vec<String>
+    queue: Deque<Message>
     lastId: u64
 }
 
@@ -72,7 +71,6 @@ export fn stop() {
     local s = state()
     s.deliver = nil
     s.queue.clear()
-    s.arena.clear()
 }
 
 /// Ends the loop after the current iteration.
@@ -109,29 +107,24 @@ export fn enter() -> bool {
 export fn leave() {
     local s = state()
     local deliver = s.deliver
-    // A callback may queue more, so the length is read each time.
-    local next: usize = 0
-    while next < s.queue.length() {
-        local m = *s.queue.get(next)
-        next += 1
-        deliver(&m)
+    // A callback may queue more.
+    while !s.queue.isEmpty() {
+        switch s.queue.popFront() {
+            case Option.Some(m) { deliver(&m) }
+            case Option.None { }
+        }
     }
-    s.queue.clear()
     s.busy = false
 }
 
-/// Ends the iteration: frees its event text, and the next callback is preceded by `Start`.
-export fn endIteration() {
-    local s = state()
-    s.arena.clear()
-    s.startPending = true
-}
+/// Ends the iteration: the next callback is preceded by `Start`.
+export fn endIteration() { state().startPending = true }
 
 fn post(m: Message) {
     local s = state()
     if s.deliver == nil { return }
     if s.busy {
-        s.queue.push(m)
+        s.queue.pushBack(m)
         return
     }
     if !enter() { return }
@@ -150,14 +143,6 @@ export fn deviceEvent(device: u64, ev: DeviceEvent) { post(Message.Device(device
 
 /// Delivers an event that belongs to no window (a menu, the tray, a global shortcut).
 export fn appEvent(ev: AppEvent) { post(Message.App(ev)) }
-
-/// Copies `text` into storage that lives until the end of the loop iteration. Every `str` in an event MUST come from here or
-/// be a literal.
-export fn intern(text: str) -> str {
-    local s = state()
-    s.arena.push(String(text))
-    return s.arena.last().asStr()
-}
 
 // ---- windows ----------------------------------------------------------------------------------
 

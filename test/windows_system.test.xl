@@ -2,7 +2,7 @@
 // there is no sound. On other systems it has no test.
 
 #if os == "windows"
-from "std" import Option, assert
+from "std" import Option, String, assert
 from "../src/system/windows" import ShellExecuteInfoW, ReasonContext, isPlain, open, openPath, reveal, idleNanos,
     accentColor, preferredLanguage, activate, hide
 
@@ -12,14 +12,15 @@ from "../src/system/windows" import ShellExecuteInfoW, ReasonContext, isPlain, o
 }
 
 @test fn theShellGetsNoQuoteAndNoControlCharacter() {
-    assert!(isPlain("https://example.com/a?b=c%20d&e#f") && isPlain("C:\\Dökümanlar\\a b.txt"))
-    assert!(!isPlain("https://example.com/\" --flag") && !isPlain("a\0b") && !isPlain("a\nb"))
+    assert!(isPlain(&String("https://example.com/a?b=c%20d&e#f")) && isPlain(&String("C:\\Dökümanlar\\a b.txt")))
+    assert!(!isPlain(&String("https://example.com/\" --flag")))
+    assert!(!isPlain(&String("a\0b")) && !isPlain(&String("a\nb")))
     // These are refused before the shell sees them, so nothing opens.
-    assert!(!open("https://example.com/\"") && !openPath("a\0b") && !reveal("a\"b"))
+    assert!(!open(&String("https://example.com/\"")) && !openPath(&String("a\0b")) && !reveal(&String("a\"b")))
 }
 
 @test fn aPathThatDoesNotExistIsNotRevealed() {
-    assert!(!reveal("C:\\xl-window-no-such-folder\\no-such-file"))
+    assert!(!reveal(&String("C:\\xl-window-no-such-folder\\no-such-file")))
 }
 
 @test fn theIdleTimeIsNotNegative() {

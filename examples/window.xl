@@ -15,7 +15,7 @@ class App : ApplicationHandler {
 
     override fn resumed(self, el: *ActiveEventLoop) {
         local attrs = windowAttributes()
-        attrs.title = "xl-window: basic"
+        attrs.title = String("xl-window: basic")
         attrs.innerSize = Option.Some(logical(640.0, 400.0))
         switch el.createWindow(&attrs) {
             case Result.Ok(w) {
@@ -25,7 +25,7 @@ class App : ApplicationHandler {
                 w.requestRedraw()
             }
             case Result.Err(e) {
-                println("could not create the window: {}", e.message)
+                println("could not create the window: {}", &e.message)
                 el.exit()
             }
         }

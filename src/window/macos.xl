@@ -66,7 +66,7 @@ fn newRecord(attrs: *WindowAttributes, id: u64, scale: f64) -> *MacWindow {
         effect: nil,
         input: new InputState(id),
         closed: false,
-        title: String(attrs.title),
+        title: attrs.title.clone(),
         scale: scale,
         lastWidth: 0,
         lastHeight: 0,
@@ -142,10 +142,10 @@ fn effectiveTheme(w: *MacWindow) -> Theme {
 /// creation caused (a resize, a focus change) is not sent as an event.
 export fn create(attrs: *WindowAttributes, id: u64) -> Result<*void, OsError> {
     local r = registry()
-    if !r.running { return Result.Err(osError("the event loop is not running")) }
+    if !r.running { return Result.Err(osError(String("the event loop is not running"))) }
     registerClasses(r)
     if r.windowClass == nil || r.viewClass == nil || r.delegateClass == nil {
-        return Result.Err(osError("the window classes could not be registered"))
+        return Result.Err(osError(String("the window classes could not be registered")))
     }
     local scale = scaleForNew(attrs.position)
     local w = newRecord(attrs, id, scale)
@@ -155,7 +155,7 @@ export fn create(attrs: *WindowAttributes, id: u64) -> Result<*void, OsError> {
         styleMaskOf(w), BACKING_BUFFERED, false)
     if ns == nil {
         delete w
-        return Result.Err(osError("the window could not be created"))
+        return Result.Err(osError(String("the window could not be created")))
     }
     msgB(ns, sel("setReleasedWhenClosed:"), false)
     local view = msgRect(send(r.viewClass, "alloc"), sel("initWithFrame:"), rect)
@@ -168,10 +168,10 @@ export fn create(attrs: *WindowAttributes, id: u64) -> Result<*void, OsError> {
     msgU(view, sel("setAutoresizingMask:"), 18)
     msgP(ns, sel("setContentView:"), view)
     msgP(ns, sel("setDelegate:"), del)
-    local fileType = msgP(cls("NSArray"), sel("arrayWithObject:"), nsString("public.file-url"))
+    local fileType = msgP(cls("NSArray"), sel("arrayWithObject:"), nsString(&String("public.file-url")))
     msgP(view, sel("registerForDraggedTypes:"), fileType)
     addTrackingArea(view)
-    msgP(ns, sel("setTitle:"), nsString(attrs.title))
+    msgP(ns, sel("setTitle:"), nsString(&attrs.title))
     setMinInnerSize(w as *void, attrs.minInnerSize)
     setMaxInnerSize(w as *void, attrs.maxInnerSize)
     setTheme(w as *void, attrs.preferredTheme)
@@ -237,11 +237,11 @@ export fn rawHandle(native: *void) -> RawWindowHandle {
 
 // ---- title and frame ----------------------------------------------------------------------------
 
-export fn title(native: *void) -> str { return (native as *MacWindow).title.asStr() }
+export fn title(native: *void) -> String { return (native as *MacWindow).title.clone() }
 
-export fn setTitle(native: *void, title: str) {
+export fn setTitle(native: *void, title: *String) {
     local w = native as *MacWindow
-    w.title = String(title)
+    w.title = title.clone()
     msgP(w.ns, sel("setTitle:"), nsString(title))
 }
 
@@ -283,7 +283,7 @@ export fn setDocumentEdited(native: *void, edited: bool) -> bool {
     return true
 }
 
-export fn setRepresentedFile(native: *void, path: str) -> bool {
+export fn setRepresentedFile(native: *void, path: *String) -> bool {
     msgP((native as *MacWindow).ns, sel("setRepresentedFilename:"), nsString(path))
     return true
 }

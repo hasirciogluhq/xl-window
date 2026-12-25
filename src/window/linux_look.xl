@@ -22,11 +22,11 @@ const BLUE_8888 = 0xFF
 
 // ---- title and frame ------------------------------------------------------------------------------
 
-export fn title(native: *void) -> str { return (native as *XWin).title.asStr() }
+export fn title(native: *void) -> String { return (native as *XWin).title.clone() }
 
-export fn setTitle(native: *void, title: str) {
+export fn setTitle(native: *void, title: *String) {
     local x = native as *XWin
-    x.title = String(title)
+    x.title = title.clone()
     applyTitle(x)
 }
 
@@ -77,7 +77,7 @@ export fn setIcon(native: *void, icon: *Image) -> bool {
 
 export fn setDocumentEdited(native: *void, edited: bool) -> bool { return false }
 
-export fn setRepresentedFile(native: *void, path: str) -> bool { return false }
+export fn setRepresentedFile(native: *void, path: *String) -> bool { return false }
 
 export fn setTabbingMode(native: *void, mode: TabbingMode) -> bool { return false }
 

@@ -3,11 +3,11 @@
 // A `Menu` is plain data. Showing or installing one copies it into native items, so the `Menu` may be dropped afterwards. A
 // chosen item arrives as `AppEvent.MenuItem(id)`; later changes to installed items go by the same id.
 //
-//     local file = Menu("File")
-//     file.add(1, "Open…", "CmdOrCtrl+O")
+//     local file = Menu(String("File"))
+//     file.add(1, String("Open…"), &String("CmdOrCtrl+O"))
 //     file.separator()
 //     file.standard(StandardAction.CloseWindow)
-//     local bar = Menu("")
+//     local bar = Menu(String())
 //     bar.submenu(file)
 //     setAppMenu(&bar)
 
@@ -52,20 +52,20 @@ export class Menu {
     title: String
     entries: Vec<MenuEntry>
 
-    /// `title` is shown where the menu is a submenu; "" for a menu bar or a context menu.
-    fn init(self, title: str) {
-        self.title = String(title)
+    /// `title` is shown where the menu is a submenu; empty for a menu bar or a context menu.
+    fn init(self, title: String) {
+        self.title = title
         self.entries = Vec<MenuEntry>()
     }
 
-    /// Adds a command. `shortcut` is read by `parseAccelerator`, "" for none; a text it refuses gives no shortcut. Ids are the
+    /// Adds a command. `shortcut` is read by `parseAccelerator`, empty for none; a text it refuses gives no shortcut. Ids are the
     /// application's own; 0 is not allowed.
-    fn add(self, id: u32, title: str, shortcut: str) { self.command(id, title, parseAccelerator(shortcut), true, false) }
+    fn add(self, id: u32, title: String, shortcut: *String) { self.command(id, title, parseAccelerator(shortcut), true, false) }
 
     /// Adds a command with its whole state.
-    fn command(self, id: u32, title: str, shortcut: Option<Accelerator>, enabled: bool, checked: bool) {
+    fn command(self, id: u32, title: String, shortcut: Option<Accelerator>, enabled: bool, checked: bool) {
         self.entries.push(MenuEntry.Command(MenuCommand {
-            id: id, title: String(title), shortcut: shortcut, enabled: enabled, checked: checked
+            id: id, title: title, shortcut: shortcut, enabled: enabled, checked: checked
         }))
     }
 
@@ -94,4 +94,4 @@ export fn setMenuItemEnabled(id: u32, enabled: bool) -> bool { return backend.se
 
 export fn setMenuItemChecked(id: u32, checked: bool) -> bool { return backend.setItemChecked(id, checked) }
 
-export fn setMenuItemTitle(id: u32, title: str) -> bool { return backend.setItemTitle(id, title) }
+export fn setMenuItemTitle(id: u32, title: *String) -> bool { return backend.setItemTitle(id, title) }

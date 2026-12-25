@@ -1,11 +1,12 @@
 // Events the event loop delivers to the application handler.
 //
-// A `str` inside an event (key text, IME text, a dropped file path) is a view into storage the
-// event loop owns. It is valid during the callback that receives the event only; copy it into
-// a `String` to keep it.
+// A callback borrows its event: the texts in it (key text, IME text, a dropped file path) go with
+// the event when the callback returns. `clone()` a text to keep it.
 
+from "std" import String
 from "dpi" import PhysicalSize, PhysicalPosition, PhysicalPositionF64
 from "input/keyboard" import PhysicalKey, Key, KeyLocation, Modifiers
+from "platform/names" import memberName
 
 /// The light or dark appearance.
 export enum Theme: i32 { Light, Dark }
@@ -17,6 +18,7 @@ export struct DeviceId { id: u64 }
 export enum ElementState: i32 { Pressed, Released }
 
 /// A mouse button. `Other` carries the platform's button number.
+@memberName
 export enum MouseButton {
     Left
     Right
@@ -53,9 +55,9 @@ export struct Touch {
 export enum Ime {
     Enabled
     /// The text being composed and the cursor range in it in bytes, (-1, -1) when hidden.
-    Preedit(str, i64, i64)
+    Preedit(String, i64, i64)
     /// The finished text to insert.
-    Commit(str)
+    Commit(String)
     Disabled
 }
 
@@ -63,8 +65,8 @@ export enum Ime {
 export struct KeyEvent {
     physicalKey: PhysicalKey
     logicalKey: Key
-    /// The text the key inserts, "" when none. Never a control character: Enter, Tab and Backspace have only a name.
-    text: str
+    /// The text the key inserts, empty when none. Never a control character: Enter, Tab and Backspace have only a name.
+    text: String
     location: KeyLocation
     state: ElementState
     repeat: bool
@@ -83,6 +85,7 @@ export enum StartCause {
 }
 
 /// An event that belongs to one window.
+@memberName
 export enum WindowEvent {
     /// The inner (client area) size changed; in physical pixels.
     Resized(PhysicalSize)
@@ -94,9 +97,9 @@ export enum WindowEvent {
     /// The window was destroyed; its id will not be used again.
     Destroyed
     /// A file was dropped on the window; the payload is its path.
-    DroppedFile(str)
+    DroppedFile(String)
     /// A file is being dragged over the window.
-    HoveredFile(str)
+    HoveredFile(String)
     /// The drag left the window or was cancelled.
     HoveredFileCancelled
     /// The window gained (true) or lost (false) keyboard focus.
@@ -137,6 +140,7 @@ export enum WindowEvent {
 
 /// Raw input from a device, not tied to a window and not changed by acceleration or the
 /// cursor position.
+@memberName
 export enum DeviceEvent {
     Added
     Removed
@@ -152,6 +156,7 @@ export enum DeviceEvent {
 }
 
 /// An event that belongs to the application rather than to a window. The `u32` ids are those the application gave.
+@memberName
 export enum AppEvent {
     /// A menu item was chosen, in the menu bar, a context menu, the tray menu or the Dock menu: the item id.
     MenuItem(u32)
@@ -167,76 +172,19 @@ export enum AppEvent {
     /// The user opened the running application again (macOS: a click on the Dock icon); true when it has visible windows.
     Reopened(bool)
     /// The system asks the application to open a URL (a `file:` URL for a document).
-    OpenUrl(str)
+    OpenUrl(String)
     /// Monitors were added, removed or changed.
     MonitorsChanged
 }
 
 /// The name of an application event, for logs.
-export fn appEventName(ev: *AppEvent) -> str {
-    switch *ev {
-        case AppEvent.MenuItem { return "MenuItem" }
-        case AppEvent.TrayClicked { return "TrayClicked" }
-        case AppEvent.Shortcut { return "Shortcut" }
-        case AppEvent.NotificationClicked { return "NotificationClicked" }
-        case AppEvent.Activated { return "Activated" }
-        case AppEvent.Deactivated { return "Deactivated" }
-        case AppEvent.Reopened { return "Reopened" }
-        case AppEvent.OpenUrl { return "OpenUrl" }
-        case AppEvent.MonitorsChanged { return "MonitorsChanged" }
-    }
-}
+export fn appEventName(ev: *AppEvent) -> String { return nameOfAppEvent(ev) }
 
 /// The name of an event variant, for logs ("Resized", "KeyboardInput", ...).
-export fn windowEventName(ev: *WindowEvent) -> str {
-    switch *ev {
-        case WindowEvent.Resized { return "Resized" }
-        case WindowEvent.Moved { return "Moved" }
-        case WindowEvent.CloseRequested { return "CloseRequested" }
-        case WindowEvent.Destroyed { return "Destroyed" }
-        case WindowEvent.DroppedFile { return "DroppedFile" }
-        case WindowEvent.HoveredFile { return "HoveredFile" }
-        case WindowEvent.HoveredFileCancelled { return "HoveredFileCancelled" }
-        case WindowEvent.Focused { return "Focused" }
-        case WindowEvent.KeyboardInput { return "KeyboardInput" }
-        case WindowEvent.ModifiersChanged { return "ModifiersChanged" }
-        case WindowEvent.Ime { return "Ime" }
-        case WindowEvent.CursorMoved { return "CursorMoved" }
-        case WindowEvent.CursorEntered { return "CursorEntered" }
-        case WindowEvent.CursorLeft { return "CursorLeft" }
-        case WindowEvent.MouseWheel { return "MouseWheel" }
-        case WindowEvent.MouseInput { return "MouseInput" }
-        case WindowEvent.PinchGesture { return "PinchGesture" }
-        case WindowEvent.RotationGesture { return "RotationGesture" }
-        case WindowEvent.Touch { return "Touch" }
-        case WindowEvent.ScaleFactorChanged { return "ScaleFactorChanged" }
-        case WindowEvent.ThemeChanged { return "ThemeChanged" }
-        case WindowEvent.Occluded { return "Occluded" }
-        case WindowEvent.RedrawRequested { return "RedrawRequested" }
-    }
-}
+export fn windowEventName(ev: *WindowEvent) -> String { return nameOfWindowEvent(ev) }
 
 /// The name of a device event variant, for logs.
-export fn deviceEventName(ev: *DeviceEvent) -> str {
-    switch *ev {
-        case DeviceEvent.Added { return "Added" }
-        case DeviceEvent.Removed { return "Removed" }
-        case DeviceEvent.MouseMotion { return "MouseMotion" }
-        case DeviceEvent.MouseWheel { return "MouseWheel" }
-        case DeviceEvent.Motion { return "Motion" }
-        case DeviceEvent.Button { return "Button" }
-        case DeviceEvent.Key { return "Key" }
-    }
-}
+export fn deviceEventName(ev: *DeviceEvent) -> String { return nameOfDeviceEvent(ev) }
 
 /// The name of a mouse button ("Left", "Other").
-export fn mouseButtonName(b: MouseButton) -> str {
-    switch b {
-        case MouseButton.Left { return "Left" }
-        case MouseButton.Right { return "Right" }
-        case MouseButton.Middle { return "Middle" }
-        case MouseButton.Back { return "Back" }
-        case MouseButton.Forward { return "Forward" }
-        case MouseButton.Other { return "Other" }
-    }
-}
+export fn mouseButtonName(b: MouseButton) -> String { return nameOfMouseButton(&b) }

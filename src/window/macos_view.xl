@@ -3,11 +3,12 @@
 // Each finds its window through an instance variable (nil once the window is closed) and forwards to the input
 // module or to the window's state.
 
-from "../core" import requestRedraw, redrawNow, intern
+from "std" import String
+from "../core" import requestRedraw, redrawNow
 from "../event" import WindowEvent
 from "../input/macos" import keyEvent, flagsChanged, mouseButton, pointerMoved, pointerEntered, pointerExited,
     scroll, pinch, rotate
-from "../platform/macos/objc" import cls, sel, send, msgP, msgPP, msgU, msgRetU, msgRetB, msgRetRect, msgRectP, strOf
+from "../platform/macos/objc" import cls, sel, send, msgP, msgPP, msgU, msgRetU, msgRetB, msgRetRect, msgRectP, stringOf
 from "../cursor/macos" import enterView, leaveView, cursorObjectOf
 from "../theme/macos" import themeOfAppearance
 from "macos_record" import MacWindow, viewState
@@ -25,7 +26,7 @@ export fn viewKeyDown(obj: *void, cmd: *void, event: *void) {
     local w = viewState(obj)
     if w == nil { return }
     if !w.imeAllowed {
-        keyEvent(w.input, event, true, "", false)
+        keyEvent(w.input, event, true, &String(), false)
         return
     }
     local composingBefore = w.marked.length() > 0
@@ -38,13 +39,13 @@ export fn viewKeyDown(obj: *void, cmd: *void, event: *void) {
         w.hasKeyText = false
         return
     }
-    keyEvent(w.input, event, true, w.keyText.asStr(), w.hasKeyText)
+    keyEvent(w.input, event, true, &w.keyText, w.hasKeyText)
     w.hasKeyText = false
 }
 
 export fn viewKeyUp(obj: *void, cmd: *void, event: *void) {
     local w = viewState(obj)
-    if w != nil { keyEvent(w.input, event, false, "", false) }
+    if w != nil { keyEvent(w.input, event, false, &String(), false) }
 }
 
 export fn viewFlagsChanged(obj: *void, cmd: *void, event: *void) {
@@ -153,7 +154,7 @@ fn draggedFiles(w: *MacWindow, info: *void, dropped: bool) -> u64 {
     if urls == nil { return 0 }
     local n = msgRetU(urls, sel("count"))
     for i in 0..n {
-        local path = intern(strOf(send(msgU(urls, sel("objectAtIndex:"), i), "path")))
+        local path = stringOf(send(msgU(urls, sel("objectAtIndex:"), i), "path"))
         if dropped {
             w.input.emit(WindowEvent.DroppedFile(path))
         } else {

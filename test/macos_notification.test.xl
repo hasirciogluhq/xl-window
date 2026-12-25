@@ -2,12 +2,12 @@
 // `unsupported` before UserNotifications is loaded. Nothing is posted and no permission is asked.
 
 #if os == "macos"
-from "std" import assert, Option
+from "std" import assert, Option, String
 from "../src/notification" import Notification
 from "../src/notification/macos" import show, remove, idOf, idText
 
 @test fn withoutABundleNothingIsPosted() {
-    local n = Notification { id: 1, title: "Build", body: "Done", sound: false }
+    local n = Notification { id: 1, title: String("Build"), body: String("Done"), sound: false }
     switch show(&n) {
         case Option.Some(e) {
             assert!(e.isUnsupported())
@@ -20,14 +20,14 @@ from "../src/notification/macos" import show, remove, idOf, idText
 @test fn anIdentifierIsTheDecimalIdAndBack() {
     assert!(idText(0).equals("0"))
     assert!(idText(0xFFFFFFFF).equals("4294967295"))
-    assert!(idOf("42").unwrapOr(0) == 42)
-    assert!(idOf("4294967295").unwrapOr(0) == 0xFFFFFFFF)
+    assert!(idOf(&String("42")).unwrapOr(0) == 42)
+    assert!(idOf(&String("4294967295")).unwrapOr(0) == 0xFFFFFFFF)
 }
 
 @test fn aTextThatIsNoIdIsRefused() {
-    assert!(!idOf("").isSome())
-    assert!(!idOf("4294967296").isSome())
-    assert!(!idOf("12a").isSome())
-    assert!(!idOf("-1").isSome())
+    assert!(!idOf(&String()).isSome())
+    assert!(!idOf(&String("4294967296")).isSome())
+    assert!(!idOf(&String("12a")).isSome())
+    assert!(!idOf(&String("-1")).isSome())
 }
 #endif

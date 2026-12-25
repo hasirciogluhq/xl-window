@@ -4,7 +4,7 @@
 // The notifications are here too, because Windows shows a balloon only for an icon of the notification area: a visible
 // icon of the application, or one this file adds for as long as the balloon is there.
 
-from "std" import Vec, Option, Result
+from "std" import Vec, Option, Result, String
 from "../core" import appEvent
 from "../dpi" import PhysicalPosition, PhysicalSize
 from "../error" import OsError, osError
@@ -14,7 +14,7 @@ from "../menu" import Menu
 from "../menu/windows" import menuBuild, menuRelease, menuTrackAt
 from "../platform/windows/icon" import iconOf
 from "../platform/windows/messages" import WM_TRAY, messageWindow, setTrayHandler, setTaskbarHandler, atRelease
-from "../platform/windows/text" import utf8ToUtf16
+from "../platform/windows/wide" import copyWide
 import * from "../platform/windows/win32"
 from "index" import TrayRect
 
@@ -211,14 +211,14 @@ fn removeIcon(rec: *TrayRec) {
 
 /// Adds an icon; `id` comes back in its events. Windows shows the image as it is, `template` is for macOS.
 export fn create(id: u32, icon: *Image, template: bool) -> Result<*void, OsError> {
-    if !prepare() { return Result.Err(osError("the window of the services cannot be made")) }
+    if !prepare() { return Result.Err(osError(String("the window of the services cannot be made"))) }
     local handle = iconOf(icon, false, 0, 0)
-    if handle == nil { return Result.Err(osError("the icon cannot be made")) }
+    if handle == nil { return Result.Err(osError(String("the icon cannot be made"))) }
     local rec = newRec(id, newUid(), handle)
     if !addIcon(rec) {
         DestroyIcon(handle)
         delete rec
-        return Result.Err(osError("the notification area refused the icon"))
+        return Result.Err(osError(String("the notification area refused the icon")))
     }
     gIcons.push(rec)
     return Result.Ok(rec as *void)
@@ -230,10 +230,10 @@ export fn destroy(native: *void) {
     if rec != nil { removeIcon(rec) }
 }
 
-export fn setTooltip(native: *void, text: str) -> bool {
+export fn setTooltip(native: *void, text: *String) -> bool {
     local rec = recOf(native)
     if rec == nil { return false }
-    utf8ToUtf16(text.ptr, text.len, &rec.tip[0], TIP_UNITS)
+    copyWide(text, &rec.tip[0], TIP_UNITS)
     return update(rec)
 }
 
@@ -258,7 +258,7 @@ export fn setVisible(native: *void, visible: bool) -> bool {
 }
 
 /// Windows shows no text beside the icon.
-export fn setTitle(native: *void, title: str) -> bool { return false }
+export fn setTitle(native: *void, title: *String) -> bool { return false }
 
 /// Replaces the popup menu of an icon; nil removes it.
 export fn setMenu(native: *void, menu: *Menu) -> bool {
@@ -334,21 +334,25 @@ fn trayEvent(uid: u32, event: u32, anchor: u32) {
 // ---- notifications ------------------------------------------------------------------------------------------------
 
 /// Shows the notification `id` in a balloon. One icon has one balloon, so an earlier one of this icon goes first.
-export fn showBalloon(id: u32, title: str, body: str, sound: bool) -> Option<OsError> {
-    if title.len == 0 && body.len == 0 { return Option.Some(osError("the notification has no text")) }
+export fn showBalloon(id: u32, title: *String, body: *String, sound: bool) -> Option<OsError> {
+    if title.length() == 0 && body.length() == 0 {
+        return Option.Some(osError(String("the notification has no text")))
+    }
     local rec = balloonIcon()
-    if rec == nil { return Option.Some(osError("the notification area refused the icon of the notification")) }
+    if rec == nil {
+        return Option.Some(osError(String("the notification area refused the icon of the notification")))
+    }
     if rec.balloon.isSome() { clearBalloon(rec) }
     local data = dataOf(rec)
     data.uFlags = NIF_INFO
     data.dwInfoFlags = NIIF_INFO | (sound ? 0 : NIIF_NOSOUND)
+    copyWide(title, &data.szInfoTitle[0], TITLE_UNITS)
+    copyWide(body, &data.szInfo[0], INFO_UNITS)
     // An empty text would remove the balloon, so a notification with a title only gets a blank.
-    local text = body.len == 0 ? " " : body
-    utf8ToUtf16(title.ptr, title.len, &data.szInfoTitle[0], TITLE_UNITS)
-    utf8ToUtf16(text.ptr, text.len, &data.szInfo[0], INFO_UNITS)
+    if body.length() == 0 { data.szInfo[0] = b' ' as u16 }
     if Shell_NotifyIconW(NIM_MODIFY, &data) == 0 {
         if rec.uid == BALLOON_UID { removeIcon(rec) }
-        return Option.Some(osError("the notification area refused the notification"))
+        return Option.Some(osError(String("the notification area refused the notification")))
     }
     rec.balloon = Option.Some(id)
     return Option.None

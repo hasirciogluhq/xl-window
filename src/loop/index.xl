@@ -181,7 +181,7 @@ export class EventLoop {
     /// False when the platform could not start (no display, for example); `error` says why.
     fn isAvailable(self) -> bool { return self.failure.isNone() }
 
-    fn error(self) -> Option<OsError> { return self.failure }
+    fn error(self) -> Option<OsError> { return self.failure.map(|e| e.clone()) }
 
     fn setControlFlow(self, flow: ControlFlow) { self.active.get().flow = flow }
 

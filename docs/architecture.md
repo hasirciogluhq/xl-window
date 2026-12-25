@@ -10,7 +10,7 @@ as `backend.name(...)`.
 
 | Folder | What it does |
 | --- | --- |
-| `core` | the window registry, the event queue, event text; no OS calls |
+| `core` | the window registry and the event queue; no OS calls |
 | `loop` | `EventLoop`, `ActiveEventLoop`, `ApplicationHandler`; the backend waits for native events |
 | `window` | `Window` and its attributes |
 | `input` | `InputState`: every rule about keyboard, mouse and focus events; backends only read native events |
@@ -30,12 +30,17 @@ as `backend.name(...)`.
   tray and the Dock show a native menu that the menu backend builds).
 - `menu`, `tray`, `dock`, `dialog` do not import `window`: they take a `RawWindowHandle`.
 
+## Text
+
+- Text is a std `String`. A function that only reads it takes `*String`, one that keeps it takes `String`.
+- `str` is for quoted constants and for the border in `platform/<os>`. UTF-16, `char *`, handles and COM objects MUST NOT
+  leave a backend; `RawWindowHandle` and `RawDisplayHandle` are the exceptions.
+- An event owns its text. The handler gets the event lent.
+
 ## Core functions a backend calls
 
 - `windowEvent(id, ev)`, `deviceEvent(device, ev)`, `appEvent(ev)`: deliver an event. Safe inside a native callback at any
   time: while the handler runs, the event is queued.
-- `intern(text)`: copies event text into storage that lives until the end of the loop iteration. Every `str` in an event
-  MUST come from here or be a literal.
 - `requestRedraw(id)`: the platform asked for a repaint. `redrawNow(id)`: sends a pending redraw at once, for a platform
   that runs its own loop during a live resize.
 - `windowClosed(id)`: the platform destroyed the window without `Window.close`.

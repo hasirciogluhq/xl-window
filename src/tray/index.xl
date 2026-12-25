@@ -3,7 +3,7 @@
 // A click sends `AppEvent.TrayClicked`. With a menu, a click opens the menu instead, and its items send `AppEvent.MenuItem`.
 // For a window that drops down from the icon, place it below `rect()`.
 
-from "std" import Option, Result
+from "std" import Option, Result, String
 from "../dpi" import PhysicalPosition, PhysicalSize
 from "../error" import OsError
 from "../image" import Image
@@ -30,10 +30,10 @@ export class TrayIcon {
     /// `template`: macOS uses only the alpha channel and colors the image to fit the menu bar.
     fn setIcon(self, icon: *Image, template: bool) -> bool { return backend.setIcon(self.native, icon, template) }
 
-    /// Text beside the icon (macOS); "" for none.
-    fn setTitle(self, title: str) -> bool { return backend.setTitle(self.native, title) }
+    /// Text beside the icon (macOS); empty for none.
+    fn setTitle(self, title: *String) -> bool { return backend.setTitle(self.native, title) }
 
-    fn setTooltip(self, text: str) -> bool { return backend.setTooltip(self.native, text) }
+    fn setTooltip(self, text: *String) -> bool { return backend.setTooltip(self.native, text) }
 
     /// The menu a click opens; `nil` removes it, and clicks send events again.
     fn setMenu(self, menu: *Menu) -> bool { return backend.setMenu(self.native, menu) }

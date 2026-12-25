@@ -3,7 +3,7 @@
 //
 // Windows ignores a call for a window whose button the task bar has not made yet, and reports success for it.
 
-from "std" import Result
+from "std" import Result, String
 from "../handle" import RawWindowHandle
 from "../image" import Image
 from "../menu" import Menu
@@ -94,7 +94,7 @@ fn setValue(hwnd: *void, value: f64) -> bool {
 }
 
 /// The small image over the button of `window`; nil removes it. Screen readers read `description`.
-export fn setOverlay(window: RawWindowHandle, icon: *Image, description: str) -> bool {
+export fn setOverlay(window: RawWindowHandle, icon: *Image, description: *String) -> bool {
     local hwnd = hwndOf(window)
     local bar = taskbar()
     if hwnd == nil || bar == nil { return false }
@@ -109,7 +109,7 @@ export fn setOverlay(window: RawWindowHandle, icon: *Image, description: str) ->
 }
 
 /// The task bar shows no text on a button.
-export fn setBadge(text: str) -> bool { return false }
+export fn setBadge(text: *String) -> bool { return false }
 
 export fn setIcon(icon: *Image) -> bool { return false }
 
