@@ -2,14 +2,15 @@
 // the events, the modifiers, the held keys and the focus are rules of `InputState`; this file only translates.
 // Raw device input (the mouse motion of a locked cursor) is sent to the application without a window.
 
-from "../core" import deviceEvent, intern
+from "std" import String
+from "../core" import deviceEvent
 from "../dpi" import PhysicalPositionF64
 from "../event" import DeviceEvent, ElementState, MouseButton, MouseScrollDelta, TouchPhase
 from "keyboard" import Key, MOD_SHIFT, MOD_CONTROL, MOD_ALT, MOD_SUPER, MODKEY_LSHIFT, MODKEY_RSHIFT, MODKEY_LCONTROL,
     MODKEY_RCONTROL, MODKEY_LALT, MODKEY_RALT, MODKEY_LSUPER, MODKEY_RSUPER
 from "index" import InputState, logicalKeyOf
 from "keymap/macos" import macosKeyCodeToKey
-from "../platform/macos/objc" import send, sel, strOf, msgRetU, msgRetU16, msgRetI, msgRetD, msgRetF, msgRetB,
+from "../platform/macos/objc" import send, sel, stringOf, msgRetU, msgRetU16, msgRetI, msgRetD, msgRetF, msgRetB,
     msgRetPoint, msgPointPRetPoint
 
 // NSEventType values.
@@ -76,11 +77,11 @@ fn sidesOfFlags(flags: u64) -> u32 {
 
 /// True when `t` is text a key types: not empty, not a control character and not one of the private-use code
 /// points AppKit gives the function keys (U+F700..U+F8FF).
-fn isTypedText(t: str) -> bool {
-    if t.len == 0 { return false }
-    local c = t[0]
+fn isTypedText(t: *String) -> bool {
+    if t.length() == 0 { return false }
+    local c = t.at(0)
     if c < 0x20 || c == 0x7F { return false }
-    if t.len >= 3 && c == 0xEF && t[1] >= 0x9C && t[1] <= 0xA3 { return false }
+    if t.length() >= 3 && c == 0xEF && t.at(1) >= 0x9C && t.at(1) <= 0xA3 { return false }
     return true
 }
 
@@ -118,25 +119,24 @@ export fn modifiers(input: *InputState, event: *void) {
 /// A key went down (`pressed`) or up. `imeText` is the text the input method made of the key when `hasImeText`
 /// is true, which replaces the text the key types; a key that is still composing sends nothing and is not
 /// passed here.
-export fn keyEvent(input: *InputState, event: *void, pressed: bool, imeText: str, hasImeText: bool) {
+export fn keyEvent(input: *InputState, event: *void, pressed: bool, imeText: *String, hasImeText: bool) {
     modifiers(input, event)
     local code = msgRetU16(event, sel("keyCode"))
     local physical = macosKeyCodeToKey(code)
-    local typed = strOf(send(event, "characters"))
-    local text: str = ""
+    local plain = stringOf(send(event, "characters"))
+    local text = String()
     if hasImeText {
-        if isTypedText(imeText) { text = intern(imeText) }
-    } else if pressed && isTypedText(typed) {
-        text = intern(typed)
+        if isTypedText(imeText) { text = imeText.clone() }
+    } else if pressed && isTypedText(&plain) {
+        text = plain.clone()
     }
-    local plain = typed
-    if (msgRetU(event, sel("modifierFlags")) & (FLAG_CONTROL | FLAG_COMMAND)) != 0 || !isTypedText(plain) {
-        plain = strOf(send(event, "charactersIgnoringModifiers"))
+    if (msgRetU(event, sel("modifierFlags")) & (FLAG_CONTROL | FLAG_COMMAND)) != 0 || !isTypedText(&plain) {
+        plain = stringOf(send(event, "charactersIgnoringModifiers"))
     }
     local other = Key.Unidentified(code as u32)
-    if isTypedText(plain) {
-        other = Key.Character(intern(plain))
-    } else if plain.len == 0 && pressed {
+    if isTypedText(&plain) {
+        other = Key.Character(plain)
+    } else if plain.length() == 0 && pressed {
         other = Key.Dead(0)
     }
     input.key(physical, logicalKeyOf(physical, other), text, pressed)
@@ -164,10 +164,11 @@ export fn flagsChanged(input: *InputState, event: *void) {
     }
     if !known { return }
     local physical = macosKeyCodeToKey(code)
-    local logical = logicalKeyOf(physical, Key.Unidentified(code as u32))
-    input.key(physical, logical, "", down)
+    input.key(physical, logicalKeyOf(physical, Key.Unidentified(code as u32)), String(), down)
     // Caps Lock reports one flagsChanged per press: the release is sent at once.
-    if code as i32 == KEY_CAPS_LOCK { input.key(physical, logical, "", false) }
+    if code as i32 == KEY_CAPS_LOCK {
+        input.key(physical, logicalKeyOf(physical, Key.Unidentified(code as u32)), String(), false)
+    }
 }
 
 /// A mouse button went down or up. `which` is 0 for the left button, 1 for the right and 2 for the other buttons.

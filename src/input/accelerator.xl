@@ -1,6 +1,6 @@
 // Key combinations of menu items and global shortcuts: "CmdOrCtrl+Shift+K".
 
-from "std" import Option, split, String
+from "std" import Option, String
 from "keyboard" import KeyCode, KEY_CODE_COUNT, keyCodeName, usLayoutText, MOD_SHIFT, MOD_CONTROL, MOD_ALT, MOD_SUPER
 
 /// The modifier of the usual shortcuts of the platform: Command on macOS, Control elsewhere.
@@ -15,32 +15,23 @@ export struct Accelerator { modifiers: u32, key: KeyCode }
 
 export fn accelerator(modifiers: u32, key: KeyCode) -> Accelerator { return Accelerator { modifiers: modifiers, key: key } }
 
-fn equalsIgnoreCase(a: str, b: str) -> bool {
-    if a.len != b.len { return false }
-    for i in 0..a.len {
-        if lower(a[i]) != lower(b[i]) { return false }
-    }
-    return true
-}
-
-fn lower(c: u8) -> u8 { return c >= b'A' && c <= b'Z' ? c + 32 : c }
-
 /// The `MOD_*` bit of a modifier name, 0 for any other word.
-fn modifierNamed(word: str) -> u32 {
-    if equalsIgnoreCase(word, "CmdOrCtrl") || equalsIgnoreCase(word, "Primary") { return MOD_PRIMARY }
-    if equalsIgnoreCase(word, "Shift") { return MOD_SHIFT }
-    if equalsIgnoreCase(word, "Ctrl") || equalsIgnoreCase(word, "Control") { return MOD_CONTROL }
-    if equalsIgnoreCase(word, "Alt") || equalsIgnoreCase(word, "Option") { return MOD_ALT }
-    if equalsIgnoreCase(word, "Cmd") || equalsIgnoreCase(word, "Command") || equalsIgnoreCase(word, "Super") { return MOD_SUPER }
+fn modifierNamed(word: *String) -> u32 {
+    if word.equalsIgnoreCase("CmdOrCtrl") || word.equalsIgnoreCase("Primary") { return MOD_PRIMARY }
+    if word.equalsIgnoreCase("Shift") { return MOD_SHIFT }
+    if word.equalsIgnoreCase("Ctrl") || word.equalsIgnoreCase("Control") { return MOD_CONTROL }
+    if word.equalsIgnoreCase("Alt") || word.equalsIgnoreCase("Option") { return MOD_ALT }
+    if word.equalsIgnoreCase("Cmd") || word.equalsIgnoreCase("Command") || word.equalsIgnoreCase("Super") { return MOD_SUPER }
     return 0
 }
 
 /// The key named `word`: a `KeyCode` name ("F5", "ArrowLeft", "KeyK") or the character it types on a US layout ("K", ",").
-fn keyNamed(word: str) -> Option<KeyCode> {
-    if word.len == 0 { return Option.None }
+fn keyNamed(word: *String) -> Option<KeyCode> {
+    if word.length() == 0 { return Option.None }
+    local wanted = word.toLowerAscii()
     for i in 0..KEY_CODE_COUNT {
         local code = i as KeyCode
-        if equalsIgnoreCase(word, keyCodeName(code)) || equalsIgnoreCase(word, usLayoutText(code, false)) { return Option.Some(code) }
+        if wanted == usLayoutText(code, false) || wanted == keyCodeName(code).toLowerAscii() { return Option.Some(code) }
     }
     return Option.None
 }
@@ -48,19 +39,45 @@ fn keyNamed(word: str) -> Option<KeyCode> {
 /// Reads "CmdOrCtrl+Shift+K": modifier names and then one key, joined with `+`, in any case. The names are CmdOrCtrl (or
 /// Primary), Shift, Ctrl, Control, Alt, Option, Cmd, Command and Super. The plus key is "Equal". `None` when a word is unknown
 /// or the key is missing.
-export fn parseAccelerator(text: str) -> Option<Accelerator> {
-    local words = split(text, "+")
+export fn parseAccelerator(text: *String) -> Option<Accelerator> {
+    local words = text.split("+")
     local modifiers: u32 = 0
     for w, i in words {
         if i + 1 == words.length() {
-            switch keyNamed(w.asStr()) {
+            switch keyNamed(w) {
                 case Option.Some(key) { return Option.Some(accelerator(modifiers, key)) }
                 case Option.None { return Option.None }
             }
         }
-        local bit = modifierNamed(w.asStr())
+        local bit = modifierNamed(w)
         if bit == 0 { return Option.None }
         modifiers |= bit
     }
     return Option.None
 }
+
+// ---- tests ------------------------------------------------------------------------------------
+
+#if test
+from "std" import assert
+
+fn reads(text: str, modifiers: u32, key: KeyCode) -> bool {
+    switch parseAccelerator(&String(text)) {
+        case Option.Some(a) { return a.modifiers == modifiers && a.key == key }
+        case Option.None { return false }
+    }
+}
+
+@test fn acceleratorsAreRead() {
+    assert!(reads("CmdOrCtrl+Shift+K", MOD_PRIMARY | MOD_SHIFT, KeyCode.KeyK))
+    assert!(reads("ctrl+alt+f12", MOD_CONTROL | MOD_ALT, KeyCode.F12))
+    assert!(reads("Primary+,", MOD_PRIMARY, KeyCode.Comma))
+    assert!(reads("ArrowLeft", 0, KeyCode.ArrowLeft))
+}
+
+@test fn wrongAcceleratorsAreRefused() {
+    for text in ["", "Shift+", "Shift", "K+Shift", "Hyper2+K"] {
+        assert!(parseAccelerator(&String(*text)).isNone())
+    }
+}
+#endif

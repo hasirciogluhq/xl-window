@@ -298,3 +298,14 @@ fn rawDelta(raw: *u8) -> (f64, f64) {
     local dy = hasY ? values[hasX ? 1 : 0] : 0.0
     return (dx, dy)
 }
+
+// ---- tests ------------------------------------------------------------------------------------
+
+#if test
+from "std" import assert
+
+@test fn cursorGlyphs() {
+    assert!(cursorGlyph(CursorIcon.Default) == 68)
+    assert!(cursorGlyph(CursorIcon.Text) == 152)
+}
+#endif

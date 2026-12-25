@@ -1,0 +1,164 @@
+// Files dragged onto a Windows window: an IDropTarget that OLE calls while a drag is over the window. It sends
+// `HoveredFile` for each file when the drag enters, then `HoveredFileCancelled` or a `DroppedFile` for each file.
+//
+// OLE keeps references to the object, which may outlive the window. `FileDrops` takes the window out of it when the
+// window goes, and the last reference frees it. Everything runs on the thread of the event loop.
+
+from "std" import Vec, String
+from "../../event" import WindowEvent
+from "com" import comInit, comSlot, guid, S_OK
+from "state" import WinState
+from "wide" import fromWide, zeroUnits
+import * from "win32"
+
+const E_NOINTERFACE: i32 = -2147467262
+const E_POINTER: i32 = -2147467261
+const CF_HDROP: u16 = 15
+const DVASPECT_CONTENT: u32 = 1
+const TYMED_HGLOBAL: u32 = 1
+const DROPEFFECT_COPY: u32 = 1
+/// The slot of IDataObject.GetData (objidl.h).
+const SLOT_GET_DATA: usize = 3
+/// DragQueryFileW: asks for the number of files.
+const EVERY_FILE: u32 = 0xFFFFFFFF
+
+/// The COM object. Its first field is the vtable, as COM wants it.
+@repr(c)
+struct DropTarget {
+    methods: *usize
+    references: u32
+    /// Nil once the window is going away.
+    window: *WinState
+    /// The files of the drag were sent as `HoveredFile`.
+    hovering: bool
+}
+
+/// The methods of IDropTarget in the order of the interface (oleidl.h).
+global gMethods: [usize; 7]
+
+/// The registration of a window as a target for files; its end takes the window back from OLE.
+export class FileDrops {
+    hwnd: *void
+    target: *DropTarget
+
+    fn drop(self) {
+        if self.target == nil { return }
+        self.target.window = nil
+        RevokeDragDrop(self.hwnd)
+        dropRelease(self.target)
+    }
+}
+
+/// Lets the user drop files on the window. Nil when OLE refuses: in a thread that the application made a multithreaded
+/// apartment, or for a window that already has a target.
+export fn acceptFiles(st: *WinState) -> *FileDrops {
+    if !comInit() { return nil }
+    gMethods = [dropQuery as usize, dropAddRef as usize, dropRelease as usize, dragEnter as usize, dragOver as usize,
+        dragLeave as usize, dropFiles as usize]
+    local target = new DropTarget { methods: &gMethods[0], references: 1, window: st, hovering: false }
+    if RegisterDragDrop(st.hwnd, target as *void) != S_OK {
+        dropRelease(target)
+        return nil
+    }
+    return new FileDrops { hwnd: st.hwnd, target: target }
+}
+
+/// The paths of the files in `data`, an IDataObject; none for a drag of something else.
+fn draggedFiles(data: *void) -> Vec<String> {
+    local files = Vec<String>()
+    if data == nil { return files }
+    local format = FormatEtc {
+        format: CF_HDROP, device: nil, aspect: DVASPECT_CONTENT, index: -1, medium: TYMED_HGLOBAL
+    }
+    local stored = StorageMedium { medium: 0, handle: nil, owner: nil }
+    local getData = comSlot(data, SLOT_GET_DATA) as fn(c)(*void, *FormatEtc, *StorageMedium) -> i32
+    if getData(data, &format, &stored) != S_OK { return files }
+    defer ReleaseStgMedium(&stored)
+    for i in 0..DragQueryFileW(stored.handle, EVERY_FILE, nil, 0) {
+        // The length comes without the NUL that the copy gets.
+        local length = DragQueryFileW(stored.handle, i, nil, 0) as usize
+        local path = zeroUnits(length + 1)
+        DragQueryFileW(stored.handle, i, path.get(0), (length + 1) as u32)
+        files.push(fromWide(path.get(0), length))
+    }
+    return files
+}
+
+/// Leaves only the copy of what the source allows, or nothing.
+fn chooseEffect(effect: *u32, accepted: bool) {
+    if effect != nil { *effect = accepted ? *effect & DROPEFFECT_COPY : 0 }
+}
+
+/// Sends an event of the window. The callback may close the window, which ends `target.window`.
+fn emit(target: *DropTarget, ev: WindowEvent) {
+    if target.window != nil { target.window.input.emit(ev) }
+}
+
+// ---- IDropTarget ------------------------------------------------------------------------------
+
+export(c) fn dropQuery(target: *DropTarget, iid: *Guid, out: **void) -> i32 {
+    if out == nil { return E_POINTER }
+    local unknown = guid(0x00000000, 0x0000, 0x0000, 0xC000000000000046)
+    local dropTarget = guid(0x00000122, 0x0000, 0x0000, 0xC000000000000046)
+    if !sameGuid(iid, &unknown) && !sameGuid(iid, &dropTarget) {
+        *out = nil
+        return E_NOINTERFACE
+    }
+    dropAddRef(target)
+    *out = target as *void
+    return S_OK
+}
+
+fn sameGuid(a: *Guid, b: *Guid) -> bool {
+    if a.data1 != b.data1 || a.data2 != b.data2 || a.data3 != b.data3 { return false }
+    for i in 0..8 {
+        if a.data4[i] != b.data4[i] { return false }
+    }
+    return true
+}
+
+export(c) fn dropAddRef(target: *DropTarget) -> u32 {
+    target.references += 1
+    return target.references
+}
+
+export(c) fn dropRelease(target: *DropTarget) -> u32 {
+    target.references -= 1
+    local left = target.references
+    if left == 0 { delete target }
+    return left
+}
+
+// The position is a POINTL, which the Win64 convention passes as one integer.
+export(c) fn dragEnter(target: *DropTarget, data: *void, keys: u32, position: u64, effect: *u32) -> i32 {
+    dropAddRef(target)
+    defer dropRelease(target)
+    local files = draggedFiles(data)
+    target.hovering = !files.isEmpty()
+    for path in files { emit(target, WindowEvent.HoveredFile(path.clone())) }
+    chooseEffect(effect, target.hovering)
+    return S_OK
+}
+
+export(c) fn dragOver(target: *DropTarget, keys: u32, position: u64, effect: *u32) -> i32 {
+    chooseEffect(effect, target.hovering)
+    return S_OK
+}
+
+export(c) fn dragLeave(target: *DropTarget) -> i32 {
+    dropAddRef(target)
+    defer dropRelease(target)
+    if target.hovering { emit(target, WindowEvent.HoveredFileCancelled) }
+    target.hovering = false
+    return S_OK
+}
+
+export(c) fn dropFiles(target: *DropTarget, data: *void, keys: u32, position: u64, effect: *u32) -> i32 {
+    dropAddRef(target)
+    defer dropRelease(target)
+    local files = draggedFiles(data)
+    target.hovering = false
+    chooseEffect(effect, !files.isEmpty())
+    for path in files { emit(target, WindowEvent.DroppedFile(path.clone())) }
+    return S_OK
+}

@@ -3,15 +3,15 @@
 // A method that returns a `bool` and changes something gives false when the platform cannot do it. Every method of a closed
 // window does nothing and returns false or the empty value.
 
-from "std" import Option, Result
+from "std" import Option, Result, String
 import "../core" as core
 from "../cursor" import CursorIcon, CursorGrabMode
 from "../dpi" import Size, Position, PhysicalSize, PhysicalPosition, LogicalPosition
-from "../error" import OsError
+from "../error" import OsError, unsupported
 from "../event" import Theme
 from "../handle" import RawWindowHandle, RawDisplayHandle
 from "../image" import Image, Color
-from "../monitor" import MonitorInfo
+from "../monitor" import MonitorInfo, VideoMode
 #if os == "macos"
 import "macos" as backend
 import "../cursor/macos" as cursor
@@ -31,7 +31,7 @@ export struct WindowId { id: u64 }
 
 export fn ==(a: *WindowId, b: *WindowId) -> bool { return a.id == b.id }
 
-/// Fullscreen mode. The video mode never changes.
+/// Fullscreen mode. These keep the video mode; `Window.setExclusiveFullscreen` changes it.
 export enum Fullscreen: i32 {
     Windowed
     /// Covers the monitor the window is on, without a frame. On macOS the window gets its own space.
@@ -85,7 +85,7 @@ export const BUTTONS_ALL = 7
 
 /// Everything a window is created from. Start from `windowAttributes()` and change fields.
 export struct WindowAttributes {
-    title: str
+    title: String
     /// The client area size; `None` gives 800 x 600 logical.
     innerSize: Option<Size>
     minInnerSize: Option<Size>
@@ -112,7 +112,7 @@ export struct WindowAttributes {
 /// The default attributes: title "xl-window", 800 x 600 logical, resizable, decorated, visible, active, windowed.
 export fn windowAttributes() -> WindowAttributes {
     return WindowAttributes {
-        title: "xl-window",
+        title: String("xl-window"),
         innerSize: Option.None,
         minInnerSize: Option.None,
         maxInnerSize: Option.None,
@@ -193,10 +193,9 @@ export class Window {
 
     // ---- title and frame ----
 
-    /// The title; valid until the next `setTitle` or the end of the loop iteration.
-    fn title(self) -> str { return self.native == nil ? "" : backend.title(self.native) }
+    fn title(self) -> String { return self.native == nil ? String() : backend.title(self.native) }
 
-    fn setTitle(self, title: str) {
+    fn setTitle(self, title: *String) {
         if self.native != nil { backend.setTitle(self.native, title) }
     }
 
@@ -226,8 +225,8 @@ export class Window {
     /// Marks unsaved changes: a dot in the close button (macOS).
     fn setDocumentEdited(self, edited: bool) -> bool { return self.native != nil && backend.setDocumentEdited(self.native, edited) }
 
-    /// The file the window shows: its icon and path menu in the title bar (macOS); "" for none.
-    fn setRepresentedFile(self, path: str) -> bool { return self.native != nil && backend.setRepresentedFile(self.native, path) }
+    /// The file the window shows: its icon and path menu in the title bar (macOS); an empty path for none.
+    fn setRepresentedFile(self, path: *String) -> bool { return self.native != nil && backend.setRepresentedFile(self.native, path) }
 
     fn setTabbingMode(self, mode: TabbingMode) -> bool { return self.native != nil && backend.setTabbingMode(self.native, mode) }
 
@@ -346,6 +345,17 @@ export class Window {
 
     fn setFullscreen(self, mode: Fullscreen) {
         if self.native != nil { backend.setFullscreen(self.native, mode) }
+    }
+
+    /// Covers the monitor the window is on and changes the monitor to `mode`, one of its `videoModes` (Windows). The user's
+    /// mode comes back when the window leaves fullscreen or closes, and while another program is in front; the window is
+    /// minimized then. `fullscreen` says `Borderless`. On an error the window stays as it was.
+    fn setExclusiveFullscreen(self, mode: *VideoMode) -> Result<(), OsError> {
+#if os == "windows"
+        return backend.setExclusiveFullscreen(self.native, mode)
+#else
+        return Result.Err(unsupported(String("exclusive fullscreen is not supported on this platform")))
+#endif
     }
 
     fn fullscreen(self) -> Fullscreen { return self.native == nil ? Fullscreen.Windowed : backend.fullscreen(self.native) }

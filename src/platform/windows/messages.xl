@@ -5,7 +5,7 @@
 // says so with `atRelease`; the shutdown of the loop calls `releaseServices` once, and from then on every service
 // refuses to work.
 
-from "std" import Vec
+from "std" import String, Vec
 from "wide" import toWide
 from "../../handle" import RawWindowHandle
 import * from "win32"
@@ -16,10 +16,6 @@ export const WM_TRAY = 0x8010
 const WM_HOTKEY = 0x0312
 const WS_EX_TOOLWINDOW = 0x00000080
 const MSGFLT_ALLOW = 1
-
-@library("user32") declare fn RegisterWindowMessageW(name: *u16) -> u32
-@library("user32")
-declare fn ChangeWindowMessageFilterEx(hwnd: *void, msg: u32, action: u32, status: *void) -> i32
 
 /// The window of the services, nil until `messageWindow` made it.
 global gMessageWindow: *void = nil
@@ -88,7 +84,7 @@ export fn messageWindow() -> *void {
     if gMessageWindow != nil || gReleased { return gMessageWindow }
     local inst = GetModuleHandleW(nil)
     if gClassAtom == 0 {
-        local name = toWide("xl-window-services")
+        local name = toWide(&String("xl-window-services"))
         local wc = WndClassExW {
             cbSize: sizeOf(WndClassExW) as u32,
             style: 0,
@@ -111,7 +107,7 @@ export fn messageWindow() -> *void {
     local hwnd = CreateWindowExW(WS_EX_TOOLWINDOW, gClassAtom as usize as *u16, nil, WS_POPUP, 0, 0, 0, 0, nil, nil,
         inst, nil)
     if hwnd == nil { return nil }
-    local broadcast = toWide("TaskbarCreated")
+    local broadcast = toWide(&String("TaskbarCreated"))
     gTaskbarCreated = RegisterWindowMessageW(broadcast.get(0))
     // An elevated process gets the message of the Explorer, which is not elevated, only when it asks for it.
     if gTaskbarCreated != 0 { ChangeWindowMessageFilterEx(hwnd, gTaskbarCreated, MSGFLT_ALLOW, nil) }
@@ -153,3 +149,68 @@ export(c) fn serviceProc(hwnd: *void, msg: u32, wp: usize, lp: isize) -> isize {
     }
     return DefWindowProcW(hwnd, msg, wp, lp)
 }
+
+// ---- tests --------------------------------------------------------------------------------------------------------
+
+#if test
+// The last test ends the services of the process, so it stays last. The test program of a file that imports this one runs
+// these tests before its own, so that test opens the services again.
+from "std" import assert
+from "../../clipboard/windows" import readText, writeText
+from "../../dock" import Progress
+from "../../dock/windows" import setProgress, setOverlay
+from "../../input/accelerator" import accelerator
+from "../../input/keyboard" import KeyCode, MOD_CONTROL, MOD_ALT
+from "../../shortcut/windows" import registerKey, unregister
+from "../../system/windows" import keepAwake
+from "com" import comInit
+
+@library("user32") declare fn IsWindow(hwnd: *void) -> i32
+@library("user32") declare fn GetAncestor(hwnd: *void, flags: u32) -> *void
+@library("user32") declare fn GetDesktopWindow() -> *void
+
+const GA_PARENT: u32 = 1
+
+global gRestarts: i32 = 0
+/// The releases that ran, one decimal digit each.
+global gOrder: i32 = 0
+
+@test fn theWindowGetsBroadcastsAndStaysOnClose() {
+    local hwnd = messageWindow()
+    assert!(hwnd != nil && messageWindow() == hwnd)
+    // The parent of a message-only window is another one, and it would get no broadcast.
+    assert!(GetAncestor(hwnd, GA_PARENT) == GetDesktopWindow())
+    setTaskbarHandler(|| { gRestarts += 1 })
+    local name = toWide(&String("TaskbarCreated"))
+    SendMessageW(hwnd, RegisterWindowMessageW(name.get(0)), 0, 0)
+    assert!(gRestarts == 1)
+    SendMessageW(hwnd, WM_CLOSE, 0, 0)
+    assert!(IsWindow(hwnd) != 0)
+}
+
+// It is here and not in dock/windows.xl because it makes the task bar object that `releaseEndsEveryService` releases.
+@test fn theTaskBarTakesProgressAndOverlay() {
+    // The window has no button, so nothing is seen: the calls go through the vtable and report success.
+    local window = RawWindowHandle.Win32(messageWindow(), nil)
+    assert!(setProgress(window, Progress.Indeterminate) && setProgress(window, Progress.Failed(0.25)))
+    assert!(setOverlay(window, nil, &String()) && setProgress(window, Progress.None))
+}
+
+@test fn releaseEndsEveryService() {
+    defer gReleased = false
+    local hwnd = messageWindow()
+    local keys = accelerator(MOD_CONTROL | MOD_ALT, KeyCode.F22)
+    assert!(comInit() && registerKey(1, keys).isNone())
+    atRelease(|| { gOrder = gOrder * 10 + 1 })
+    atRelease(|| { gOrder = gOrder * 10 + 2 })
+    releaseServices()
+    // The newest goes first.
+    assert!(gOrder == 21 && servicesReleased())
+    assert!(IsWindow(hwnd) == 0 && messageWindow() == nil)
+    // Everything may still be called and does nothing.
+    releaseServices()
+    assert!(gOrder == 21 && !comInit() && !unregister(1) && registerKey(1, keys).isSome())
+    assert!(!writeText(&String("x")) && readText().isNone() && !keepAwake(true, &String("test")))
+    assert!(!setProgress(RawWindowHandle.Win32(hwnd, nil), Progress.Indeterminate))
+}
+#endif

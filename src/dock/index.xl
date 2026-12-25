@@ -2,6 +2,7 @@
 //
 // Every function returns false when the platform cannot do it. To bounce the icon use `Window.requestUserAttention`.
 
+from "std" import String
 from "../handle" import RawWindowHandle
 from "../image" import Image
 from "../menu" import Menu
@@ -29,11 +30,11 @@ export enum Progress {
 /// Replaces the Dock icon while the application runs (macOS); `nil` restores it.
 export fn setDockIcon(icon: *Image) -> bool { return backend.setIcon(icon) }
 
-/// A short text on the icon, for example a count; "" removes it (macOS).
-export fn setDockBadge(text: str) -> bool { return backend.setBadge(text) }
+/// A short text on the icon, for example a count; an empty one removes it (macOS).
+export fn setDockBadge(text: *String) -> bool { return backend.setBadge(text) }
 
 /// The small image over the task bar button (Windows); `nil` removes it.
-export fn setTaskbarOverlay(window: RawWindowHandle, icon: *Image, description: str) -> bool {
+export fn setTaskbarOverlay(window: RawWindowHandle, icon: *Image, description: *String) -> bool {
     return backend.setOverlay(window, icon, description)
 }
 

@@ -1,20 +1,21 @@
-// macOS end-to-end test: opens real windows, posts synthetic AppKit events to them, drives the window API and
+// macOS end-to-end test: makes real windows, posts synthetic AppKit events to them, drives the window API and
 // reads the native properties back from AppKit. A second window is closed inside its own event callback, and a
 // window the test leaves open is closed by the loop, so its object is deleted after `runApp`. Needs a
 // logged-in GUI session; it takes a few seconds.
 //
-//   xl run test/macos_events.xl
+//   XL_WINDOW_HEADLESS=1 xl run test/macos_events.xl
 //
+// Without the variable the windows come on the screen and take the focus, and the events go through the queue of AppKit.
 // Exit status 0 when every check passed.
 
-from "std" import println, Option, Result
+from "std" import println, Option, Result, String, Vec
 from "../src" import EventLoop, ActiveEventLoop, ApplicationHandler, Window, WindowId, WindowEvent,
     windowAttributes, logical, Key, NamedKey, PhysicalKey, KeyCode, ElementState, MouseButton, ControlFlow,
     RawWindowHandle, Position, LogicalPosition, CursorIcon, CursorGrabMode, Fullscreen, Theme, EventLoopProxy,
     Ime, TitlebarStyle, BackgroundMaterial, TabbingMode, WindowLevel, Color, PhysicalSize, imageFromRgba,
     BUTTON_CLOSE, BUTTONS_ALL
 from "../src/platform/macos/objc" import NSPoint, NSSize, cls, sel, send, msgRetI, msgRetU, msgRetB, msgRetD,
-    msgRetRect, msgPRetB, msgPB, msgU, nsString, strOf, objc_autoreleasePoolPush, objc_autoreleasePoolPop
+    msgRetRect, msgPRetB, msgP, msgPB, msgU, nsString, stringOf, objc_autoreleasePoolPush, objc_autoreleasePoolPop
 
 @library("objc") @mangle("objc_msgSend") declare fn msgKeyEvent(r: *void, s: *void, kind: u64, loc: NSPoint,
     flags: u64, ts: f64, wn: i64, ctx: *void, chars: *void, plain: *void, rep: bool, code: u16) -> *void
@@ -67,17 +68,17 @@ class Check : ApplicationHandler {
     gotLateDestroyed: bool
     proxy: EventLoopProxy
 
-    fn check(self, ok: bool, what: str) {
+    fn check(self, ok: bool, what: String) {
         if ok {
-            println("ok   {}", what)
+            println("ok   {}", &what)
         } else {
-            println("FAIL {}", what)
+            println("FAIL {}", &what)
             self.failures += 1
         }
     }
 
     /// Opens a window of 300 x 200 logical at `x`, `y`; nil when the window could not be created.
-    fn openWindow(self, el: *ActiveEventLoop, title: str, x: f64, y: f64, active: bool) -> *Window {
+    fn openWindow(self, el: *ActiveEventLoop, title: String, x: f64, y: f64, active: bool) -> *Window {
         local attrs = windowAttributes()
         attrs.title = title
         attrs.innerSize = Option.Some(logical(300.0, 200.0))
@@ -86,7 +87,7 @@ class Check : ApplicationHandler {
         switch el.createWindow(&attrs) {
             case Result.Ok(w) { return w }
             case Result.Err(e) {
-                println("FAIL createWindow {}: {}", title, e.message)
+                println("FAIL createWindow {}: {}", &attrs.title, &e.message)
                 self.failures += 1
                 return nil
             }
@@ -98,82 +99,93 @@ class Check : ApplicationHandler {
         local ns = self.ns
         local w = self.window
         w.setTitlebarStyle(TitlebarStyle.Hidden)
-        self.check(msgRetB(ns, sel("titlebarAppearsTransparent")) != 0, "Hidden titlebar is transparent")
-        self.check(msgRetI(ns, sel("titleVisibility")) == 1, "Hidden titlebar hides the title")
-        self.check((msgRetU(ns, sel("styleMask")) & 32768) != 0, "Hidden titlebar extends the content (full size)")
+        self.check(msgRetB(ns, sel("titlebarAppearsTransparent")) != 0, String("Hidden titlebar is transparent"))
+        self.check(msgRetI(ns, sel("titleVisibility")) == 1, String("Hidden titlebar hides the title"))
+        self.check((msgRetU(ns, sel("styleMask")) & 32768) != 0,
+            String("Hidden titlebar extends the content (full size)"))
         local close = msgU(ns, sel("standardWindowButton:"), 0)
-        self.check(close != nil && msgRetB(close, sel("isHidden")) != 0, "Hidden titlebar hides the close button")
+        self.check(close != nil && msgRetB(close, sel("isHidden")) != 0,
+            String("Hidden titlebar hides the close button"))
         w.setTitlebarStyle(TitlebarStyle.Standard)
-        self.check(msgRetI(ns, sel("titleVisibility")) == 0, "Standard titlebar shows the title")
-        self.check(w.setButtonsPosition(LogicalPosition { x: 12.0, y: 12.0 }), "setButtonsPosition")
-        self.check(w.setDocumentEdited(true) && msgRetB(ns, sel("isDocumentEdited")) != 0, "document edited")
-        self.check(w.setRepresentedFile("/private/tmp") && strOf(send(ns, "representedFilename")) == "/private/tmp",
-            "representedFilename")
-        self.check(w.setTabbingMode(TabbingMode.Disallowed) && msgRetU(ns, sel("tabbingMode")) == 2, "tabbing mode")
-        self.check(w.setOpacity(0.5) && msgRetD(ns, sel("alphaValue")) == 0.5, "opacity 0.5")
+        self.check(msgRetI(ns, sel("titleVisibility")) == 0, String("Standard titlebar shows the title"))
+        self.check(w.setButtonsPosition(LogicalPosition { x: 12.0, y: 12.0 }), String("setButtonsPosition"))
+        self.check(w.setDocumentEdited(true) && msgRetB(ns, sel("isDocumentEdited")) != 0, String("document edited"))
+        self.check(w.setRepresentedFile(&String("/private/tmp"))
+            && stringOf(send(ns, "representedFilename")).equals("/private/tmp"), String("representedFilename"))
+        self.check(w.setTabbingMode(TabbingMode.Disallowed) && msgRetU(ns, sel("tabbingMode")) == 2,
+            String("tabbing mode"))
+        self.check(w.setOpacity(0.5) && msgRetD(ns, sel("alphaValue")) == 0.5, String("opacity 0.5"))
         w.setOpacity(1.0)
         w.setTransparent(true)
-        self.check(msgRetB(ns, sel("isOpaque")) == 0, "transparent window is not opaque")
+        self.check(msgRetB(ns, sel("isOpaque")) == 0, String("transparent window is not opaque"))
         w.setTransparent(false)
-        self.check(msgRetB(ns, sel("isOpaque")) != 0, "opaque window again")
-        self.check(w.setBackgroundColor(Color { r: 255, g: 0, b: 0, a: 255 }), "setBackgroundColor")
-        self.check(w.setBackgroundMaterial(BackgroundMaterial.Sidebar), "setBackgroundMaterial")
+        self.check(msgRetB(ns, sel("isOpaque")) != 0, String("opaque window again"))
+        self.check(w.setBackgroundColor(Color { r: 255, g: 0, b: 0, a: 255 }), String("setBackgroundColor"))
+        self.check(w.setBackgroundMaterial(BackgroundMaterial.Sidebar), String("setBackgroundMaterial"))
         self.check(msgPRetB(send(ns, "contentView"), sel("isKindOfClass:"), cls("NSVisualEffectView")) != 0,
-            "material is the content view")
+            String("material is the content view"))
         switch w.rawWindowHandle() {
             case RawWindowHandle.AppKit(view, _) {
                 self.check(msgPRetB(view, sel("isKindOfClass:"), cls("XLView")) != 0,
-                    "raw handle stays the drawing view")
+                    String("raw handle stays the drawing view"))
             }
-            default { self.check(false, "raw handle stays the drawing view") }
+            default { self.check(false, String("raw handle stays the drawing view")) }
         }
         w.setBackgroundMaterial(BackgroundMaterial.None)
-        self.check(msgPRetB(send(ns, "contentView"), sel("isKindOfClass:"), cls("XLView")) != 0, "material removed")
-        self.check(w.setShadow(false) && msgRetB(ns, sel("hasShadow")) == 0, "shadow off")
-        self.check(w.setContentProtected(true) && msgRetU(ns, sel("sharingType")) == 0, "content protected")
-        self.check(w.setResizeIncrements(Option.Some(logical(10.0, 10.0))), "setResizeIncrements")
+        self.check(msgPRetB(send(ns, "contentView"), sel("isKindOfClass:"), cls("XLView")) != 0,
+            String("material removed"))
+        self.check(w.setShadow(false) && msgRetB(ns, sel("hasShadow")) == 0, String("shadow off"))
+        self.check(w.setContentProtected(true) && msgRetU(ns, sel("sharingType")) == 0, String("content protected"))
+        self.check(w.setResizeIncrements(Option.Some(logical(10.0, 10.0))), String("setResizeIncrements"))
         self.check(msgRetSize(ns, sel("contentResizeIncrements")).width == 10.0 * w.scaleFactor(),
-            "resize increments read back")
-        self.check(w.setAspectRatio(Option.Some(logical(4.0, 3.0))), "setAspectRatio")
+            String("resize increments read back"))
+        self.check(w.setAspectRatio(Option.Some(logical(4.0, 3.0))), String("setAspectRatio"))
         local ratio = msgRetSize(ns, sel("contentAspectRatio"))
-        self.check(ratio.width == 4.0 && ratio.height == 3.0, "aspect ratio read back")
-        self.check(w.setAspectRatio(Option.None), "aspect ratio cleared")
+        self.check(ratio.width == 4.0 && ratio.height == 3.0, String("aspect ratio read back"))
+        self.check(w.setAspectRatio(Option.None), String("aspect ratio cleared"))
         w.setMinInnerSize(Option.Some(logical(100.0, 100.0)))
-        self.check(msgRetSize(ns, sel("contentMinSize")).width == 100.0, "min inner size read back")
+        self.check(msgRetSize(ns, sel("contentMinSize")).width == 100.0, String("min inner size read back"))
         w.setMinInnerSize(Option.None)
         w.setMovable(false)
-        self.check(msgRetB(ns, sel("isMovable")) == 0, "setMovable(false)")
+        self.check(msgRetB(ns, sel("isMovable")) == 0, String("setMovable(false)"))
         w.setMovable(true)
         self.check(w.setVisibleOnAllWorkspaces(true) && (msgRetU(ns, sel("collectionBehavior")) & 1) != 0,
-            "all workspaces")
+            String("all workspaces"))
         w.setVisibleOnAllWorkspaces(false)
-        self.check((msgRetU(ns, sel("collectionBehavior")) & 1) == 0, "one workspace again")
-        self.check(w.setCursorHitTest(false) && msgRetB(ns, sel("ignoresMouseEvents")) != 0, "cursor hit test off")
+        self.check((msgRetU(ns, sel("collectionBehavior")) & 1) == 0, String("one workspace again"))
+        self.check(w.setCursorHitTest(false) && msgRetB(ns, sel("ignoresMouseEvents")) != 0,
+            String("cursor hit test off"))
         w.setCursorHitTest(true)
         w.setWindowLevel(WindowLevel.AlwaysOnTop)
-        self.check(msgRetI(ns, sel("level")) == 3, "always on top")
+        self.check(msgRetI(ns, sel("level")) == 3, String("always on top"))
         w.setWindowLevel(WindowLevel.Normal)
         w.setEnabledButtons(BUTTON_CLOSE)
-        self.check(w.enabledButtons() == BUTTON_CLOSE, "enabled buttons")
+        self.check(w.enabledButtons() == BUTTON_CLOSE, String("enabled buttons"))
         w.setEnabledButtons(BUTTONS_ALL)
         w.setTheme(Option.Some(Theme.Dark))
-        self.check(w.theme() == Theme.Dark, "setTheme Dark")
+        self.check(w.theme() == Theme.Dark, String("setTheme Dark"))
         w.setTheme(Option.None)
-        w.setTitle("xl-window e2e")
-        self.check(w.title() == "xl-window e2e", "title restored")
+        w.setTitle(&String("xl-window e2e"))
+        self.check(w.title().equals("xl-window e2e"), String("title restored"))
     }
 
-    fn post(self, event: *void) {
+    /// Puts the event in the queue of the application. In headless mode the window is not on the screen and AppKit finds no
+    /// window for the event, so the window gets it at once.
+    fn post(self, target: *void, event: *void) {
+        if msgRetB(target, sel("isVisible")) == 0 {
+            msgP(target, sel("sendEvent:"), event)
+            return
+        }
         msgPB(send(cls("NSApplication"), "sharedApplication"), sel("postEvent:atStart:"), event, false)
     }
 
-    fn postKey(self, target: *void, down: bool, code: u16, chars: str) {
+    fn postKey(self, target: *void, down: bool, code: u16, chars: *String) {
         local wn = msgRetI(target, sel("windowNumber"))
         local ch = nsString(chars)
         local e = msgKeyEvent(cls("NSEvent"),
             sel("keyEventWithType:location:modifierFlags:timestamp:windowNumber:context:characters:charactersIgnoringModifiers:isARepeat:keyCode:"),
             down ? 10 : 11, NSPoint { x: 0.0, y: 0.0 }, 0, 0.0, wn, nil, ch, ch, false, code)
-        self.post(e)
+        self.post(target, e)
     }
 
     fn postMouse(self, kind: u64, x: f64, y: f64) {
@@ -181,7 +193,19 @@ class Check : ApplicationHandler {
         local e = msgMouseEvent(cls("NSEvent"),
             sel("mouseEventWithType:location:modifierFlags:timestamp:windowNumber:context:eventNumber:clickCount:pressure:"),
             kind, NSPoint { x: x, y: y }, 0, 0.0, wn, nil, 0, 1, 1.0)
-        self.post(e)
+        if msgRetB(self.ns, sel("isVisible")) != 0 {
+            self.post(self.ns, e)
+            return
+        }
+        // A window that is not on the screen gives the mouse to no view.
+        local action = sel("mouseDown:")
+        switch kind {
+            case 2 { action = sel("mouseUp:") }
+            case 3 { action = sel("rightMouseDown:") }
+            case 4 { action = sel("rightMouseUp:") }
+            default { }
+        }
+        msgP(send(self.ns, "contentView"), action, e)
     }
 
     /// Fullscreen `Simple` covers the screen and hides the Dock and the menu bar; leaving it restores the frame.
@@ -195,45 +219,49 @@ class Check : ApplicationHandler {
         local frame = msgRetRect(screen, sel("frame"))
         local covered = self.window.outerSize()
         self.check(self.window.fullscreen() == Fullscreen.Simple && covered.width as f64 == frame.width * scale
-            && covered.height as f64 == frame.height * scale, "Simple fullscreen covers the screen")
-        self.check((msgRetU(app, sel("presentationOptions")) & 10) == 10, "Simple hides the Dock and the menu bar")
+            && covered.height as f64 == frame.height * scale, String("Simple fullscreen covers the screen"))
+        self.check((msgRetU(app, sel("presentationOptions")) & 10) == 10,
+            String("Simple hides the Dock and the menu bar"))
         self.window.setFullscreen(Fullscreen.Windowed)
         local after = self.window.outerSize()
         self.check(self.window.fullscreen() == Fullscreen.Windowed && after.width == before.width
-            && after.height == before.height, "leaving Simple restores the frame")
-        self.check(msgRetU(app, sel("presentationOptions")) == presentation, "leaving Simple restores the presentation")
+            && after.height == before.height, String("leaving Simple restores the frame"))
+        self.check(msgRetU(app, sel("presentationOptions")) == presentation,
+            String("leaving Simple restores the presentation"))
     }
 
     /// The cursor lock is set and released, and the image and icon calls answer as documented.
     fn cursorChecks(self) {
-        self.check(self.window.setCursorGrab(CursorGrabMode.Locked), "cursor lock")
-        self.check(!self.window.setCursorGrab(CursorGrabMode.Confined), "Confined is refused")
-        self.check(self.window.setCursorGrab(CursorGrabMode.None), "cursor lock released")
+        self.check(self.window.setCursorGrab(CursorGrabMode.Locked), String("cursor lock"))
+        self.check(!self.window.setCursorGrab(CursorGrabMode.Confined), String("Confined is refused"))
+        self.check(self.window.setCursorGrab(CursorGrabMode.None), String("cursor lock released"))
         self.window.setCursorVisible(false)
         self.window.setCursorVisible(true)
-        switch imageFromRgba(2, 2, "aaaaaaaaaaaaaaaa") {
+        local pixels = Vec<u8>()
+        for i in 0..16 { pixels.push(b'a') }
+        switch imageFromRgba(2, 2, pixels) {
             case Result.Ok(image) {
-                self.check(self.window.setCursorImage(&image, 0, 0), "setCursorImage")
-                self.check(!self.window.setIcon(&image), "setIcon is refused on macOS")
+                self.check(self.window.setCursorImage(&image, 0, 0), String("setCursorImage"))
+                self.check(!self.window.setIcon(&image), String("setIcon is refused on macOS"))
             }
-            case Result.Err(e) { self.check(false, "imageFromRgba") }
+            case Result.Err(e) { self.check(false, String("imageFromRgba")) }
         }
         self.window.setCursorIcon(CursorIcon.Default)
         switch self.window.currentMonitor() {
-            case Option.Some(m) { self.check(m.size.width > 0 && m.scaleFactor > 0.0, "currentMonitor") }
-            case Option.None { self.check(false, "currentMonitor") }
+            case Option.Some(m) { self.check(m.size.width > 0 && m.scaleFactor > 0.0, String("currentMonitor")) }
+            case Option.None { self.check(false, String("currentMonitor")) }
         }
     }
 
     override fn resumed(self, el: *ActiveEventLoop) {
         local attrs = windowAttributes()
-        attrs.title = "xl-window e2e"
+        attrs.title = String("xl-window e2e")
         attrs.innerSize = Option.Some(logical(400.0, 300.0))
         attrs.position = Option.Some(Position.Logical(LogicalPosition { x: 200.0, y: 200.0 }))
         switch el.createWindow(&attrs) {
             case Result.Ok(w) { self.window = w }
             case Result.Err(e) {
-                println("FAIL createWindow: {}", e.message)
+                println("FAIL createWindow: {}", &e.message)
                 self.failures += 1
                 el.exit()
                 return
@@ -241,17 +269,18 @@ class Check : ApplicationHandler {
         }
         self.mainId = self.window.id().id
         self.ns = nsOf(self.window)
-        self.check(self.ns != nil, "rawWindowHandle is AppKit")
+        self.check(self.ns != nil, String("rawWindowHandle is AppKit"))
         local s = self.window.innerSize()
         local scale = self.window.scaleFactor()
-        self.check(s.width as f64 == 400.0 * scale && s.height as f64 == 300.0 * scale, "innerSize is 400x300 logical")
-        self.check(self.window.title() == "xl-window e2e", "title")
-        self.window.setTitle("renamed")
-        self.check(self.window.title() == "renamed", "setTitle")
-        self.window.setTitle("xl-window e2e")
-        self.second = self.openWindow(el, "second", 700.0, 300.0, true)
-        self.late = self.openWindow(el, "late", 1000.0, 300.0, true)
-        self.quiet = self.openWindow(el, "quiet", 1300.0, 300.0, false)
+        self.check(s.width as f64 == 400.0 * scale && s.height as f64 == 300.0 * scale,
+            String("innerSize is 400x300 logical"))
+        self.check(self.window.title().equals("xl-window e2e"), String("title"))
+        self.window.setTitle(&String("renamed"))
+        self.check(self.window.title().equals("renamed"), String("setTitle"))
+        self.window.setTitle(&String("xl-window e2e"))
+        self.second = self.openWindow(el, String("second"), 700.0, 300.0, true)
+        self.late = self.openWindow(el, String("late"), 1000.0, 300.0, true)
+        self.quiet = self.openWindow(el, String("quiet"), 1300.0, 300.0, false)
         if self.second == nil || self.late == nil || self.quiet == nil {
             el.exit()
             return
@@ -259,10 +288,10 @@ class Check : ApplicationHandler {
         self.secondId = self.second.id().id
         self.lateId = self.late.id().id
         self.secondNs = nsOf(self.second)
-        self.check(!self.quiet.hasFocus(), "active:false window does not take the focus")
+        self.check(!self.quiet.hasFocus(), String("active:false window does not take the focus"))
         self.quiet.setVisible(false)
         self.quiet.setVisible(true)
-        self.check(!self.quiet.hasFocus(), "setVisible(true) of an inactive window takes no focus")
+        self.check(!self.quiet.hasFocus(), String("setVisible(true) of an inactive window takes no focus"))
         self.nativeChecks()
         self.proxy = el.createProxy()
         self.deadline = el.nowNanos() + 20000000000
@@ -287,10 +316,10 @@ class Check : ApplicationHandler {
                 self.waitSteps = 20
             }
             case 1 {
-                self.postKey(self.ns, true, 0, "a")
-                self.postKey(self.ns, false, 0, "a")
-                self.postKey(self.ns, true, 0x24, "\r")
-                self.postKey(self.ns, false, 0x24, "\r")
+                self.postKey(self.ns, true, 0, &String("a"))
+                self.postKey(self.ns, false, 0, &String("a"))
+                self.postKey(self.ns, true, 0x24, &String("\r"))
+                self.postKey(self.ns, false, 0x24, &String("\r"))
                 self.postMouse(1, 50.0, 50.0)
                 self.postMouse(2, 50.0, 50.0)
                 self.postMouse(3, 60.0, 60.0)
@@ -299,8 +328,8 @@ class Check : ApplicationHandler {
             }
             case 2 {
                 self.window.setImeAllowed(true)
-                self.postKey(self.ns, true, 0x0B, "b")
-                self.postKey(self.ns, false, 0x0B, "b")
+                self.postKey(self.ns, true, 0x0B, &String("b"))
+                self.postKey(self.ns, false, 0x0B, &String("b"))
                 self.waitSteps = 10
             }
             case 3 {
@@ -313,19 +342,20 @@ class Check : ApplicationHandler {
                 self.waitSteps = 10
             }
             case 4 {
-                self.check(self.gotKeyDown, "KeyboardInput pressed KeyA")
-                self.check(self.gotKeyUp, "KeyboardInput released KeyA")
-                self.check(self.gotText, "key text 'a'")
-                self.check(self.gotNamedEnter, "logical key Named(Enter)")
-                self.check(self.gotMouseDown && self.gotMouseUp, "MouseInput Left pressed and released")
-                self.check(self.gotRightDown, "MouseInput Right pressed")
+                self.check(self.gotKeyDown, String("KeyboardInput pressed KeyA"))
+                self.check(self.gotKeyUp, String("KeyboardInput released KeyA"))
+                self.check(self.gotText, String("key text 'a'"))
+                self.check(self.gotNamedEnter, String("logical key Named(Enter)"))
+                self.check(self.gotMouseDown && self.gotMouseUp, String("MouseInput Left pressed and released"))
+                self.check(self.gotRightDown, String("MouseInput Right pressed"))
                 local scale = self.window.scaleFactor()
-                self.check(self.gotResize && self.resized.width as f64 == 500.0 * scale, "Resized to 500x350 logical")
-                self.check(self.gotMoved, "Moved")
-                self.check(self.gotRedraw > 0, "RedrawRequested")
-                self.check(self.gotProxy, "proxyWakeUp")
-                self.check(self.gotImeEnabled, "Ime Enabled after setImeAllowed(true)")
-                self.check(self.gotImeText, "key text through the input method")
+                self.check(self.gotResize && self.resized.width as f64 == 500.0 * scale,
+                    String("Resized to 500x350 logical"))
+                self.check(self.gotMoved, String("Moved"))
+                self.check(self.gotRedraw > 0, String("RedrawRequested"))
+                self.check(self.gotProxy, String("proxyWakeUp"))
+                self.check(self.gotImeEnabled, String("Ime Enabled after setImeAllowed(true)"))
+                self.check(self.gotImeText, String("key text through the input method"))
                 self.simpleFullscreenChecks()
                 self.cursorChecks()
                 self.waitSteps = 2
@@ -336,21 +366,21 @@ class Check : ApplicationHandler {
                 self.waitSteps = 20
             }
             case 6 {
-                self.postKey(self.secondNs, true, 0x06, "z")
-                self.postKey(self.secondNs, false, 0x06, "z")
+                self.postKey(self.secondNs, true, 0x06, &String("z"))
+                self.postKey(self.secondNs, false, 0x06, &String("z"))
                 self.waitSteps = 10
             }
             case 7 {
-                self.check(self.gotSecondZ, "key reached the second window")
-                self.check(self.closedInCallback, "second window closed inside its own event callback")
-                self.check(!self.second.isOpen(), "second window is closed")
-                self.check(self.gotSecondDestroyed, "Destroyed of the second window")
+                self.check(self.gotSecondZ, String("key reached the second window"))
+                self.check(self.closedInCallback, String("second window closed inside its own event callback"))
+                self.check(!self.second.isOpen(), String("second window is closed"))
+                self.check(self.gotSecondDestroyed, String("Destroyed of the second window"))
                 self.window.close()
-                self.check(!self.window.isOpen(), "close")
+                self.check(!self.window.isOpen(), String("close"))
                 self.waitSteps = 2
             }
             case 8 {
-                self.check(self.gotDestroyed, "Destroyed")
+                self.check(self.gotDestroyed, String("Destroyed"))
                 el.exit()
             }
             default { }
@@ -383,7 +413,7 @@ class Check : ApplicationHandler {
     fn secondEvent(self, ev: *WindowEvent) {
         switch *ev {
             case WindowEvent.KeyboardInput(_, k, _) {
-                if k.text == "z" && k.state == ElementState.Pressed && self.second.isOpen() {
+                if k.text.equals("z") && k.state == ElementState.Pressed && self.second.isOpen() {
                     self.gotSecondZ = true
                     self.second.close()
                     self.closedInCallback = !self.second.isOpen()
@@ -401,8 +431,8 @@ class Check : ApplicationHandler {
                     case PhysicalKey.Code(c) {
                         if c == KeyCode.KeyA && k.state == ElementState.Pressed { self.gotKeyDown = true }
                         if c == KeyCode.KeyA && k.state == ElementState.Released { self.gotKeyUp = true }
-                        if c == KeyCode.KeyA && k.text == "a" { self.gotText = true }
-                        if c == KeyCode.KeyB && k.text == "b" { self.gotImeText = true }
+                        if c == KeyCode.KeyA && k.text.equals("a") { self.gotText = true }
+                        if c == KeyCode.KeyB && k.text.equals("b") { self.gotImeText = true }
                     }
                     default { }
                 }
@@ -453,8 +483,8 @@ class Check : ApplicationHandler {
     local app = new Check()
     el.runApp(app as *ApplicationHandler)
     // The loop closed the window the test left open: its object still answers, without a native window.
-    app.check(app.late != nil && !app.late.isOpen(), "the loop closed the window that was left open")
-    app.check(app.late != nil && app.late.innerSize().width == 0, "a closed window reports no size")
+    app.check(app.late != nil && !app.late.isOpen(), String("the loop closed the window that was left open"))
+    app.check(app.late != nil && app.late.innerSize().width == 0, String("a closed window reports no size"))
     local failures = app.failures
     if app.late != nil { delete app.late }
     if app.quiet != nil { delete app.quiet }

@@ -1,15 +1,14 @@
 // The X11 event loop backend: opens the connection, waits for the server or for `wakeUp`, and hands each X event to the
 // module that owns it. `pump` handles the events that are queued when it starts and never waits longer than it is told.
 
-from "std" import Option
-from "std/str" import fromC
+from "std" import Option, String
 import "../core" as core
 from "../error" import OsError, osError
 from "../event" import AppEvent
 from "../handle" import RawDisplayHandle
 from "../platform/linux/syscalls" import sysMonotonicNanos, sysEventFd, sysEventFdSignal, sysEventFdDrain,
     sysWaitReadable
-from "../platform/linux/text" import parseXftDpi
+from "../platform/linux/text" import parseXftDpi, textOfC
 from "../platform/linux/xlib" import XEventBuf, emptyEvent, XInitThreads, XOpenDisplay, XCloseDisplay, XDefaultScreen,
     XRootWindow, XDefaultVisual, XConnectionNumber, XSetErrorHandler, XPending, XNextEvent, XFilterEvent,
     XRefreshKeyboardMapping, XkbSetDetectableAutoRepeat, XResourceManagerString, XSetLocaleModifiers, XSupportsLocale,
@@ -43,13 +42,13 @@ export fn init() -> Option<OsError> {
     if xs() != nil { return Option.None }
     if __builtin_atomicLoad(&gWakeFd, MemoryOrder.acquire) < 0 {
         local fd = sysEventFd()
-        if fd < 0 { return Option.Some(osError("cannot create the wake descriptor")) }
+        if fd < 0 { return Option.Some(osError(String("cannot create the wake descriptor"))) }
         __builtin_atomicStore(&gWakeFd, fd, MemoryOrder.release)
     }
     // Before every other Xlib call: a renderer may use the connection from its own thread.
     XInitThreads()
     local d = XOpenDisplay(nil)
-    if d == nil { return Option.Some(osError("cannot open the X display")) }
+    if d == nil { return Option.Some(osError(String("cannot open the X display"))) }
     local s = new X11State()
     s.display = d
     s.screen = XDefaultScreen(d)
@@ -59,7 +58,7 @@ export fn init() -> Option<OsError> {
     XSetErrorHandler(recordXError)
     internAtoms(s)
     local database = XResourceManagerString(d)
-    local scale = database == nil ? 0.0 : parseXftDpi(fromC(database))
+    local scale = database == nil ? 0.0 : parseXftDpi(&textOfC(database))
     s.scale = scale > 0.0 ? scale : 1.0
     openInputMethod(s)
     // Auto-repeat then comes as presses only, so a release is always a release.

@@ -12,7 +12,7 @@ from "../error" import OsError, unsupported
 from "../event" import AppEvent
 from "../core" import appEvent
 from "index" import Notification
-from "../platform/macos/objc" import cls, sel, send, send1, msgPP, msgPPP, strOf, nsString, objc_autoreleasePoolPush,
+from "../platform/macos/objc" import cls, sel, send, send1, msgPP, msgPPP, stringOf, nsString, objc_autoreleasePoolPush,
     objc_autoreleasePoolPop, objc_registerClassPair
 from "../platform/macos/app" import newClass, addMethod
 from "../platform/macos/block" import BlockLiteral, BlockDescriptor, initGlobalBlock, callBlock, callBlockU64,
@@ -62,7 +62,7 @@ fn responseReceived(obj: *void, cmd: *void, center: *void, response: *void, hand
 
 /// Runs on the main thread: sends the click to the application.
 fn clicked(obj: *void, cmd: *void, identifier: *void) {
-    switch idOf(strOf(identifier)) {
+    switch idOf(&stringOf(identifier)) {
         case Option.Some(id) { appEvent(AppEvent.NotificationClicked(id)) }
         case Option.None { }
     }
@@ -92,11 +92,11 @@ export fn idText(id: u32) -> String {
 }
 
 /// The id of an identifier made by `idText`; `None` for any other text.
-export fn idOf(text: str) -> Option<u32> {
-    if text.len == 0 || text.len > 10 { return Option.None }
+export fn idOf(text: *String) -> Option<u32> {
+    if text.length() == 0 || text.length() > 10 { return Option.None }
     local id: u64 = 0
-    for i in 0..text.len {
-        local c = text[i]
+    for i in 0..text.length() {
+        local c = text.at(i)
         if c < b'0' || c > b'9' { return Option.None }
         id = id * 10 + (c - b'0') as u64
     }
@@ -109,13 +109,13 @@ export fn idOf(text: str) -> Option<u32> {
 /// The notification center, or the reason there is none.
 fn notificationCenter() -> Result<*void, OsError> {
     if send(send(cls("NSBundle"), "mainBundle"), "bundleIdentifier") == nil {
-        return Result.Err(unsupported("notifications need an application bundle with a bundle identifier"))
+        return Result.Err(unsupported(String("notifications need an application bundle with a bundle identifier")))
     }
     if !loadLibrary(USER_NOTIFICATIONS_FRAMEWORK) || cls("UNUserNotificationCenter") == nil {
-        return Result.Err(unsupported("UserNotifications is not available"))
+        return Result.Err(unsupported(String("UserNotifications is not available")))
     }
     local center = send(cls("UNUserNotificationCenter"), "currentNotificationCenter")
-    if center == nil { return Result.Err(unsupported("the notification center is not available")) }
+    if center == nil { return Result.Err(unsupported(String("the notification center is not available"))) }
     send1(center, "setDelegate:", delegateObject())
     return Result.Ok(center)
 }
@@ -132,12 +132,11 @@ fn deliver(center: *void, n: *Notification) {
     notificationMsgUP(center, sel("requestAuthorizationWithOptions:completionHandler:"), AUTHORIZATION_ALERT_SOUND,
         &gAuthBlock as *void)
     local content = newObject("UNMutableNotificationContent")
-    send1(content, "setTitle:", nsString(n.title))
-    send1(content, "setBody:", nsString(n.body))
+    send1(content, "setTitle:", nsString(&n.title))
+    send1(content, "setBody:", nsString(&n.body))
     if n.sound { send1(content, "setSound:", send(cls("UNNotificationSound"), "defaultSound")) }
-    local identifier = idText(n.id)
     local request = msgPPP(cls("UNNotificationRequest"), sel("requestWithIdentifier:content:trigger:"),
-        nsString(identifier.asStr()), content, nil)
+        nsString(&idText(n.id)), content, nil)
     msgPP(center, sel("addNotificationRequest:withCompletionHandler:"), request, nil)
 }
 
@@ -161,10 +160,43 @@ export fn remove(id: u32) -> bool {
     switch notificationCenter() {
         case Result.Err(e) { return false }
         case Result.Ok(center) {
-            local identifiers = send1(cls("NSArray"), "arrayWithObject:", nsString(idText(id).asStr()))
+            local identifiers = send1(cls("NSArray"), "arrayWithObject:", nsString(&idText(id)))
             send1(center, "removeDeliveredNotificationsWithIdentifiers:", identifiers)
             send1(center, "removePendingNotificationRequestsWithIdentifiers:", identifiers)
             return true
         }
     }
 }
+
+// ---- tests ----------------------------------------------------------------------------------------
+
+#if test
+// The test program has no bundle identifier, so every call answers `unsupported` before UserNotifications is loaded.
+// Nothing is posted and no permission is asked.
+from "std" import assert
+
+@test fn withoutABundleNothingIsPosted() {
+    local n = Notification { id: 1, title: String("Build"), body: String("Done"), sound: false }
+    switch show(&n) {
+        case Option.Some(e) {
+            assert!(e.isUnsupported())
+        }
+        case Option.None { assert!(false) }
+    }
+    assert!(!remove(1))
+}
+
+@test fn anIdentifierIsTheDecimalIdAndBack() {
+    assert!(idText(0).equals("0"))
+    assert!(idText(0xFFFFFFFF).equals("4294967295"))
+    assert!(idOf(&String("42")).unwrapOr(0) == 42)
+    assert!(idOf(&String("4294967295")).unwrapOr(0) == 0xFFFFFFFF)
+}
+
+@test fn aTextThatIsNoIdIsRefused() {
+    assert!(!idOf(&String()).isSome())
+    assert!(!idOf(&String("4294967296")).isSome())
+    assert!(!idOf(&String("12a")).isSome())
+    assert!(!idOf(&String("-1")).isSome())
+}
+#endif

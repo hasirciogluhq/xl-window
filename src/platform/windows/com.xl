@@ -8,15 +8,7 @@
 
 from "std" import Result
 from "messages" import atRelease, servicesReleased
-
-@library("ole32") declare fn CoInitializeEx(reserved: *void, coinit: u32) -> i32
-@library("ole32") declare fn CoUninitialize()
-@library("ole32") declare fn CoCreateInstance(clsid: *Guid, outer: *void, ctx: u32, iid: *Guid, obj: *void) -> i32
-@library("ole32") export declare fn CoTaskMemFree(p: *void)
-
-/// GUID (guiddef.h).
-@repr(c)
-export struct Guid { data1: u32, data2: u16, data3: u16, data4: [u8; 8] }
+from "win32" import Guid, OleInitialize, OleUninitialize, CoCreateInstance
 
 /// The GUID {a-b-c-hhhh-hhhhhhhhhhhh}, with the last two groups in `tail` as they are written.
 export fn guid(a: u32, b: u16, c: u16, tail: u64) -> Guid {
@@ -25,27 +17,25 @@ export fn guid(a: u32, b: u16, c: u16, tail: u64) -> Guid {
     return g
 }
 
-const COINIT_APARTMENTTHREADED: u32 = 2
-const COINIT_DISABLE_OLE1DDE: u32 = 4
 const CLSCTX_INPROC_SERVER: u32 = 1
 const SLOT_RELEASE: usize = 2
 
 export const S_OK: i32 = 0
 const S_FALSE: i32 = 1
-/// 0x80010106: the application made the thread an apartment of the other kind. COM works there too.
+/// 0x80010106: the application made the thread an apartment of the other kind. COM works there, drag and drop does not.
 const RPC_E_CHANGED_MODE: i32 = -2147417850
 /// 0x800401F0.
 const CO_E_NOTINITIALIZED: i32 = -2147221008
 
 global gComReady: bool = false
 
-/// Makes the thread an apartment (STA) on the first call; `releaseServices` ends it. False when COM cannot be used.
+/// Makes the thread an apartment (STA) with OLE on the first call; `releaseServices` ends it. False when COM cannot be used.
 export fn comInit() -> bool {
     if gComReady { return true }
     if servicesReleased() { return false }
-    local hr = CoInitializeEx(nil, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE)
+    local hr = OleInitialize(nil)
     if hr != S_OK && hr != S_FALSE && hr != RPC_E_CHANGED_MODE { return false }
-    // Only a call that succeeded is paired with CoUninitialize.
+    // Only a call that succeeded is paired with OleUninitialize.
     atRelease(hr == RPC_E_CHANGED_MODE ? forgetCom : endCom)
     gComReady = true
     return true
@@ -53,7 +43,7 @@ export fn comInit() -> bool {
 
 fn endCom() {
     gComReady = false
-    CoUninitialize()
+    OleUninitialize()
 }
 
 fn forgetCom() { gComReady = false }

@@ -89,3 +89,23 @@ fn copyBgra(image: *Image, dst: *u8) {
         dst[p + 3] = src[p + 3]
     }
 }
+
+// ---- tests --------------------------------------------------------------------------------------------------------
+
+#if test
+from "std" import assert
+
+@test fn maskNamesTheTransparentPixels() {
+    // Nine pixels in a row and two rows: a row takes two bytes. Transparent are (0, 0), (8, 0) and (1, 1).
+    local pixels = Vec<u8>()
+    for i in 0..18 as usize {
+        local alpha: u8 = i == 0 || i == 8 || i == 10 ? 0 : 255
+        for v in [1 as u8, 2, 3, alpha] { pixels.push(*v) }
+    }
+    local image = Image { width: 9, height: 2, pixels: pixels }
+    local mask = transparentMask(&image)
+    assert!(mask.length() == 4)
+    assert!(*mask.get(0) == 0x80 && *mask.get(1) == 0x80)
+    assert!(*mask.get(2) == 0x40 && *mask.get(3) == 0)
+}
+#endif

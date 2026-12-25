@@ -16,7 +16,7 @@ from "../input/accelerator" import Accelerator
 from "../input/keyboard" import KeyCode, usLayoutText, MOD_SHIFT, MOD_CONTROL, MOD_ALT, MOD_SUPER
 from "../platform/macos/app" import app, newClass, addMethod
 from "../platform/macos/objc" import cls, sel, send, msgP, msgPPP, msgI, msgU, msgB, msgRetI, msgRetB, msgRetD,
-    msgRetRect, NSPoint, strOf, nsString, objc_registerClassPair
+    msgRetRect, NSPoint, stringOf, nsString, objc_registerClassPair
 from "index" import Menu, MenuEntry, MenuCommand, StandardAction
 
 // NSEventModifierFlag bits, as NSEvent.h defines them.
@@ -139,7 +139,7 @@ export fn setItemChecked(id: u32, checked: bool) -> bool {
     return !items.isEmpty()
 }
 
-export fn setItemTitle(id: u32, title: str) -> bool {
+export fn setItemTitle(id: u32, title: *String) -> bool {
     local items = itemsWithId(id)
     for it in items { msgP(*it, sel("setTitle:"), nsString(title)) }
     return !items.isEmpty()
@@ -148,12 +148,12 @@ export fn setItemTitle(id: u32, title: str) -> bool {
 // ---- building ---------------------------------------------------------------------------------
 
 /// A new autoreleased NSMenu.
-fn newMenu(title: str) -> *void {
+fn newMenu(title: *String) -> *void {
     return send(msgP(send(cls("NSMenu"), "alloc"), sel("initWithTitle:"), nsString(title)), "autorelease")
 }
 
-/// A new autoreleased NSMenuItem. Its action is `action` (nil for none), its key equivalent `key` ("" for none).
-fn newItem(title: str, action: *void, key: str) -> *void {
+/// A new autoreleased NSMenuItem. Its action is `action` (nil for none), its key equivalent `key` (empty for none).
+fn newItem(title: *String, action: *void, key: *String) -> *void {
     local alloc = send(cls("NSMenuItem"), "alloc")
     local item = msgPPP(alloc, sel("initWithTitle:action:keyEquivalent:"), nsString(title), action, nsString(key))
     return send(item, "autorelease")
@@ -167,7 +167,7 @@ export fn buildMenu(menu: *Menu) -> *void { return buildTree(menu, nil) }
 
 /// `roles` is nil for a menu that is not a bar: its Services and Window submenus then belong to nobody.
 fn buildTree(menu: *Menu, roles: *Roles) -> *void {
-    local ns = newMenu(menu.title.asStr())
+    local ns = newMenu(&menu.title)
     fillMenu(ns, menu, roles)
     addInstalled(ns)
     return send(ns, "retain")
@@ -186,7 +186,7 @@ fn fillMenu(ns: *void, menu: *Menu, roles: *Roles) {
 
 fn addCommand(ns: *void, c: *MenuCommand) {
     if c.id == 0 { return }
-    local item = newItem(c.title.asStr(), sel("menuItemChosen:"), "")
+    local item = newItem(&c.title, sel("menuItemChosen:"), &String())
     switch c.shortcut {
         case Option.Some(a) { setShortcut(item, a) }
         case Option.None { }
@@ -199,12 +199,12 @@ fn addCommand(ns: *void, c: *MenuCommand) {
 }
 
 fn addSubmenu(ns: *void, child: *Menu, roles: *Roles) {
-    local sub = newMenu(child.title.asStr())
+    local sub = newMenu(&child.title)
     fillMenu(sub, child, roles)
     if roles != nil && (hasStandard(child, StandardAction.Minimize) || hasStandard(child, StandardAction.Zoom)) {
         roles.windows = sub
     }
-    local item = newItem(child.title.asStr(), nil, "")
+    local item = newItem(&child.title, nil, &String())
     msgP(item, sel("setSubmenu:"), sub)
     addItem(ns, item)
 }
@@ -223,10 +223,10 @@ fn hasStandard(menu: *Menu, action: StandardAction) -> bool {
 
 /// The name of the application, as the Dock and the menu bar show it.
 fn appName() -> String {
-    return String(strOf(send(send(cls("NSProcessInfo"), "processInfo"), "processName")))
+    return stringOf(send(send(cls("NSProcessInfo"), "processInfo"), "processName"))
 }
 
-fn standardItem(ns: *void, title: str, action: *u8, key: str, mask: u64) {
+fn standardItem(ns: *void, title: *String, action: *u8, key: *String, mask: u64) {
     local item = newItem(title, sel(action), key)
     if mask != 0 { msgU(item, sel("setKeyEquivalentModifierMask:"), mask) }
     addItem(ns, item)
@@ -237,48 +237,54 @@ fn addStandard(ns: *void, action: StandardAction, roles: *Roles) {
     local command: u64 = FLAG_COMMAND
     switch action {
         case StandardAction.About {
-            local name = appName()
-            standardItem(ns, format("About {}", &name).asStr(), "orderFrontStandardAboutPanel:", "", 0)
+            standardItem(ns, &format("About {}", &appName()), "orderFrontStandardAboutPanel:", &String(), 0)
         }
         case StandardAction.Services {
-            local sub = newMenu("Services")
-            local item = newItem("Services", nil, "")
+            local title = String("Services")
+            local sub = newMenu(&title)
+            local item = newItem(&title, nil, &String())
             msgP(item, sel("setSubmenu:"), sub)
             addItem(ns, item)
             if roles != nil { roles.services = sub }
         }
         case StandardAction.Hide {
-            local name = appName()
-            standardItem(ns, format("Hide {}", &name).asStr(), "hide:", "h", command)
+            standardItem(ns, &format("Hide {}", &appName()), "hide:", &String("h"), command)
         }
         case StandardAction.HideOthers {
-            standardItem(ns, "Hide Others", "hideOtherApplications:", "h", command | FLAG_OPTION)
+            standardItem(ns, &String("Hide Others"), "hideOtherApplications:", &String("h"), command | FLAG_OPTION)
         }
-        case StandardAction.ShowAll { standardItem(ns, "Show All", "unhideAllApplications:", "", 0) }
+        case StandardAction.ShowAll {
+            standardItem(ns, &String("Show All"), "unhideAllApplications:", &String(), 0)
+        }
         case StandardAction.Quit {
-            local name = appName()
-            standardItem(ns, format("Quit {}", &name).asStr(), "terminate:", "q", command)
+            standardItem(ns, &format("Quit {}", &appName()), "terminate:", &String("q"), command)
         }
-        case StandardAction.CloseWindow { standardItem(ns, "Close", "performClose:", "w", command) }
-        case StandardAction.Minimize { standardItem(ns, "Minimize", "performMiniaturize:", "m", command) }
-        case StandardAction.Zoom { standardItem(ns, "Zoom", "performZoom:", "", 0) }
+        case StandardAction.CloseWindow {
+            standardItem(ns, &String("Close"), "performClose:", &String("w"), command)
+        }
+        case StandardAction.Minimize {
+            standardItem(ns, &String("Minimize"), "performMiniaturize:", &String("m"), command)
+        }
+        case StandardAction.Zoom { standardItem(ns, &String("Zoom"), "performZoom:", &String(), 0) }
         case StandardAction.ToggleFullscreen {
-            standardItem(ns, "Toggle Full Screen", "toggleFullScreen:", "f", command | FLAG_CONTROL)
+            standardItem(ns, &String("Toggle Full Screen"), "toggleFullScreen:", &String("f"), command | FLAG_CONTROL)
         }
-        case StandardAction.BringAllToFront { standardItem(ns, "Bring All to Front", "arrangeInFront:", "", 0) }
-        case StandardAction.Undo { standardItem(ns, "Undo", "undo:", "z", command) }
-        case StandardAction.Redo { standardItem(ns, "Redo", "redo:", "z", command | FLAG_SHIFT) }
-        case StandardAction.Cut { standardItem(ns, "Cut", "cut:", "x", command) }
-        case StandardAction.Copy { standardItem(ns, "Copy", "copy:", "c", command) }
-        case StandardAction.Paste { standardItem(ns, "Paste", "paste:", "v", command) }
-        case StandardAction.SelectAll { standardItem(ns, "Select All", "selectAll:", "a", command) }
+        case StandardAction.BringAllToFront {
+            standardItem(ns, &String("Bring All to Front"), "arrangeInFront:", &String(), 0)
+        }
+        case StandardAction.Undo { standardItem(ns, &String("Undo"), "undo:", &String("z"), command) }
+        case StandardAction.Redo { standardItem(ns, &String("Redo"), "redo:", &String("z"), command | FLAG_SHIFT) }
+        case StandardAction.Cut { standardItem(ns, &String("Cut"), "cut:", &String("x"), command) }
+        case StandardAction.Copy { standardItem(ns, &String("Copy"), "copy:", &String("c"), command) }
+        case StandardAction.Paste { standardItem(ns, &String("Paste"), "paste:", &String("v"), command) }
+        case StandardAction.SelectAll { standardItem(ns, &String("Select All"), "selectAll:", &String("a"), command) }
     }
 }
 
 /// The application menu, Edit and Window of a program that gives no menu bar of its own.
 fn defaultMenu() -> Menu {
-    local bar = Menu("")
-    local appMenu = Menu("")
+    local bar = Menu(String())
+    local appMenu = Menu(String())
     appMenu.standard(StandardAction.About)
     appMenu.separator()
     appMenu.standard(StandardAction.Services)
@@ -290,7 +296,7 @@ fn defaultMenu() -> Menu {
     appMenu.standard(StandardAction.Quit)
     bar.submenu(appMenu)
 
-    local edit = Menu("Edit")
+    local edit = Menu(String("Edit"))
     edit.standard(StandardAction.Undo)
     edit.standard(StandardAction.Redo)
     edit.separator()
@@ -300,7 +306,7 @@ fn defaultMenu() -> Menu {
     edit.standard(StandardAction.SelectAll)
     bar.submenu(edit)
 
-    local window = Menu("Window")
+    local window = Menu(String("Window"))
     window.standard(StandardAction.Minimize)
     window.standard(StandardAction.Zoom)
     window.separator()
@@ -317,7 +323,7 @@ fn defaultMenu() -> Menu {
 fn setShortcut(item: *void, a: Accelerator) {
     local key = keyEquivalent(a.key)
     if key.length() == 0 { return }
-    msgP(item, sel("setKeyEquivalent:"), nsString(key.asStr()))
+    msgP(item, sel("setKeyEquivalent:"), nsString(&key))
     msgU(item, sel("setKeyEquivalentModifierMask:"), maskOf(a.modifiers))
 }
 
@@ -325,7 +331,7 @@ fn setShortcut(item: *void, a: Accelerator) {
 fn keyEquivalent(key: KeyCode) -> String {
     local cp = specialKeyCodepoint(key)
     if cp != 0 { return utf8Of(cp) }
-    return String(usLayoutText(key, false))
+    return usLayoutText(key, false)
 }
 
 /// The AppKit code of a key without a character on a US layout, 0 for the others. The values are those of NSText.h and
@@ -446,3 +452,166 @@ fn popUp(view: *void, win: *void, menu: *Menu, position: Position) -> bool {
     send(ns, "release")
     return true
 }
+
+// ---- tests ------------------------------------------------------------------------------------
+
+#if test
+// No menu is opened: the actions run through `performActionForItemAtIndex:`, and the events are recorded by a handler of
+// the loop core.
+from "std" import assert
+from "../event" import StartCause
+import "index" as api
+from "../platform/macos/app" import initApp
+from "../platform/macos/objc" import msgRetU, objc_autoreleasePoolPush, objc_autoreleasePoolPop
+
+global gMenuId: u32 = 0
+
+fn record(m: *core.Message) {
+    switch *m {
+        case core.Message.App(ev) {
+            switch ev {
+                case AppEvent.MenuItem(id) { gMenuId = id }
+                default { }
+            }
+        }
+        default { }
+    }
+}
+
+fn startCause() -> StartCause { return StartCause.Init }
+
+/// Starts the recording: the events of the menus arrive in `gMenuId`.
+fn startRecording() {
+    gMenuId = 0
+    core.start(record, startCause)
+}
+
+/// The item at `index` of `ns`.
+fn itemAt(ns: *void, index: i64) -> *void { return msgI(ns, sel("itemAtIndex:"), index) }
+
+/// The key equivalent of an item.
+fn keyOf(item: *void) -> String { return stringOf(send(item, "keyEquivalent")) }
+
+@test fn aCommandKeepsItsIdShortcutAndTitle() {
+    local pool = objc_autoreleasePoolPush()
+    defer objc_autoreleasePoolPop(pool)
+    initApp()
+    local file = Menu(String("File"))
+    file.add(7, String("Open"), &String("CmdOrCtrl+O"))
+    local ns = buildMenu(&file)
+    local item = itemAt(ns, 0)
+    assert!(msgRetI(item, sel("tag")) == 7)
+    assert!(keyOf(item).equals("o"))
+    // NSEventModifierFlagCommand
+    assert!(msgRetU(item, sel("keyEquivalentModifierMask")) == 1048576)
+    assert!(stringOf(send(item, "title")).equals("Open"))
+    unregisterMenu(ns)
+    send(ns, "release")
+}
+
+@test fn aPerformedCommandSendsItsId() {
+    local pool = objc_autoreleasePoolPush()
+    defer objc_autoreleasePoolPop(pool)
+    initApp()
+    startRecording()
+    local file = Menu(String("File"))
+    file.add(7, String("Open"), &String())
+    local ns = buildMenu(&file)
+    msgI(ns, sel("performActionForItemAtIndex:"), 0)
+    assert!(gMenuId == 7)
+    core.stop()
+    unregisterMenu(ns)
+    send(ns, "release")
+}
+
+@test fn aDisabledCommandStaysDisabledWhenTheMenuValidates() {
+    local pool = objc_autoreleasePoolPush()
+    defer objc_autoreleasePoolPop(pool)
+    initApp()
+    local file = Menu(String("File"))
+    file.add(8, String("Save"), &String())
+    local ns = buildMenu(&file)
+    assert!(api.setMenuItemEnabled(8, false))
+    // Autoenabling runs here; it must keep the state the command holds.
+    send(ns, "update")
+    assert!(msgRetB(itemAt(ns, 0), sel("isEnabled")) == 0)
+    assert!(api.setMenuItemEnabled(8, true))
+    send(ns, "update")
+    assert!(msgRetB(itemAt(ns, 0), sel("isEnabled")) != 0)
+    unregisterMenu(ns)
+    send(ns, "release")
+}
+
+@test fn aChangeReachesEveryInstalledItemWithTheId() {
+    local pool = objc_autoreleasePoolPush()
+    defer objc_autoreleasePoolPop(pool)
+    initApp()
+    local first = Menu(String("First"))
+    first.add(9, String("Save"), &String())
+    local second = Menu(String("Second"))
+    second.add(9, String("Save"), &String())
+    local nsFirst = buildMenu(&first)
+    local nsSecond = buildMenu(&second)
+    assert!(api.setMenuItemChecked(9, true))
+    assert!(msgRetI(itemAt(nsFirst, 0), sel("state")) == 1)
+    assert!(msgRetI(itemAt(nsSecond, 0), sel("state")) == 1)
+    assert!(api.setMenuItemTitle(9, &String("Keep")))
+    assert!(stringOf(send(itemAt(nsSecond, 0), "title")).equals("Keep"))
+    // A menu that is no longer installed is not reached.
+    unregisterMenu(nsSecond)
+    assert!(api.setMenuItemTitle(9, &String("Only first")))
+    assert!(stringOf(send(itemAt(nsSecond, 0), "title")).equals("Keep"))
+    unregisterMenu(nsFirst)
+    assert!(!api.setMenuItemTitle(9, &String("Gone")))
+    assert!(!api.setMenuItemEnabled(0, true))
+    send(nsFirst, "release")
+    send(nsSecond, "release")
+}
+
+@test fn aStandardItemHasItsSelectorAndNoTarget() {
+    local pool = objc_autoreleasePoolPush()
+    defer objc_autoreleasePoolPop(pool)
+    initApp()
+    local quit = Menu(String())
+    quit.standard(StandardAction.Quit)
+    local ns = buildMenu(&quit)
+    local item = itemAt(ns, 0)
+    assert!(send(item, "action") == sel("terminate:"))
+    assert!(send(item, "target") == nil)
+    assert!(keyOf(item).equals("q"))
+    unregisterMenu(ns)
+    send(ns, "release")
+}
+
+@test fn aFunctionKeyHasItsAppKitCode() {
+    local pool = objc_autoreleasePoolPush()
+    defer objc_autoreleasePoolPop(pool)
+    initApp()
+    local menu = Menu(String())
+    menu.add(3, String("Refresh"), &String("F5"))
+    local ns = buildMenu(&menu)
+    // F5 is 0xF708, as UTF-8.
+    local code: [u8; 3] = [0xEF, 0x9C, 0x88]
+    assert!(keyOf(itemAt(ns, 0)).equals(code[..]))
+    unregisterMenu(ns)
+    send(ns, "release")
+}
+
+@test fn theDefaultMenuBarHasTheStandardMenus() {
+    local pool = objc_autoreleasePoolPush()
+    defer objc_autoreleasePoolPop(pool)
+    initApp()
+    initApp()
+    assert!(app() != nil)
+    installDefaultMenu()
+    local bar = send(app(), "mainMenu")
+    assert!(msgRetI(bar, sel("numberOfItems")) == 3)
+    local appMenu = send(itemAt(bar, 0), "submenu")
+    local last = itemAt(appMenu, msgRetI(appMenu, sel("numberOfItems")) - 1)
+    assert!(send(last, "action") == sel("terminate:"))
+    assert!(send(app(), "windowsMenu") == send(itemAt(bar, 2), "submenu"))
+    // Not `api.setAppMenu`: with this file as the root, xlc binds the call inside it to `api.setAppMenu` itself, which
+    // then never returns.
+    assert!(setAppMenu(nil))
+}
+#endif

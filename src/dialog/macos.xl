@@ -5,12 +5,12 @@
 // not on screen, the dialog is application-modal (`runModal`). Building the native object and running it are separate
 // functions, so a test checks the configured object without showing anything.
 
-from "std" import Vec, String, Option, Result, split
+from "std" import Vec, String, Option, Result
 from "../error" import OsError, osError
 from "../handle" import RawWindowHandle
 from "index" import MessageDialog, MessageLevel, MessageButtons, MessageChoice, FileDialog, FileFilter
 from "../platform/macos/objc" import cls, sel, send, send1, msgP, msgPP, msgB, msgI, msgU, msgRetI, msgRetU, msgRetB,
-    msgNextEvent, strOf, nsString, objc_autoreleasePoolPush, objc_autoreleasePoolPop
+    msgNextEvent, stringOf,nsString, objc_autoreleasePoolPush, objc_autoreleasePoolPop
 from "../platform/macos/app" import app
 from "../platform/macos/block" import BlockLiteral, BlockDescriptor, initGlobalBlock, loadLibrary
 
@@ -55,7 +55,7 @@ fn ensureAnswerBlock() {
 /// Runs the nested event loop until the sheet answers. Other windows keep their events: they go to `sendEvent:`.
 fn waitForAnswer() {
     local ns = app()
-    local mode = nsString(RUN_LOOP_MODE)
+    local mode = nsString(&String(RUN_LOOP_MODE))
     local until = send(cls("NSDate"), "distantFuture")
     local next = sel("nextEventMatchingMask:untilDate:inMode:dequeue:")
     while !gAnswered {
@@ -127,12 +127,12 @@ export fn escapeIndex(buttons: MessageButtons) -> i64 {
     }
 }
 
-fn titleOf(choice: MessageChoice) -> str {
+fn titleOf(choice: MessageChoice) -> String {
     switch choice {
-        case MessageChoice.Ok { return "OK" }
-        case MessageChoice.Cancel { return "Cancel" }
-        case MessageChoice.Yes { return "Yes" }
-        case MessageChoice.No { return "No" }
+        case MessageChoice.Ok { return String("OK") }
+        case MessageChoice.Cancel { return String("Cancel") }
+        case MessageChoice.Yes { return String("Yes") }
+        case MessageChoice.No { return String("No") }
     }
 }
 
@@ -149,16 +149,16 @@ export fn buildMessage(dialog: *MessageDialog) -> *void {
     local alert = send(send(send(cls("NSAlert"), "alloc"), "init"), "autorelease")
     if alert == nil { return nil }
     msgI(alert, sel("setAlertStyle:"), styleOf(dialog.level))
-    if dialog.title.len == 0 {
-        send1(alert, "setMessageText:", nsString(dialog.text))
+    if dialog.title.length() == 0 {
+        send1(alert, "setMessageText:", nsString(&dialog.text))
     } else {
-        send1(alert, "setMessageText:", nsString(dialog.title))
-        send1(alert, "setInformativeText:", nsString(dialog.text))
+        send1(alert, "setMessageText:", nsString(&dialog.title))
+        send1(alert, "setInformativeText:", nsString(&dialog.text))
     }
     local escape = escapeIndex(dialog.buttons)
     for i in 0..buttonCount(dialog.buttons) {
-        local button = send1(alert, "addButtonWithTitle:", nsString(titleOf(choiceAt(dialog.buttons, i))))
-        if escape == i as i64 { send1(button, "setKeyEquivalent:", nsString(ESCAPE_KEY)) }
+        local button = send1(alert, "addButtonWithTitle:", nsString(&titleOf(choiceAt(dialog.buttons, i))))
+        if escape == i as i64 { send1(button, "setKeyEquivalent:", nsString(&String(ESCAPE_KEY))) }
     }
     return alert
 }
@@ -176,7 +176,7 @@ export fn showMessage(dialog: *MessageDialog) -> Result<MessageChoice, OsError> 
     local pool = objc_autoreleasePoolPush()
     defer objc_autoreleasePoolPop(pool)
     local alert = buildMessage(dialog)
-    if alert == nil { return Result.Err(osError("NSAlert is not available")) }
+    if alert == nil { return Result.Err(osError(String("NSAlert is not available"))) }
     return Result.Ok(runMessage(alert, appKitWindow(dialog.parent), dialog.buttons))
 }
 
@@ -190,8 +190,8 @@ export fn allowedTypes(filters: []FileFilter) -> *void {
     local list = msgU(cls("NSMutableArray"), sel("arrayWithCapacity:"), filters.len as u64)
     local count: usize = 0
     for f in filters {
-        for w in split(f.extensions, ",") {
-            local utType = send1(cls("UTType"), "typeWithFilenameExtension:", nsString(w.asStr()))
+        for w in f.extensions.split(",") {
+            local utType = send1(cls("UTType"), "typeWithFilenameExtension:", nsString(w))
             if utType != nil {
                 send1(list, "addObject:", utType)
                 count += 1
@@ -203,11 +203,11 @@ export fn allowedTypes(filters: []FileFilter) -> *void {
 
 /// Sets what the panel shows at the start: its title, folder and file types.
 fn configurePanel(panel: *void, dialog: *FileDialog) {
-    if dialog.title.len != 0 { send1(panel, "setTitle:", nsString(dialog.title)) }
-    if dialog.folder.len != 0 {
-        send1(panel, "setDirectoryURL:", send1(cls("NSURL"), "fileURLWithPath:", nsString(dialog.folder)))
+    if dialog.title.length() != 0 { send1(panel, "setTitle:", nsString(&dialog.title)) }
+    if dialog.folder.length() != 0 {
+        send1(panel, "setDirectoryURL:", send1(cls("NSURL"), "fileURLWithPath:", nsString(&dialog.folder)))
     }
-    local types = allowedTypes(dialog.filters)
+    local types = allowedTypes(dialog.filters.asSlice())
     if types != nil { send1(panel, "setAllowedContentTypes:", types) }
 }
 
@@ -225,16 +225,16 @@ export fn buildOpenPanel(dialog: *FileDialog, folders: bool, multiple: bool) -> 
 export fn buildSavePanel(dialog: *FileDialog) -> *void {
     local panel = send(cls("NSSavePanel"), "savePanel")
     configurePanel(panel, dialog)
-    if dialog.fileName.len != 0 { send1(panel, "setNameFieldStringValue:", nsString(dialog.fileName)) }
+    if dialog.fileName.length() != 0 { send1(panel, "setNameFieldStringValue:", nsString(&dialog.fileName)) }
     return panel
 }
 
 /// The path of an NSURL, copied.
 fn pathOf(url: *void) -> String {
-    return String(strOf(send(url, "path")))
+    return stringOf(send(url, "path"))
 }
 
-export fn openFiles(dialog: *FileDialog, multiple: bool) -> Result<Vec<String>, OsError> {
+export fn chooseFiles(dialog: *FileDialog, multiple: bool) -> Result<Vec<String>, OsError> {
     local pool = objc_autoreleasePoolPush()
     defer objc_autoreleasePoolPop(pool)
     local paths = Vec<String>()
@@ -271,3 +271,110 @@ export fn saveFile(dialog: *FileDialog) -> Result<Option<String>, OsError> {
     if url == nil { return Result.Ok(Option.None) }
     return Result.Ok(Option.Some(pathOf(url)))
 }
+
+// ---- tests --------------------------------------------------------------------------------------
+
+#if test
+// The alert and the panels are built and inspected, never run. Nothing is shown.
+from "std" import assert
+from "index" import fileDialog
+
+@test fn aWarningAlertHasItsTextsStyleAndButtons() {
+    local pool = objc_autoreleasePoolPush()
+    defer objc_autoreleasePoolPop(pool)
+    local dialog = MessageDialog {
+        parent: RawWindowHandle.Unavailable,
+        level: MessageLevel.Warning,
+        title: String("Save"),
+        text: String("Unsaved changes"),
+        buttons: MessageButtons.YesNoCancel,
+    }
+    local alert = buildMessage(&dialog)
+    assert!(alert != nil)
+    assert!(msgRetI(alert, sel("alertStyle")) == 0)
+    assert!(stringOf(send(alert, "messageText")).equals("Save"))
+    assert!(stringOf(send(alert, "informativeText")).equals("Unsaved changes"))
+    local buttons = send(alert, "buttons")
+    assert!(msgRetU(buttons, sel("count")) == 3)
+    assert!(stringOf(send(msgU(buttons, sel("objectAtIndex:"), 0), "title")).equals("Yes"))
+    local cancel = msgU(buttons, sel("objectAtIndex:"), 2)
+    assert!(stringOf(send(cancel, "title")).equals("Cancel"))
+    // Escape is bound to the button that answers Cancel.
+    assert!(stringOf(send(cancel, "keyEquivalent")).equals("\x1b"))
+}
+
+@test fn aTextWithoutTitleIsTheMessage() {
+    local pool = objc_autoreleasePoolPush()
+    defer objc_autoreleasePoolPop(pool)
+    local dialog = MessageDialog {
+        parent: RawWindowHandle.Unavailable,
+        level: MessageLevel.Error,
+        title: String(),
+        text: String("Disk full"),
+        buttons: MessageButtons.Ok,
+    }
+    local alert = buildMessage(&dialog)
+    assert!(msgRetI(alert, sel("alertStyle")) == 2)
+    assert!(stringOf(send(alert, "messageText")).equals("Disk full"))
+    assert!(msgRetU(send(alert, "buttons"), sel("count")) == 1)
+}
+
+@test fn theButtonsAnswerInTheOrderOfAdding() {
+    assert!(buttonCount(MessageButtons.Ok) == 1)
+    assert!(buttonCount(MessageButtons.YesNoCancel) == 3)
+    assert!(choiceAt(MessageButtons.OkCancel, 0) == MessageChoice.Ok)
+    assert!(choiceAt(MessageButtons.OkCancel, 1) == MessageChoice.Cancel)
+    assert!(choiceAt(MessageButtons.YesNo, 1) == MessageChoice.No)
+    assert!(choiceAt(MessageButtons.YesNoCancel, 2) == MessageChoice.Cancel)
+    // Only Ok and OkCancel have Escape bound; YesNo has no cancel button.
+    assert!(escapeIndex(MessageButtons.Ok) == 0)
+    assert!(escapeIndex(MessageButtons.OkCancel) == 1)
+    assert!(escapeIndex(MessageButtons.YesNo) == -1)
+}
+
+@test fn onlyAnAppKitWindowIsAParent() {
+    assert!(appKitWindow(RawWindowHandle.Unavailable) == nil)
+    assert!(appKitWindow(RawWindowHandle.AppKit(nil, nil)) == nil)
+}
+
+@test fn anOpenPanelChoosesFilesOrFolders() {
+    local pool = objc_autoreleasePoolPush()
+    defer objc_autoreleasePoolPop(pool)
+    local dialog = fileDialog()
+    dialog.title = String("Pick")
+    local files = buildOpenPanel(&dialog, false, true)
+    assert!(msgRetB(files, sel("canChooseFiles")) != 0)
+    assert!(msgRetB(files, sel("canChooseDirectories")) == 0)
+    assert!(msgRetB(files, sel("allowsMultipleSelection")) != 0)
+    assert!(stringOf(send(files, "title")).equals("Pick"))
+    local folders = buildOpenPanel(&dialog, true, false)
+    assert!(msgRetB(folders, sel("canChooseFiles")) == 0)
+    assert!(msgRetB(folders, sel("canChooseDirectories")) != 0)
+    assert!(msgRetB(folders, sel("allowsMultipleSelection")) == 0)
+}
+
+@test fn aSavePanelProposesFolderAndName() {
+    local pool = objc_autoreleasePoolPush()
+    defer objc_autoreleasePoolPop(pool)
+    local dialog = fileDialog()
+    dialog.folder = String("/usr/bin")
+    dialog.fileName = String("notes.txt")
+    local panel = buildSavePanel(&dialog)
+    assert!(stringOf(send(panel, "nameFieldStringValue")).equals("notes.txt"))
+    assert!(stringOf(send(send(panel, "directoryURL"), "path")).equals("/usr/bin"))
+}
+
+@test fn filtersBecomeContentTypes() {
+    local pool = objc_autoreleasePoolPush()
+    defer objc_autoreleasePoolPop(pool)
+    local empty = fileDialog()
+    assert!(allowedTypes(empty.filters.asSlice()) == nil)
+    local filters: [FileFilter; 2] = [
+        FileFilter { name: String("Images"), extensions: String("png,jpg") },
+        FileFilter { name: String("Text"), extensions: String("txt") },
+    ]
+    local types = allowedTypes(filters[..])
+    assert!(types != nil)
+    assert!(msgRetU(types, sel("count")) == 3)
+}
+#endif

@@ -12,14 +12,14 @@ import "linux" as backend
 
 /// Opens a URL with the program the user chose for it. Only `http:`, `https:` and `mailto:` are passed on: any other scheme can
 /// start a program, so the caller has to decide on it with `openPath`.
-export fn openUrl(url: str) -> bool { return isWebUrl(url) && backend.open(url) }
+export fn openUrl(url: *String) -> bool { return isWebUrl(url) && backend.open(url) }
 
 /// Opens a file or a folder with the program the user chose for it. An executable is started, so do not pass a path from an
 /// untrusted source.
-export fn openPath(path: str) -> bool { return path.len != 0 && backend.openPath(path) }
+export fn openPath(path: *String) -> bool { return path.length() != 0 && backend.openPath(path) }
 
 /// Shows a file selected in the file manager.
-export fn revealPath(path: str) -> bool { return path.len != 0 && backend.reveal(path) }
+export fn revealPath(path: *String) -> bool { return path.length() != 0 && backend.reveal(path) }
 
 /// Plays the alert sound.
 export fn beep() { backend.beep() }
@@ -34,7 +34,7 @@ export fn preferredLanguage() -> Option<String> { return backend.preferredLangua
 export fn idleNanos() -> Option<i64> { return backend.idleNanos() }
 
 /// True keeps the display awake until it is called with false or the program ends. `reason` is shown by system tools.
-export fn keepAwake(awake: bool, reason: str) -> bool { return backend.keepAwake(awake, reason) }
+export fn keepAwake(awake: bool, reason: *String) -> bool { return backend.keepAwake(awake, reason) }
 
 /// Brings the application to the front.
 export fn activateApp() -> bool { return backend.activate() }
@@ -42,17 +42,11 @@ export fn activateApp() -> bool { return backend.activate() }
 /// Hides every window of the application (macOS); `activateApp` shows them again.
 export fn hideApp() -> bool { return backend.hide() }
 
-/// True when `url` starts with a scheme that opens a page or a mail, in any case.
-fn isWebUrl(url: str) -> bool {
-    return hasScheme(url, "http:") || hasScheme(url, "https:") || hasScheme(url, "mailto:")
-}
-
-fn hasScheme(url: str, scheme: str) -> bool {
-    if url.len <= scheme.len { return false }
-    for i in 0..scheme.len {
-        local c = url[i]
-        local small = c >= b'A' && c <= b'Z' ? c + 32 : c
-        if small != scheme[i] { return false }
+/// True when `url` is more than a scheme, in any case, that opens a page or a mail.
+fn isWebUrl(url: *String) -> bool {
+    local small = url.toLowerAscii()
+    for scheme in ["http:", "https:", "mailto:"] {
+        if small.startsWith(*scheme) { return small.length() > scheme.len }
     }
-    return true
+    return false
 }

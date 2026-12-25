@@ -2,20 +2,14 @@
 
 from "std" import Option
 from "../event" import Theme
-from "../platform/macos/objc" import send, sel, strOf, msgPRetB
+from "../platform/macos/objc" import send, sel, stringOf, msgPRetB
 from "../platform/macos/app" import app
 
 /// The theme of an NSAppearance: dark when its name says Dark (NSAppearanceNameDarkAqua,
 /// NSAppearanceNameVibrantDark, ...).
 export fn themeOfAppearance(appearance: *void) -> Theme {
     if appearance == nil { return Theme.Light }
-    local name = strOf(send(appearance, "name"))
-    for i in 0..name.len {
-        if i + 4 <= name.len && name[i] == b'D' && name[i + 1] == b'a' && name[i + 2] == b'r' && name[i + 3] == b'k' {
-            return Theme.Dark
-        }
-    }
-    return Theme.Light
+    return stringOf(send(appearance, "name")).contains("Dark") ? Theme.Dark : Theme.Light
 }
 
 /// The system theme, `None` before the application exists. Systems without an effective appearance (before

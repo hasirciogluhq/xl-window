@@ -161,11 +161,11 @@ export class XWin {
     invisCursor: u64
     imeAllowed: bool
 
-    fn init(self, id: u64, title: str) {
+    fn init(self, id: u64, title: String) {
         self.id = id
         self.input = new InputState(id)
         self.open = true
-        self.title = String(title)
+        self.title = title
         self.movable = true
         self.cursorVisible = true
     }

@@ -183,6 +183,251 @@ export struct TouchInputW {
     cyContact: u32
 }
 
+// DEVMODEW (wingdi.h) as the display functions use it: the printer fields are left out by name.
+@repr(c)
+export struct DevModeW {
+    deviceName: [u16; 32]
+    specVersion: u16
+    driverVersion: u16
+    size: u16
+    driverExtra: u16
+    fields: u32
+    position: WinPoint
+    orientation: u32
+    fixedOutput: u32
+    printer: [u16; 5]
+    formName: [u16; 32]
+    logPixels: u16
+    bitsPerPel: u32
+    width: u32
+    height: u32
+    displayFlags: u32
+    frequency: u32
+    reserved: [u32; 8]
+}
+
+// POINTER_INFO and POINTER_PEN_INFO (winuser.h).
+@repr(c)
+export struct PointerInfoW {
+    pointerType: u32
+    pointerId: u32
+    frameId: u32
+    flags: u32
+    sourceDevice: *void
+    hwndTarget: *void
+    pixel: WinPoint
+    himetric: WinPoint
+    pixelRaw: WinPoint
+    himetricRaw: WinPoint
+    time: u32
+    historyCount: u32
+    inputData: i32
+    keyStates: u32
+    performanceCount: u64
+    buttonChange: u32
+}
+
+@repr(c)
+export struct PointerPenInfoW {
+    pointer: PointerInfoW
+    penFlags: u32
+    penMask: u32
+    pressure: u32
+    rotation: u32
+    tiltX: i32
+    tiltY: i32
+}
+
+// RAWINPUTHEADER and RAWINPUT (winuser.h), with the RAWMOUSE member of the union.
+@repr(c)
+export struct RawInputHeader { kind: u32, size: u32, device: *void, wParam: usize }
+
+@repr(c)
+export struct RawMouse {
+    flags: u16
+    buttonFlags: u32
+    rawButtons: u32
+    lastX: i32
+    lastY: i32
+    extra: u32
+}
+
+@repr(c)
+export struct RawMouseInput { header: RawInputHeader, mouse: RawMouse }
+
+// DEV_BROADCAST_DEVICEINTERFACE_W (dbt.h) without a name.
+@repr(c)
+export struct DeviceInterfaceFilter {
+    size: u32
+    deviceType: u32
+    reserved: u32
+    classGuid: Guid
+    name: u16
+}
+
+/// GUID (guiddef.h).
+@repr(c)
+export struct Guid { data1: u32, data2: u16, data3: u16, data4: [u8; 8] }
+
+// FORMATETC and STGMEDIUM (objidl.h).
+@repr(c)
+export struct FormatEtc { format: u16, device: *void, aspect: u32, index: i32, medium: u32 }
+
+@repr(c)
+export struct StorageMedium { medium: u32, handle: *void, owner: *void }
+
+// XINPUT_GAMEPAD, XINPUT_STATE and XINPUT_VIBRATION (xinput.h).
+@repr(c)
+export struct XInputGamepad {
+    buttons: u16
+    leftTrigger: u8
+    rightTrigger: u8
+    leftX: i16
+    leftY: i16
+    rightX: i16
+    rightY: i16
+}
+
+@repr(c)
+export struct XInputState { packet: u32, pad: XInputGamepad }
+
+@repr(c)
+export struct XInputVibration { low: u16, high: u16 }
+
+/// BITMAPV5HEADER (wingdi.h).
+@repr(c)
+export struct BitmapV5Header {
+    bV5Size: u32
+    bV5Width: i32
+    bV5Height: i32
+    bV5Planes: u16
+    bV5BitCount: u16
+    bV5Compression: u32
+    bV5SizeImage: u32
+    bV5XPelsPerMeter: i32
+    bV5YPelsPerMeter: i32
+    bV5ClrUsed: u32
+    bV5ClrImportant: u32
+    bV5RedMask: u32
+    bV5GreenMask: u32
+    bV5BlueMask: u32
+    bV5AlphaMask: u32
+    bV5CSType: u32
+    bV5Endpoints: [u8; 36]
+    bV5GammaRed: u32
+    bV5GammaGreen: u32
+    bV5GammaBlue: u32
+    bV5Intent: u32
+    bV5ProfileData: u32
+    bV5ProfileSize: u32
+    bV5Reserved: u32
+}
+
+/// DWM_BLURBEHIND (dwmapi.h).
+@repr(c)
+export struct BlurBehind { flags: u32, enable: i32, region: *void, transitionOnMaximized: i32 }
+
+/// COMDLG_FILTERSPEC (shtypes.h).
+@repr(c)
+export struct ComdlgFilterSpec { pszName: *u16, pszSpec: *u16 }
+
+/// SHELLEXECUTEINFOW (shellapi.h).
+@repr(c)
+export struct ShellExecuteInfoW {
+    cbSize: u32
+    fMask: u32
+    hwnd: *void
+    lpVerb: *u16
+    lpFile: *u16
+    lpParameters: *u16
+    lpDirectory: *u16
+    nShow: i32
+    hInstApp: *void
+    lpIDList: *void
+    lpClass: *u16
+    hkeyClass: *void
+    dwHotKey: u32
+    hIcon: *void
+    hProcess: *void
+}
+
+/// The sizes of szTip, szInfo and szInfoTitle in units, the NUL included.
+export const TIP_UNITS = 128
+export const INFO_UNITS = 256
+export const TITLE_UNITS = 64
+
+/// NOTIFYICONDATAW (shellapi.h).
+@repr(c)
+export struct NotifyIconDataW {
+    cbSize: u32
+    hWnd: *void
+    uID: u32
+    uFlags: u32
+    uCallbackMessage: u32
+    hIcon: *void
+    szTip: [u16; TIP_UNITS]
+    dwState: u32
+    dwStateMask: u32
+    szInfo: [u16; INFO_UNITS]
+    /// A union with uTimeout, which Windows no longer reads.
+    uVersion: u32
+    szInfoTitle: [u16; TITLE_UNITS]
+    dwInfoFlags: u32
+    guidItem: [u8; 16]
+    hBalloonIcon: *void
+}
+
+/// NOTIFYICONIDENTIFIER (shellapi.h).
+@repr(c)
+export struct NotifyIconIdentifier { cbSize: u32, hWnd: *void, uID: u32, guidItem: [u8; 16] }
+
+/// LASTINPUTINFO (winuser.h).
+@repr(c)
+export struct LastInputInfo { cbSize: u32, dwTime: u32 }
+
+/// REASON_CONTEXT (minwinbase.h) with a simple string: the union takes 24 bytes on x64, the string is its first word.
+@repr(c)
+export struct ReasonContext { version: u32, flags: u32, reason: *u16, rest: [usize; 2] }
+
+staticAssert(sizeOf(BitmapV5Header) == 124, "BITMAPV5HEADER has the C layout")
+staticAssert(sizeOf(BlurBehind) == 24, "DWM_BLURBEHIND has the C layout")
+staticAssert(sizeOf(ComdlgFilterSpec) == 16, "COMDLG_FILTERSPEC has the C layout")
+staticAssert(sizeOf(ShellExecuteInfoW) == 112, "SHELLEXECUTEINFOW has the C layout")
+staticAssert(sizeOf(NotifyIconDataW) == 976, "NOTIFYICONDATAW has the C layout")
+staticAssert(sizeOf(NotifyIconIdentifier) == 40, "NOTIFYICONIDENTIFIER has the C layout")
+staticAssert(sizeOf(LastInputInfo) == 8, "LASTINPUTINFO has the C layout")
+staticAssert(sizeOf(ReasonContext) == 32, "REASON_CONTEXT has the C layout")
+staticAssert(sizeOf(WinPoint) == 8, "POINT has the C layout")
+staticAssert(sizeOf(WinRect) == 16, "RECT has the C layout")
+staticAssert(sizeOf(WinMsg) == 48, "MSG has the C layout")
+staticAssert(sizeOf(WndClassExW) == 80, "WNDCLASSEXW has the C layout")
+staticAssert(sizeOf(TrackMouseEventW) == 24, "TRACKMOUSEEVENT has the C layout")
+staticAssert(sizeOf(RawInputDeviceW) == 16, "RAWINPUTDEVICE has the C layout")
+staticAssert(sizeOf(MinMaxInfoW) == 40, "MINMAXINFO has the C layout")
+staticAssert(sizeOf(WindowPlacementW) == 44, "WINDOWPLACEMENT has the C layout")
+staticAssert(sizeOf(MonitorInfoExW) == 104, "MONITORINFOEXW has the C layout")
+staticAssert(sizeOf(FlashWinInfoW) == 32, "FLASHWINFO has the C layout")
+staticAssert(sizeOf(BitmapInfoHeader) == 40, "BITMAPINFOHEADER has the C layout")
+staticAssert(sizeOf(IconInfoW) == 32, "ICONINFO has the C layout")
+staticAssert(sizeOf(MarginsW) == 16, "MARGINS has the C layout")
+staticAssert(sizeOf(CompositionFormW) == 28, "COMPOSITIONFORM has the C layout")
+staticAssert(sizeOf(CandidateFormW) == 32, "CANDIDATEFORM has the C layout")
+staticAssert(sizeOf(WindowPosW) == 40, "WINDOWPOS has the C layout")
+staticAssert(sizeOf(TouchInputW) == 48, "TOUCHINPUT has the C layout")
+staticAssert(sizeOf(DevModeW) == 220, "DEVMODEW has the C layout")
+staticAssert(sizeOf(PointerInfoW) == 96, "POINTER_INFO has the C layout")
+staticAssert(sizeOf(PointerPenInfoW) == 120, "POINTER_PEN_INFO has the C layout")
+staticAssert(sizeOf(RawInputHeader) == 24, "RAWINPUTHEADER has the C layout")
+staticAssert(sizeOf(RawMouse) == 24, "RAWMOUSE has the C layout")
+staticAssert(sizeOf(RawMouseInput) == 48, "RAWINPUT has the C layout")
+staticAssert(sizeOf(DeviceInterfaceFilter) == 32, "DEV_BROADCAST_DEVICEINTERFACE_W has the C layout")
+staticAssert(sizeOf(Guid) == 16, "GUID has the C layout")
+staticAssert(sizeOf(FormatEtc) == 32, "FORMATETC has the C layout")
+staticAssert(sizeOf(StorageMedium) == 24, "STGMEDIUM has the C layout")
+staticAssert(sizeOf(XInputGamepad) == 12, "XINPUT_GAMEPAD has the C layout")
+staticAssert(sizeOf(XInputState) == 16, "XINPUT_STATE has the C layout")
+staticAssert(sizeOf(XInputVibration) == 4, "XINPUT_VIBRATION has the C layout")
+
 // ---- constants ----------------------------------------------------------------------------
 
 export const WM_NULL = 0x0000
@@ -230,7 +475,13 @@ export const WM_CAPTURECHANGED = 0x0215
 export const WM_ENTERSIZEMOVE = 0x0231
 export const WM_EXITSIZEMOVE = 0x0232
 export const WM_MOUSELEAVE = 0x02A3
-export const WM_DROPFILES = 0x0233
+export const WM_POWERBROADCAST = 0x0218
+export const WM_DEVICECHANGE = 0x0219
+export const WM_INPUT_DEVICE_CHANGE = 0x00FE
+export const WM_POINTERUPDATE = 0x0245
+export const WM_POINTERDOWN = 0x0246
+export const WM_POINTERUP = 0x0247
+export const WM_POINTERCAPTURECHANGED = 0x024C
 export const WM_DPICHANGED = 0x02E0
 
 export const CS_VREDRAW = 0x0001
@@ -291,7 +542,6 @@ export const DEFAULT_DPI = 96
 export const RID_INPUT = 0x10000003
 export const RIM_TYPEMOUSE = 0
 export const MOUSE_MOVE_ABSOLUTE = 1
-export const RAW_HEADER_SIZE = 24
 
 export const SC_CLOSE = 0xF060
 export const MF_ENABLED = 0x0000
@@ -447,7 +697,9 @@ export const TOUCHEVENTF_UP = 0x0004
 @library("user32") export declare fn MonitorFromWindow(hwnd: *void, flags: u32) -> *void
 @library("user32") export declare fn GetMonitorInfoW(mon: *void, info: *MonitorInfoExW) -> i32
 @library("user32") export declare fn EnumDisplayMonitors(hdc: *void, clip: *void, proc: usize, data: isize) -> i32
-@library("user32") export declare fn EnumDisplaySettingsW(device: *u16, mode: u32, dm: *u8) -> i32
+@library("user32") export declare fn EnumDisplaySettingsExW(device: *u16, index: u32, mode: *DevModeW, flags: u32) -> i32
+@library("user32") export declare fn ChangeDisplaySettingsExW(device: *u16, mode: *DevModeW, hwnd: *void, flags: u32,
+    param: *void) -> i32
 @library("user32") export declare fn SetWindowTextW(hwnd: *void, text: *u16) -> i32
 @library("user32") export declare fn GetWindowTextW(hwnd: *void, text: *u16, max: i32) -> i32
 @library("user32") export declare fn GetWindowTextLengthW(hwnd: *void) -> i32
@@ -465,6 +717,52 @@ export const TOUCHEVENTF_UP = 0x0004
 @library("user32") export declare fn GetTouchInputInfo(touch: *void, count: u32, inputs: *TouchInputW,
     size: i32) -> i32
 @library("user32") export declare fn CloseTouchInputHandle(touch: *void) -> i32
+@library("user32") export declare fn GetPointerType(id: u32, kind: *u32) -> i32
+@library("user32") export declare fn GetPointerPenInfo(id: u32, info: *PointerPenInfoW) -> i32
+@library("user32") export declare fn GetRawInputBuffer(data: *void, size: *u32, header: u32) -> u32
+@library("user32") export declare fn GetRawInputDeviceInfoW(device: *void, cmd: u32, data: *void, size: *u32) -> u32
+@library("user32") export declare fn RegisterDeviceNotificationW(target: *void, filter: *DeviceInterfaceFilter,
+    flags: u32) -> *void
+@library("user32") export declare fn UnregisterDeviceNotification(notification: *void) -> i32
+@library("user32") export declare fn RegisterSuspendResumeNotification(target: *void, flags: u32) -> *void
+@library("user32") export declare fn UnregisterSuspendResumeNotification(notification: *void) -> i32
+@library("user32") export declare fn GetWindowThreadProcessId(hwnd: *void, process: *u32) -> u32
+@library("user32") export declare fn RedrawWindow(hwnd: *void, rect: *WinRect, region: *void, flags: u32) -> i32
+@library("user32") export declare fn SetTimer(hwnd: *void, id: usize, ms: u32, proc: *void) -> usize
+@library("user32") export declare fn KillTimer(hwnd: *void, id: usize) -> i32
+@library("user32") export declare fn GetSystemMetricsForDpi(index: i32, dpi: u32) -> i32
+@library("user32") export declare fn MonitorFromRect(rect: *WinRect, flags: u32) -> *void
+@library("user32") export declare fn FindWindowExW(parent: *void, after: *void, cls: *u16, title: *u16) -> *void
+@library("user32") export declare fn GetWindow(hwnd: *void, cmd: u32) -> *void
+@library("user32") export declare fn GetCursorPos(pt: *WinPoint) -> i32
+@library("user32") export declare fn GetMessageTime() -> i32
+@library("user32") export declare fn MapVirtualKeyW(code: u32, kind: u32) -> u32
+@library("user32") export declare fn RegisterHotKey(hwnd: *void, id: i32, mods: u32, vk: u32) -> i32
+@library("user32") export declare fn UnregisterHotKey(hwnd: *void, id: i32) -> i32
+@library("user32") export declare fn RegisterWindowMessageW(name: *u16) -> u32
+@library("user32") export declare fn ChangeWindowMessageFilterEx(hwnd: *void, msg: u32, action: u32, status: *void) -> i32
+@library("user32") export declare fn MessageBoxW(hwnd: *void, text: *u16, caption: *u16, kind: u32) -> i32
+@library("user32") export declare fn MessageBeep(kind: u32) -> i32
+@library("user32") export declare fn GetLastInputInfo(info: *LastInputInfo) -> i32
+@library("user32") export declare fn EnumThreadWindows(tid: u32, proc: usize, param: isize) -> i32
+@library("user32") export declare fn GetMenu(hwnd: *void) -> *void
+@library("user32") export declare fn CreatePopupMenu() -> *void
+@library("user32") export declare fn CreateMenu() -> *void
+@library("user32") export declare fn AppendMenuW(menu: *void, flags: u32, id: usize, text: *u16) -> i32
+@library("user32") export declare fn ModifyMenuW(menu: *void, id: u32, flags: u32, newId: usize, text: *u16) -> i32
+@library("user32") export declare fn DestroyMenu(menu: *void) -> i32
+@library("user32") export declare fn SetMenu(hwnd: *void, menu: *void) -> i32
+@library("user32") export declare fn DrawMenuBar(hwnd: *void) -> i32
+@library("user32") export declare fn CheckMenuItem(menu: *void, id: u32, flags: u32) -> u32
+@library("user32") export declare fn TrackPopupMenuEx(menu: *void, flags: u32, x: i32, y: i32, hwnd: *void,
+    params: *void) -> i32
+@library("user32") export declare fn OpenClipboard(owner: *void) -> i32
+@library("user32") export declare fn CloseClipboard() -> i32
+@library("user32") export declare fn EmptyClipboard() -> i32
+@library("user32") export declare fn SetClipboardData(format: u32, mem: *void) -> *void
+@library("user32") export declare fn GetClipboardData(format: u32) -> *void
+@library("user32") export declare fn RegisterClipboardFormatW(name: *u16) -> u32
+@library("gdi32") export declare fn CreateRectRgn(left: i32, top: i32, right: i32, bottom: i32) -> *void
 @library("gdi32") export declare fn CreateSolidBrush(color: u32) -> *void
 @library("imm32") export declare fn ImmGetContext(hwnd: *void) -> *void
 @library("imm32") export declare fn ImmReleaseContext(hwnd: *void, himc: *void) -> i32
@@ -473,19 +771,54 @@ export const TOUCHEVENTF_UP = 0x0004
 @library("imm32") export declare fn ImmSetCandidateWindow(himc: *void, form: *CandidateFormW) -> i32
 @library("imm32") export declare fn ImmAssociateContextEx(hwnd: *void, himc: *void, flags: u32) -> i32
 
-// ---- shell32, dwmapi, shcore, advapi32, kernel32 ------------------------------------------
+// ---- shell32, ole32, dwmapi, shcore, advapi32, kernel32 -----------------------------------
 
-@library("shell32") export declare fn DragAcceptFiles(hwnd: *void, accept: i32)
+@library("shell32") export declare fn Shell_NotifyIconW(message: u32, data: *NotifyIconDataW) -> i32
+@library("shell32") export declare fn Shell_NotifyIconGetRect(id: *NotifyIconIdentifier, rect: *WinRect) -> i32
+@library("shell32") export declare fn ShellExecuteExW(info: *ShellExecuteInfoW) -> i32
+@library("shell32") export declare fn SHParseDisplayName(name: *u16, ctx: *void, pidl: *void, attrsIn: u32,
+    attrsOut: *u32) -> i32
+@library("shell32") export declare fn SHOpenFolderAndSelectItems(folder: *void, count: u32, items: *void, flags: u32) -> i32
+@library("shell32") export declare fn SHCreateItemFromParsingName(path: *u16, ctx: *void, iid: *Guid, item: *void) -> i32
+@library("shlwapi") export declare fn SHCreateMemStream(bytes: *u8, size: u32) -> *void
+@library("windowscodecs") export declare fn WICConvertBitmapSource(format: *Guid, source: *void, out: *void) -> i32
+@library("ole32") export declare fn OleInitialize(reserved: *void) -> i32
+@library("ole32") export declare fn OleUninitialize()
+@library("ole32") export declare fn CoCreateInstance(clsid: *Guid, outer: *void, ctx: u32, iid: *Guid, obj: *void) -> i32
+@library("ole32") export declare fn CoTaskMemFree(p: *void)
 @library("shell32") export declare fn DragQueryFileW(drop: *void, index: u32, buf: *u16, cap: u32) -> u32
-@library("shell32") export declare fn DragFinish(drop: *void)
+@library("ole32") export declare fn RegisterDragDrop(hwnd: *void, target: *void) -> i32
+@library("ole32") export declare fn RevokeDragDrop(hwnd: *void) -> i32
+@library("ole32") export declare fn ReleaseStgMedium(medium: *StorageMedium)
 @library("dwmapi") export declare fn DwmSetWindowAttribute(hwnd: *void, attr: u32, value: *u32, size: u32) -> i32
 @library("dwmapi") export declare fn DwmExtendFrameIntoClientArea(hwnd: *void, margins: *MarginsW) -> i32
+@library("dwmapi") export declare fn DwmEnableBlurBehindWindow(hwnd: *void, blur: *BlurBehind) -> i32
+@library("dwmapi") export declare fn DwmGetColorizationColor(color: *u32, opaque: *i32) -> i32
 @library("shcore") export declare fn GetDpiForMonitor(mon: *void, kind: u32, dx: *u32, dy: *u32) -> i32
 @library("advapi32") export declare fn RegGetValueW(key: *void, sub: *u16, value: *u16, flags: u32, typ: *u32,
     data: *void, size: *u32) -> i32
 @library("kernel32") export declare fn GetModuleHandleW(name: *u16) -> *void
+@library("kernel32") export declare fn GetFullPathNameW(path: *u16, cap: u32, out: *u16, filePart: *void) -> u32
+@library("kernel32") export declare fn GlobalAlloc(flags: u32, bytes: usize) -> *void
+@library("kernel32") export declare fn GlobalLock(mem: *void) -> *void
+@library("kernel32") export declare fn GlobalUnlock(mem: *void) -> i32
+@library("kernel32") export declare fn GlobalSize(mem: *void) -> usize
+@library("kernel32") export declare fn GlobalFree(mem: *void) -> *void
+@library("kernel32") export declare fn Sleep(ms: u32)
+@library("kernel32") export declare fn GetTickCount() -> u32
+@library("kernel32") export declare fn GetUserPreferredUILanguages(flags: u32, count: *u32, buf: *u16, units: *u32) -> i32
+@library("kernel32") export declare fn PowerCreateRequest(context: *ReasonContext) -> *void
+@library("kernel32") export declare fn PowerSetRequest(request: *void, kind: i32) -> i32
 @library("kernel32") export declare fn GetCurrentThreadId() -> u32
+@library("kernel32") export declare fn GetCurrentProcessId() -> u32
 @library("kernel32") export declare fn GetLastError() -> u32
+@library("kernel32") export declare fn LoadLibraryExW(name: *u16, file: *void, flags: u32) -> *void
+@library("kernel32") export declare fn GetProcAddress(library: *void, name: *u8) -> usize
+@library("kernel32") export declare fn FreeLibrary(library: *void) -> i32
+@library("kernel32") export declare fn CloseHandle(handle: *void) -> i32
+@library("kernel32") export declare fn CreateWaitableTimerExW(attrs: *void, name: *u16, flags: u32, access: u32) -> *void
+@library("kernel32") export declare fn SetWaitableTimer(timer: *void, due: *i64, period: i32, done: *void, arg: *void,
+    resume: i32) -> i32
 @library("kernel32") export declare fn QueryPerformanceCounter(v: *i64) -> i32
 @library("kernel32") export declare fn QueryPerformanceFrequency(v: *i64) -> i32
 

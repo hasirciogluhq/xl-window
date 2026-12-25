@@ -1,6 +1,6 @@
 // Notifications of the system. A click on one arrives as `AppEvent.NotificationClicked(id)`.
 
-from "std" import Option
+from "std" import Option, String
 from "../error" import OsError
 #if os == "macos"
 import "macos" as backend
@@ -13,8 +13,8 @@ import "linux" as backend
 export struct Notification {
     /// The application's own id; a later notification with the same id replaces the earlier one.
     id: u32
-    title: str
-    body: str
+    title: String
+    body: String
     sound: bool
 }
 

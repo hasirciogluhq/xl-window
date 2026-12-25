@@ -7,11 +7,10 @@
 // its address (the same way as the other methods of the backend).
 
 from "std" import String
-from "../core" import intern
 from "../dpi" import Position, Size, positionToLogical, sizeToLogical
 from "../event" import Ime
 from "../platform/macos/objc" import NSRange, NSPoint, NSRect, nsRect, cls, sel, send, msgP, msgPRetB, msgRetU,
-    msgRetRect, msgRectRetRect, strOf, objc_getProtocol, class_addProtocol
+    msgRetRect, msgRectRetRect, stringOf, objc_getProtocol, class_addProtocol
 from "../platform/macos/app" import addMethod
 from "macos_record" import MacWindow, viewState
 from "macos_geometry" import scaleOf
@@ -29,18 +28,18 @@ fn plainString(s: *void) -> *void {
 export(c) fn imeInsertText(obj: *void, cmd: *void, s: *void, repl: NSRange) {
     local w = viewState(obj)
     if w == nil { return }
-    local text = strOf(plainString(s))
+    local text = stringOf(plainString(s))
     local composing = w.marked.length() > 0
     w.marked = String()
     w.markedUtf16 = 0
     if w.inKeyDown && !composing {
-        w.keyText = String(text)
+        w.keyText = text
         w.hasKeyText = true
         return
     }
-    w.input.ime(Ime.Preedit("", -1, -1))
+    w.input.ime(Ime.Preedit(String(), -1, -1))
     if w.closed { return }
-    w.input.ime(Ime.Commit(intern(text)))
+    w.input.ime(Ime.Commit(text))
 }
 @mangle("imeInsertText") declare fn imeInsertTextImp()
 
@@ -48,12 +47,12 @@ export(c) fn imeSetMarkedText(obj: *void, cmd: *void, s: *void, selected: NSRang
     local w = viewState(obj)
     if w == nil { return }
     local ns = plainString(s)
-    local text = strOf(ns)
-    w.marked = String(text)
+    local text = stringOf(ns)
+    w.marked = text.clone()
     w.markedUtf16 = ns == nil ? 0 : msgRetU(ns, sel("length"))
     // The cursor is at the end of the composed text; the range is in bytes.
-    local at = text.len as i64
-    w.input.ime(Ime.Preedit(intern(text), at, at))
+    local at = text.length() as i64
+    w.input.ime(Ime.Preedit(text, at, at))
 }
 @mangle("imeSetMarkedText") declare fn imeSetMarkedTextImp()
 
@@ -62,7 +61,7 @@ fn imeUnmark(obj: *void, cmd: *void) {
     if w == nil || w.marked.length() == 0 { return }
     w.marked = String()
     w.markedUtf16 = 0
-    w.input.ime(Ime.Preedit("", -1, -1))
+    w.input.ime(Ime.Preedit(String(), -1, -1))
 }
 
 fn imeHasMarked(obj: *void, cmd: *void) -> u8 {

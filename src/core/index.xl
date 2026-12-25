@@ -1,5 +1,5 @@
-// The platform-neutral heart of the event loop: the window registry, the event queue and the text arena behind the `str`
-// payloads of events. It makes no OS call and imports no backend, so its tests run on any host.
+// The platform-neutral heart of the event loop: the window registry and the event queue. It makes no OS call and imports no
+// backend, so its tests run on any host.
 //
 // Backends post events from their native callbacks. Such a callback can arrive while the application's handler is already
 // running (a window method the handler calls may make the platform send an event at once); the event is then queued and
@@ -7,8 +7,8 @@
 //
 // Everything here runs on the thread of the event loop, except `requestWake`.
 
-from "std" import Vec, String
-from "../event" import WindowEvent, DeviceEvent, AppEvent, StartCause
+from "std" import Vec, Deque, Option
+from "../event" import WindowEvent, DeviceEvent, GamepadEvent, AppEvent, StartCause
 
 /// One callback of the application, as data.
 export enum Message {
@@ -17,6 +17,8 @@ export enum Message {
     Window(u64, WindowEvent)
     /// The device id and the event.
     Device(u64, DeviceEvent)
+    /// The gamepad id and the event.
+    Gamepad(u64, GamepadEvent)
     App(AppEvent)
 }
 
@@ -30,8 +32,10 @@ struct WindowEntry {
 }
 
 class LoopState {
-    /// Delivers one message to the application; nil while no loop runs.
+    /// Delivers one message to the application; nil while no loop runs, and while the application pulls.
     deliver: fn(*Message)
+    /// The application takes the messages itself with `next`: every message is queued.
+    pulling: bool
     /// Says why the current iteration started.
     startCause: fn() -> StartCause
     /// The handler is running: new messages are queued.
@@ -41,8 +45,7 @@ class LoopState {
     exitRequested: bool
     /// In the order of creation, so the ids ascend.
     windows: Vec<WindowEntry>
-    queue: Vec<Message>
-    arena: Vec<String>
+    queue: Deque<Message>
     lastId: u64
 }
 
@@ -67,12 +70,21 @@ export fn start(deliver: fn(*Message), startCause: fn() -> StartCause) {
     s.startPending = true
 }
 
+/// Starts queueing: every message waits for `next`.
+export fn startPulling() { state().pulling = true }
+
+/// Takes the oldest queued message.
+export fn next() -> Option<Message> { return state().queue.popFront() }
+
+/// True while a message waits for `next`.
+export fn messageQueued() -> bool { return !state().queue.isEmpty() }
+
 /// Ends delivery. Messages posted from now on are dropped.
 export fn stop() {
     local s = state()
     s.deliver = nil
+    s.pulling = false
     s.queue.clear()
-    s.arena.clear()
 }
 
 /// Ends the loop after the current iteration.
@@ -109,29 +121,24 @@ export fn enter() -> bool {
 export fn leave() {
     local s = state()
     local deliver = s.deliver
-    // A callback may queue more, so the length is read each time.
-    local next: usize = 0
-    while next < s.queue.length() {
-        local m = *s.queue.get(next)
-        next += 1
-        deliver(&m)
+    // A callback may queue more.
+    while !s.queue.isEmpty() {
+        switch s.queue.popFront() {
+            case Option.Some(m) { deliver(&m) }
+            case Option.None { }
+        }
     }
-    s.queue.clear()
     s.busy = false
 }
 
-/// Ends the iteration: frees its event text, and the next callback is preceded by `Start`.
-export fn endIteration() {
-    local s = state()
-    s.arena.clear()
-    s.startPending = true
-}
+/// Ends the iteration: the next callback is preceded by `Start`.
+export fn endIteration() { state().startPending = true }
 
 fn post(m: Message) {
     local s = state()
-    if s.deliver == nil { return }
-    if s.busy {
-        s.queue.push(m)
+    if s.deliver == nil && !s.pulling { return }
+    if s.busy || s.pulling {
+        s.queue.pushBack(m)
         return
     }
     if !enter() { return }
@@ -148,16 +155,10 @@ export fn windowEvent(id: u64, ev: WindowEvent) { post(Message.Window(id, ev)) }
 /// Delivers raw input of `device` (0 when the backend cannot tell devices apart).
 export fn deviceEvent(device: u64, ev: DeviceEvent) { post(Message.Device(device, ev)) }
 
+export fn gamepadEvent(id: u64, ev: GamepadEvent) { post(Message.Gamepad(id, ev)) }
+
 /// Delivers an event that belongs to no window (a menu, the tray, a global shortcut).
 export fn appEvent(ev: AppEvent) { post(Message.App(ev)) }
-
-/// Copies `text` into storage that lives until the end of the loop iteration. Every `str` in an event MUST come from here or
-/// be a literal.
-export fn intern(text: str) -> str {
-    local s = state()
-    s.arena.push(String(text))
-    return s.arena.last().asStr()
-}
 
 // ---- windows ----------------------------------------------------------------------------------
 
@@ -257,3 +258,146 @@ export fn deliverRedraws() {
         id = nextRedraw(id)
     }
 }
+
+// ---- tests ------------------------------------------------------------------------------------
+
+#if test
+// The core has one state per process, so each test starts and stops its own loop. The handler records what it gets.
+from "std" import assert, String
+
+/// One letter per message: S start, R redraw, D destroyed, F focused, A app event.
+global gLog: *String = nil
+global gInside: bool = false
+/// The window a redraw closes, 0 for none.
+global gCloseOnRedraw: u64 = 0
+global gRequestAgain: bool = false
+/// A copy of the last dropped path.
+global gText: *String = nil
+
+fn cause() -> StartCause { return StartCause.Poll }
+
+fn record(m: *Message) {
+    assert!(!gInside)
+    gInside = true
+    switch *m {
+        case Message.Start { gLog.append("S") }
+        case Message.App {
+            gLog.append("A")
+            // Posted while the handler runs: they come after this callback.
+            windowEvent(1, WindowEvent.Focused(true))
+        }
+        case Message.Device, Message.Gamepad { gLog.append("?") }
+        case Message.Window(id, ev) {
+            switch ev {
+                case WindowEvent.RedrawRequested {
+                    gLog.append("R")
+                    if gRequestAgain { requestRedraw(id) }
+                    if gCloseOnRedraw != 0 {
+                        windowClosed(gCloseOnRedraw)
+                        forgetWindow(gCloseOnRedraw)
+                        gCloseOnRedraw = 0
+                    }
+                }
+                case WindowEvent.Destroyed { gLog.append("D") }
+                case WindowEvent.DroppedFile(path) { gText = new String(path.asStr()) }
+                default { gLog.append("F") }
+            }
+        }
+    }
+    gInside = false
+}
+
+fn begin() {
+    if gLog != nil { delete gLog }
+    gLog = new String()
+    start(record, cause)
+}
+
+@test fn startComesOnceBeforeTheFirstEvent() {
+    begin()
+    defer stop()
+    windowEvent(1, WindowEvent.Focused(true))
+    windowEvent(1, WindowEvent.Focused(false))
+    endIteration()
+    windowEvent(1, WindowEvent.Focused(true))
+    assert!(gLog.equals("SFFSF"))
+}
+
+@test fn anEventInsideACallbackWaits() {
+    begin()
+    defer stop()
+    appEvent(AppEvent.MenuItem(3))
+    assert!(gLog.equals("SAF"))
+}
+
+@test fn nothingIsDeliveredWithoutALoop() {
+    begin()
+    stop()
+    windowEvent(1, WindowEvent.Focused(true))
+    assert!(gLog.length() == 0)
+    assert!(!enter())
+}
+
+@test fn aWindowGetsOneRedrawPerIteration() {
+    begin()
+    defer stop()
+    local id = addWindow()
+    defer forgetWindow(id)
+    gRequestAgain = true
+    requestRedraw(id)
+    requestRedraw(id)
+    deliverRedraws()
+    gRequestAgain = false
+    assert!(gLog.equals("SR"))
+    assert!(redrawPending())
+}
+
+@test fn closingAWindowDuringARedrawKeepsTheOthers() {
+    begin()
+    defer stop()
+    local a = addWindow()
+    local b = addWindow()
+    local c = addWindow()
+    requestRedraw(a)
+    requestRedraw(b)
+    requestRedraw(c)
+    gCloseOnRedraw = a
+    deliverRedraws()
+    assert!(gLog.equals("SRDRR"))
+    forgetWindow(b)
+    forgetWindow(c)
+    assert!(lastWindow() == nil)
+}
+
+@test fn destroyedIsSentOnce() {
+    begin()
+    defer stop()
+    local id = addWindow()
+    windowClosed(id)
+    windowClosed(id)
+    assert!(!windowAlive(id))
+    requestRedraw(id)
+    assert!(!redrawPending())
+    forgetWindow(id)
+    assert!(gLog.equals("SD"))
+}
+
+@test fn aQueuedEventKeepsItsText() {
+    begin()
+    defer stop()
+    assert!(enter())
+    windowEvent(1, WindowEvent.DroppedFile(String("/first")))
+    assert!(gText == nil)
+    leave()
+    assert!(gText.equals("/first"))
+    delete gText
+}
+
+@test fn severalWakesAreOne() {
+    requestWake()
+    requestWake()
+    assert!(wakePending())
+    assert!(takeWake())
+    assert!(!takeWake())
+}
+#endif

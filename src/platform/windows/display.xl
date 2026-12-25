@@ -1,15 +1,16 @@
 // Monitors, the system theme and the dark frame of a window. The monitor and theme backends and the window backend
 // share these, so each Windows query is written once.
 
-from "std" import Vec, Option
-from "text" import utf8ToUtf16
+from "std" import Vec, Option, String
+from "wide" import toWide
 from "../../dpi" import PhysicalPosition, PhysicalSize
 from "../../event" import Theme
 from "../../monitor" import MonitorInfo
+from "display_mode" import currentRefreshRate
 import * from "win32"
 
-/// The monitor described by the HMONITOR `hmon`.
-export fn monitorInfoOf(hmon: *void) -> MonitorInfo {
+/// What Windows tells of the HMONITOR `hmon`: zeros, and an empty device name, when it is gone.
+export fn describeMonitor(hmon: *void) -> MonitorInfoExW {
     local mi = MonitorInfoExW {
         cbSize: 104,
         rcMonitor: WinRect { left: 0, top: 0, right: 0, bottom: 0 },
@@ -18,10 +19,15 @@ export fn monitorInfoOf(hmon: *void) -> MonitorInfo {
         device: [0; 32]
     }
     GetMonitorInfoW(hmon, &mi)
+    return mi
+}
+
+/// The monitor described by the HMONITOR `hmon`.
+export fn monitorInfoOf(hmon: *void) -> MonitorInfo {
+    local mi = describeMonitor(hmon)
     local dx: u32 = DEFAULT_DPI
     local dy: u32 = DEFAULT_DPI
     GetDpiForMonitor(hmon, MDT_EFFECTIVE_DPI, &dx, &dy)
-    local hz = refreshMillihertz(&mi)
     local w: i32 = mi.rcMonitor.right - mi.rcMonitor.left
     local h: i32 = mi.rcMonitor.bottom - mi.rcMonitor.top
     local ww: i32 = mi.rcWork.right - mi.rcWork.left
@@ -32,20 +38,10 @@ export fn monitorInfoOf(hmon: *void) -> MonitorInfo {
         workPosition: PhysicalPosition { x: mi.rcWork.left, y: mi.rcWork.top },
         workSize: PhysicalSize { width: ww as u32, height: wh as u32 },
         scaleFactor: (dx as f64) / 96.0,
-        refreshRateMillihertz: hz,
+        refreshRateMillihertz: currentRefreshRate(&mi.device[0]),
         primary: (mi.flags & MONITORINFOF_PRIMARY) != 0,
         native: (hmon as usize) as u64
     }
-}
-
-/// The refresh rate of the display device of `mi` in millihertz, 0 when Windows does not tell.
-fn refreshMillihertz(mi: *MonitorInfoExW) -> u32 {
-    // DEVMODEW: dmSize (WORD) at 68, dmDisplayFrequency (DWORD) at 184; 220 bytes in all. Words keep it aligned.
-    local dm: [u32; 55] = [0; 55]
-    dm[17] = 220
-    if EnumDisplaySettingsW(&mi.device[0], ENUM_CURRENT_SETTINGS, &dm[0] as *u8) == 0 { return 0 }
-    // 0 and 1 stand for the default rate of the hardware, which is not told.
-    return dm[46] > 1 ? dm[46] * 1000 : 0
 }
 
 // EnumDisplayMonitors calls it with the Win64 C convention, which only an `export(c)` function has.
@@ -79,15 +75,11 @@ export fn primaryMonitor() -> Option<MonitorInfo> {
 
 /// The system theme from the registry (AppsUseLightTheme), None when it cannot be read.
 export fn readSystemTheme() -> Option<Theme> {
-    local sub: [u16; 128] = [0; 128]
-    local value: [u16; 32] = [0; 32]
-    local path = "Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"
-    local name = "AppsUseLightTheme"
-    utf8ToUtf16(path.ptr, path.len, &sub[0], 128)
-    utf8ToUtf16(name.ptr, name.len, &value[0], 32)
+    local path = toWide(&String("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"))
+    local name = toWide(&String("AppsUseLightTheme"))
     local data: u32 = 0
     local size: u32 = 4
-    local status = RegGetValueW((HKEY_CURRENT_USER as usize) as *void, &sub[0], &value[0],
+    local status = RegGetValueW((HKEY_CURRENT_USER as usize) as *void, path.get(0), name.get(0),
         RRF_RT_REG_DWORD, nil, &data as *void, &size)
     if status != 0 { return Option.None }
     if data == 0 { return Option.Some(Theme.Dark) }

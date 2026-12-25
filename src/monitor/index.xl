@@ -26,6 +26,22 @@ export struct MonitorInfo {
     native: u64
 }
 
+/// A size and a refresh rate that a monitor can show, for `Window.setExclusiveFullscreen`.
+export struct VideoMode {
+    size: PhysicalSize
+    /// 0 when unknown; the monitor then takes its default rate.
+    refreshRateMillihertz: u32
+}
+
+/// The video modes of the monitor. Empty when it is gone and on platforms without exclusive fullscreen (all but Windows).
+export fn videoModes(monitor: *MonitorInfo) -> Vec<VideoMode> {
+#if os == "windows"
+    return backend.modes(monitor)
+#else
+    return Vec<VideoMode>()
+#endif
+}
+
 /// Every monitor, the primary one first where the platform orders them. Call it after `EventLoop()`.
 export fn availableMonitors() -> Vec<MonitorInfo> { return backend.all() }
 

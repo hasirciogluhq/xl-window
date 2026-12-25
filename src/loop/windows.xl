@@ -1,16 +1,19 @@
 // The Windows loop backend: starts the process for per-monitor DPI, waits for messages and dispatches them to the
-// window procedures. A message-only window of its own receives the wake from other threads and the display changes, so
-// both also arrive while Windows runs a loop itself.
+// window procedures. A message-only window of its own receives the wake from other threads, the display changes, the raw
+// input, the devices that come and go and the sleep of the system, so these also arrive while Windows runs a loop itself.
 
-from "std" import Option
+from "std" import Option, String
 import "../core" as core
 from "../error" import OsError
 from "../event" import AppEvent
+import "../gamepad/windows" as gamepad
 from "../handle" import RawDisplayHandle
+import "../input/windows_raw" as raw
 from "../menu/windows" import translateShortcut
 from "../platform/windows/messages" import releaseServices
 from "../platform/windows/state" import freeDead, loopWindow, setLoopWindow
-from "../platform/windows/text" import utf8ToUtf16
+from "../platform/windows/wait_timer" import WaitTimer
+from "../platform/windows/wide" import copyWide
 import * from "../platform/windows/win32"
 import "../window/windows_proc" as proc
 
@@ -19,11 +22,15 @@ const NANOS_PER_SECOND: i64 = 1000000000
 const NANOS_PER_MS: i64 = 1000000
 /// The longest wait that is not INFINITE; the loop asks again after it.
 const LONGEST_WAIT_MS: i64 = 0xFFFFFFFE
-/// RegisterRawInputDevices: ends the input of the device (winuser.h).
-const RIDEV_REMOVE: u32 = 0x00000001
-/// The generic desktop page and its mouse (hidusage.h).
-const HID_PAGE_GENERIC: u16 = 0x01
-const HID_USAGE_MOUSE: u16 = 0x02
+const WAIT_OBJECT_0: u32 = 0
+/// WM_POWERBROADCAST: the system goes to sleep, and is back (winuser.h).
+const PBT_APMSUSPEND: usize = 0x0004
+const PBT_APMRESUMEAUTOMATIC: usize = 0x0012
+/// RegisterSuspendResumeNotification: the handle is a window.
+const DEVICE_NOTIFY_WINDOW_HANDLE: u32 = 0
+
+/// Bits 30 and 31 of the lParam of a key message: the key was down, and it goes up.
+const KEY_RELEASED: isize = 0xC0000000
 
 /// A virtual key without a meaning (winuser.h).
 const VK_NONAME: usize = 0xFC
@@ -36,6 +43,25 @@ global gStarted: bool = false
 /// The class name of the loop window, UTF-16 with a NUL.
 global gLoopClass: [u16; 32]
 
+/// What the loop holds of the system while it runs: the timer of its wait, and the power events of its window. Windows
+/// broadcasts those only to top-level windows, so the loop window asks for them.
+class LoopServices {
+    timer: WaitTimer
+    power: *void
+
+    fn init(self, window: *void) {
+        self.timer = WaitTimer()
+        self.power = RegisterSuspendResumeNotification(window, DEVICE_NOTIFY_WINDOW_HANDLE)
+    }
+
+    fn drop(self) {
+        if self.power != nil { UnregisterSuspendResumeNotification(self.power) }
+    }
+}
+
+/// Nil while the loop does not run.
+global gServices: *LoopServices = nil
+
 /// Starts the platform: DPI awareness, the window classes, the loop window and raw mouse input. `Some` when it fails.
 export fn init() -> Option<OsError> {
     if gStarted { return Option.None }
@@ -43,30 +69,23 @@ export fn init() -> Option<OsError> {
     // manifest of the program has set the awareness, which then stands.
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)
     QueryPerformanceFrequency(&gFrequency)
-    if !proc.ensureClass() { return failed("RegisterClassExW failed") }
+    if !proc.ensureClass() { return failed(String("RegisterClassExW failed")) }
     if !createLoopWindow() {
-        local failure = failed("the loop window could not be created")
+        local failure = failed(String("the loop window could not be created"))
         proc.releaseClass()
         return failure
     }
-    registerRawMouse(0)
+    gServices = new LoopServices(loopWindow())
+    raw.start(loopWindow())
+    gamepad.start(loopWindow())
     gStarted = true
     return Option.None
 }
 
-fn failed(what: str) -> Option<OsError> { return Option.Some(OsError { code: GetLastError() as i64, message: what }) }
-
-/// Starts the raw input of the mouse, or ends it with RIDEV_REMOVE. The input goes to the window with the focus.
-fn registerRawMouse(flags: u32) {
-    local mouse = RawInputDeviceW {
-        usUsagePage: HID_PAGE_GENERIC, usUsage: HID_USAGE_MOUSE, dwFlags: flags, hwndTarget: nil
-    }
-    RegisterRawInputDevices(&mouse, 1, sizeOf(RawInputDeviceW) as u32)
-}
+fn failed(what: String) -> Option<OsError> { return Option.Some(OsError { code: GetLastError() as i64, message: what }) }
 
 fn createLoopWindow() -> bool {
-    local name = "xl-window-loop"
-    utf8ToUtf16(name.ptr, name.len, &gLoopClass[0], 32)
+    copyWide(&String("xl-window-loop"), &gLoopClass[0], gLoopClass.len)
     local wc = WndClassExW {
         cbSize: 80,
         style: 0,
@@ -94,7 +113,40 @@ fn createLoopWindow() -> bool {
 
 /// The procedure of the loop window. WM_APP_WAKE only has to end the wait: the loop asks the core for the wake.
 export(c) fn loopWindowProc(hwnd: *void, msg: u32, wp: usize, lp: isize) -> isize {
-    if msg != WM_APP_DISPLAY { return DefWindowProcW(hwnd, msg, wp, lp) }
+    switch msg {
+        case WM_APP_DISPLAY {
+            displaysChanged(hwnd)
+            return 0
+        }
+        case WM_POWERBROADCAST {
+            powerChanged(wp)
+            return 1
+        }
+        case WM_DEVICECHANGE {
+            gamepad.devicesChanged()
+            return 1
+        }
+        case WM_INPUT_DEVICE_CHANGE {
+            raw.handleDeviceChange(wp, lp)
+            return 0
+        }
+        // DefWindowProcW frees the input.
+        case WM_INPUT { raw.handleRawInput(lp) }
+        default { }
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp)
+}
+
+/// WM_POWERBROADCAST. Windows sends the automatic resume after every sleep, and another one when a user is there.
+fn powerChanged(wp: usize) {
+    switch wp {
+        case PBT_APMSUSPEND { core.appEvent(AppEvent.SystemSuspended) }
+        case PBT_APMRESUMEAUTOMATIC { core.appEvent(AppEvent.SystemResumed) }
+        default { }
+    }
+}
+
+fn displaysChanged(hwnd: *void) {
     // Each window posted one for the same change.
     local more = zeroMsg()
     while PeekMessageW(&more, hwnd, WM_APP_DISPLAY, WM_APP_DISPLAY, PM_REMOVE) != 0 {
@@ -104,7 +156,6 @@ export(c) fn loopWindowProc(hwnd: *void, msg: u32, wp: usize, lp: isize) -> isiz
         }
     }
     core.appEvent(AppEvent.MonitorsChanged)
-    return 0
 }
 
 /// A monotonic clock in nanoseconds. It splits the division so that the product cannot overflow.
@@ -122,12 +173,37 @@ fn waitMs(nanos: i64) -> u32 {
     return (ms > LONGEST_WAIT_MS ? LONGEST_WAIT_MS : ms) as u32
 }
 
+/// Waits for a message, at most `nanos` (-1 for as long as it takes). True when one came.
+fn waitForMessage(nanos: i64) -> bool {
+    if nanos > 0 && gServices.timer.start(nanos) {
+        // The timer is handle 0, and a message counts as the one after the handles.
+        local woken = MsgWaitForMultipleObjectsEx(1, &gServices.timer.handle as *void, INFINITE_WAIT, QS_ALLINPUT,
+            MWMO_INPUTAVAILABLE)
+        return woken == WAIT_OBJECT_0 + 1
+    }
+    return MsgWaitForMultipleObjectsEx(0, nil, waitMs(nanos), QS_ALLINPUT, MWMO_INPUTAVAILABLE) == WAIT_OBJECT_0
+}
+
+/// Waits for a message or an event of a gamepad, at most `nanos` (-1 for as long as it takes).
+fn waitForInput(nanos: i64) {
+    local start = nowNanos()
+    while true {
+        local now = nowNanos()
+        if gamepad.poll(now) { return }
+        local left = nanos < 0 ? -1 : nanos - (now - start)
+        if nanos >= 0 && left <= 0 { return }
+        local pads = gamepad.pollInterval(now).unwrapOr(-1)
+        local wait = pads >= 0 && (left < 0 || pads < left) ? pads : left
+        if waitForMessage(wait) { return }
+    }
+}
+
 /// Waits up to `waitNanos` (-1 for as long as it takes), then dispatches every message in the queue. It returns early
 /// when the application asks to exit, and does nothing once the platform is shut down.
 export fn pump(waitNanos: i64) {
     if !gStarted { return }
     freeDead()
-    if waitNanos != 0 { MsgWaitForMultipleObjectsEx(0, nil, waitMs(waitNanos), QS_ALLINPUT, MWMO_INPUTAVAILABLE) }
+    waitForInput(waitNanos)
     local msg = zeroMsg()
     while !core.exitRequested() && PeekMessageW(&msg, nil, 0, 0, PM_REMOVE) != 0 {
         if msg.message == WM_QUIT {
@@ -136,10 +212,18 @@ export fn pump(waitNanos: i64) {
             break
         }
         if takenByMenu(&msg) { continue }
+        markRelease(&msg)
         TranslateMessage(&msg)
         DispatchMessageW(&msg)
     }
     freeDead()
+}
+
+/// Sets the bits that say a key goes up in the lParam of a release. The keyboard always sets them; a program that posts the
+/// message may not. TranslateMessage looks at the bit and not at the message, so without it the release types the character
+/// a second time, and the next key press takes that character for its own.
+fn markRelease(msg: *WinMsg) {
+    if msg.message == WM_KEYUP || msg.message == WM_SYSKEYUP { msg.lParam = msg.lParam | KEY_RELEASED }
 }
 
 /// The key of a menu shortcut belongs to the menu alone, as on macOS: neither its press nor its release reaches the
@@ -184,7 +268,10 @@ export fn shutdown() {
     gStarted = false
     freeDead()
     releaseServices()
-    registerRawMouse(RIDEV_REMOVE)
+    gamepad.stop()
+    raw.stop()
+    delete gServices
+    gServices = nil
     local hwnd = loopWindow()
     setLoopWindow(nil)
     DestroyWindow(hwnd)

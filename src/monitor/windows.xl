@@ -1,8 +1,10 @@
-// The Windows monitor backend: the monitors that EnumDisplayMonitors reports, through the display helpers.
+// The Windows monitor backend: the monitors that EnumDisplayMonitors reports and their video modes, through the display
+// helpers.
 
 from "std" import Vec, Option
-from "../monitor" import MonitorInfo
-from "../platform/windows/display" import appendMonitors, primaryMonitor as primaryOf
+from "../monitor" import MonitorInfo, VideoMode
+from "../platform/windows/display" import appendMonitors, describeMonitor, primaryMonitor as primaryOf
+from "../platform/windows/display_mode" import modesOf
 
 /// Every monitor, the primary one first.
 export fn all() -> Vec<MonitorInfo> {
@@ -12,3 +14,10 @@ export fn all() -> Vec<MonitorInfo> {
 }
 
 export fn primary() -> Option<MonitorInfo> { return primaryOf() }
+
+export fn modes(monitor: *MonitorInfo) -> Vec<VideoMode> {
+    local described = describeMonitor(monitor.native as usize as *void)
+    // Windows would take a missing name for the primary monitor.
+    if described.device[0] == 0 { return Vec<VideoMode>() }
+    return modesOf(&described.device[0])
+}

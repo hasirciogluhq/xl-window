@@ -11,7 +11,7 @@ from "../tray/windows" import showBalloon, removeBalloon
 from "index" import Notification
 
 export fn show(notification: *Notification) -> Option<OsError> {
-    return showBalloon(notification.id, notification.title, notification.body, notification.sound)
+    return showBalloon(notification.id, &notification.title, &notification.body,notification.sound)
 }
 
 export fn remove(id: u32) -> bool { return removeBalloon(id) }

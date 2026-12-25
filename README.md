@@ -15,7 +15,7 @@ There is no Wayland backend. On a Wayland desktop the X11 backend needs XWayland
 ## Example
 
 ```
-from "std" import Option, Result
+from "std" import Option, Result, String
 from "github.com/hasirciogluhq/xl-window" import EventLoop, ActiveEventLoop, ApplicationHandler,
     Window, WindowId, WindowEvent, windowAttributes, logical
 
@@ -24,7 +24,7 @@ class App : ApplicationHandler {
 
     override fn resumed(self, el: *ActiveEventLoop) {
         local attrs = windowAttributes()
-        attrs.title = "hello"
+        attrs.title = String("hello")
         attrs.innerSize = Option.Some(logical(800.0, 600.0))
         switch el.createWindow(&attrs) {
             case Result.Ok(w) { self.window = w }
@@ -56,6 +56,31 @@ class App : ApplicationHandler {
 }
 ```
 
+A program with a loop of its own, such as a game, takes the events itself instead of calling `runApp`:
+
+```
+fn run(el: *EventLoop) {
+    while true {
+        while true {
+            switch el.pollEvent() {
+                case Option.Some(ev) {
+                    switch ev {
+                        case Event.Window(id, windowEvent) { handle(id, &windowEvent) }
+                        case Event.ExitRequested { return }
+                        default { }
+                    }
+                }
+                case Option.None { break }
+            }
+        }
+        step()
+    }
+}
+```
+
+`pollEvent` never waits. `waitEvent(timeoutNanos)` waits for an event that long, with -1 without a limit. Both give a window
+that asked for a redraw one `RedrawRequested` before the `None`. A window is made with `createWindow(&attrs)`.
+
 More in `examples/`: `window.xl` (one window), `multi_window.xl`, `input_logger.xl` (prints every event) and `desktop.xl`
 (menu bar, context menu, tray icon, Dock, clipboard, global shortcut).
 
@@ -65,12 +90,13 @@ Everything is exported from `src/index.xl`; the `index.xl` of each folder docume
 
 | Module | What it has |
 | --- | --- |
-| `loop` | `EventLoop`, `ActiveEventLoop`, `ApplicationHandler`, `ControlFlow`, `EventLoopProxy` |
+| `loop` | `EventLoop` with `runApp`, or `pollEvent` and `waitEvent` that return an `Event`; `ActiveEventLoop`, `ApplicationHandler`, `ControlFlow`, `EventLoopProxy` |
 | `window` | `Window`, `WindowAttributes`: size, position, state, title bar, icon, theme, transparency, material, level, parent |
-| `event` | `WindowEvent`, `DeviceEvent`, `AppEvent` |
-| `input` | `KeyCode`, `NamedKey`, `Key`, `Modifiers`, and `Accelerator` with `parseAccelerator("CmdOrCtrl+Shift+K")` |
+| `event` | `WindowEvent`, `DeviceEvent`, `GamepadEvent`, `AppEvent` |
+| `input` | `KeyCode`, `NamedKey`, `Key`, `Modifiers`, and `Accelerator` with `parseAccelerator(&String("CmdOrCtrl+Shift+K"))` |
 | `cursor` | `CursorIcon`, `CursorGrabMode`; the window has the functions, also for a cursor image |
-| `monitor`, `theme` | `availableMonitors`, `primaryMonitor`, `systemTheme` |
+| `gamepad` | `rumbleGamepad`; the events come to `ApplicationHandler.gamepadEvent` or as `Event.Gamepad` |
+| `monitor`, `theme` | `availableMonitors`, `primaryMonitor`, `videoModes`, `systemTheme` |
 | `menu` | `Menu`, `StandardAction`, `setAppMenu`, `setWindowMenu`, `showContextMenu`, `setMenuItem*` |
 | `tray` | `createTrayIcon`, `TrayIcon`: the menu bar on macOS, the notification area on Windows |
 | `dock` | `setDockIcon`, `setDockBadge`, `setDockProgress`, `setDockMenu`, `setDockVisible`, `setTaskbarOverlay` |
@@ -86,7 +112,9 @@ Rules that hold on every platform:
 - One loop iteration is `newEvents`, the events, one `RedrawRequested` for each window that asked, then `aboutToWait`.
 - An event that comes while a window or device event is handled is delivered after that callback, not inside it.
 - Events use physical pixels, from the top-left, y down.
-- A `str` in an event is valid during the callback only.
+- Text is a `String` everywhere. A `*String` parameter is only read; a `String` parameter, field or result has a new owner.
+- `switch *ev` lends what is in the event: `case WindowEvent.DroppedFile(path) { open(&path) }`. Text that is kept is a
+  `path.clone()`.
 - A window may be closed in any callback, also in one of its own events.
 - What a platform does not have returns `false`, `None` or an error for which `isUnsupported()` is true.
 
@@ -105,7 +133,12 @@ Rules that hold on every platform:
 | Title bar style `Overlay` | yes | no | no |
 | Background material | yes | Windows 11 22H2 | no |
 | `CursorGrabMode.Confined` | no | yes | yes |
-| `HoveredFile` | yes | no, only `DroppedFile` | yes |
+| Files dragged onto a window | yes | yes | yes |
+| Pen: pressure, tilt, eraser | no | yes | no |
+| Gamepads | no | XInput, up to four, with rumble | no |
+| A `DeviceId` for each mouse | no | yes, in `DeviceEvent` | no |
+| Exclusive fullscreen (`setExclusiveFullscreen`) | no | yes | no |
+| `SystemSuspended`, `SystemResumed` | no | yes | no |
 
 macOS:
 
@@ -116,7 +149,12 @@ macOS:
 Windows:
 
 - While the user moves or resizes a window or has a menu open, Windows runs its own loop. Events and redraws go on;
-  `aboutToWait`, `proxyWakeUp` and `WaitUntil` wait until it ends.
+  `aboutToWait`, `proxyWakeUp`, `WaitUntil` and the gamepads wait until it ends.
+- A pen sends `WindowEvent.Pen` and also moves the cursor and clicks, so a program that ignores the event can be used with
+  one.
+- Exclusive fullscreen takes one of the `videoModes` of a monitor. The user's mode comes back, and the window is minimized,
+  while another program is in front.
+- `WaitUntil` is exact to about half a millisecond from Windows 10 1803 on, and up to 16 ms late before it.
 - A window with a parent is minimized and destroyed with it. A key pressed with Alt has no text.
 
 Linux:
@@ -128,8 +166,7 @@ Linux:
 - The scale factor (`Xft.dpi`) and the theme (`GTK_THEME`) are read, but their changes are not reported.
 - Transparency is chosen when the window is created.
 
-Not on any platform: exclusive fullscreen (a change of the video mode), a choice of monitor for fullscreen, and pen
-pressure. `suspended` and `memoryWarning` are never called.
+Not on any platform: a choice of monitor for fullscreen. `suspended` and `memoryWarning` are never called.
 
 ## Building
 
@@ -146,11 +183,14 @@ xl build examples/window.xl --target x86_64-pc-windows-msvc -o window.exe
 ## Tests
 
 ```
-xl test --test             # the unit tests (Linux: add --crt dynamic --link-arg -lX11)
-test/run.sh                # what CI runs: unit tests and a type-check of every backend; on Windows also real windows
-test/run.sh --gui          # macOS: also the examples and the end-to-end test in real windows
-xvfb-run -a test/run.sh    # Linux: the same on a virtual X server
+test/run.sh                          # everything: unit tests, a type-check of every backend, examples, end-to-end test
+xvfb-run -a test/run.sh              # Linux: on a virtual X server
+xl test --test src/core/index.xl     # the unit tests of one file (Linux: add --crt dynamic --link-arg -lX11)
 ```
+
+- A unit test is a `@test fn` at the end of the file it tests.
+- On macOS nothing comes on the screen and no focus is taken: the script sets `XL_WINDOW_HEADLESS=1`, which works for any
+  program of the library. `test/run.sh --gui` shows the windows.
 
 `docs/architecture.md` describes the layout of the source and the contract of a backend.
 

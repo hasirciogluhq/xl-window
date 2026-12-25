@@ -3,53 +3,10 @@
 
 from "std" import Option, String
 from "../image" import Color, rgb
-from "../platform/windows/com" import comInit, CoTaskMemFree, S_OK
+from "../platform/windows/com" import comInit, S_OK
 from "../platform/windows/messages" import atRelease, servicesReleased
 from "../platform/windows/wide" import toWide, fromWideZ, fullPath
 import * from "../platform/windows/win32"
-
-/// SHELLEXECUTEINFOW (shellapi.h), 112 bytes on x64.
-@repr(c)
-export struct ShellExecuteInfoW {
-    cbSize: u32
-    fMask: u32
-    hwnd: *void
-    lpVerb: *u16
-    lpFile: *u16
-    lpParameters: *u16
-    lpDirectory: *u16
-    nShow: i32
-    hInstApp: *void
-    lpIDList: *void
-    lpClass: *u16
-    hkeyClass: *void
-    dwHotKey: u32
-    hIcon: *void
-    hProcess: *void
-}
-
-/// LASTINPUTINFO (winuser.h).
-@repr(c)
-struct LastInputInfo { cbSize: u32, dwTime: u32 }
-
-/// REASON_CONTEXT (minwinbase.h) with a simple string: the union takes 24 bytes on x64, the string is its first word.
-@repr(c)
-export struct ReasonContext { version: u32, flags: u32, reason: *u16, rest: [usize; 2] }
-
-@library("shell32") declare fn ShellExecuteExW(info: *ShellExecuteInfoW) -> i32
-@library("shell32")
-declare fn SHParseDisplayName(name: *u16, ctx: *void, pidl: *void, attrsIn: u32, attrsOut: *u32) -> i32
-@library("shell32") declare fn SHOpenFolderAndSelectItems(folder: *void, count: u32, items: *void, flags: u32) -> i32
-@library("user32") declare fn MessageBeep(kind: u32) -> i32
-@library("user32") declare fn GetLastInputInfo(info: *LastInputInfo) -> i32
-@library("user32") declare fn EnumThreadWindows(tid: u32, proc: usize, param: isize) -> i32
-@library("kernel32") declare fn GetTickCount() -> u32
-@library("kernel32") declare fn CloseHandle(h: *void) -> i32
-@library("kernel32")
-declare fn GetUserPreferredUILanguages(flags: u32, count: *u32, buf: *u16, units: *u32) -> i32
-@library("kernel32") declare fn PowerCreateRequest(context: *ReasonContext) -> *void
-@library("kernel32") declare fn PowerSetRequest(request: *void, kind: i32) -> i32
-@library("dwmapi") declare fn DwmGetColorizationColor(color: *u32, opaque: *i32) -> i32
 
 /// No message box of the shell when the file cannot be opened: the caller gets false.
 const SEE_MASK_FLAG_NO_UI: u32 = 0x400
@@ -69,19 +26,20 @@ const INVALID_HANDLE_VALUE: usize = 0xFFFFFFFFFFFFFFFF
 /// True when the shell may get `text` as a file or a URL. A quote would end the argument in the command line of the
 /// program that opens it, and a NUL would cut off what the caller checked. Neither a file name nor a valid URL has a
 /// quote or a control character.
-export fn isPlain(text: str) -> bool {
-    for c in text {
+export fn isPlain(text: *String) -> bool {
+    for i in 0..text.length() {
+        local c = text.at(i)
         if c < 0x20 || c == 0x7F || c == b'"' { return false }
     }
     return true
 }
 
 /// Runs the shell's "open" on a URL or a path.
-fn shellOpen(target: str) -> bool {
+fn shellOpen(target: *String) -> bool {
     if !isPlain(target) { return false }
     // Some handlers of the shell are COM objects. The others work without it, so a failure is no reason to stop.
     comInit()
-    local verb = toWide("open")
+    local verb = toWide(&String("open"))
     local file = toWide(target)
     local info = ShellExecuteInfoW {
         cbSize: sizeOf(ShellExecuteInfoW) as u32,
@@ -104,12 +62,12 @@ fn shellOpen(target: str) -> bool {
 }
 
 /// Opens a URL; the index lets only http, https and mailto through.
-export fn open(url: str) -> bool { return shellOpen(url) }
+export fn open(url: *String) -> bool { return shellOpen(url) }
 
-export fn openPath(path: str) -> bool { return shellOpen(path) }
+export fn openPath(path: *String) -> bool { return shellOpen(path) }
 
 /// Selects the file in its folder in the Explorer.
-export fn reveal(path: str) -> bool {
+export fn reveal(path: *String)-> bool {
     if !isPlain(path) || !comInit() { return false }
     local full = fullPath(path)
     local item: *void = nil
@@ -123,8 +81,8 @@ export fn beep() { MessageBeep(BEEP_DEFAULT) }
 
 /// The accent color of the settings, or the color of the window frames, which Windows derives from it.
 export fn accentColor() -> Option<Color> {
-    local key = toWide("Software\\Microsoft\\Windows\\DWM")
-    local name = toWide("AccentColor")
+    local key = toWide(&String("Software\\Microsoft\\Windows\\DWM"))
+    local name = toWide(&String("AccentColor"))
     local abgr: u32 = 0
     local size: u32 = 4
     if RegGetValueW(HKEY_CURRENT_USER as usize as *void, key.get(0), name.get(0), RRF_RT_REG_DWORD, nil, &abgr as *void,
@@ -163,7 +121,7 @@ global gAwake: *void = nil
 global gAwakeEnds: bool = false
 
 /// Keeps the display and the system awake. `reason` is what `powercfg /requests` shows.
-export fn keepAwake(awake: bool, reason: str) -> bool {
+export fn keepAwake(awake: bool, reason: *String) -> bool {
     if servicesReleased() { return false }
     // The new request comes before the old one ends, so there is no gap when only the reason changes.
     local old = gAwake
@@ -181,7 +139,7 @@ export fn keepAwake(awake: bool, reason: str) -> bool {
 }
 
 /// A request that holds the display and the system on until its handle is closed; nil when Windows refuses it.
-fn powerRequest(reason: str) -> *void {
+fn powerRequest(reason: *String) -> *void {
     local text = toWide(reason)
     local context = ReasonContext {
         version: POWER_REQUEST_CONTEXT_VERSION, flags: POWER_REQUEST_CONTEXT_SIMPLE_STRING, reason: text.get(0),
@@ -221,3 +179,52 @@ export(c) fn firstVisible(hwnd: *void, out: isize) -> i32 {
 
 /// Windows does not hide an application as a whole.
 export fn hide() -> bool { return false }
+
+// ---- tests --------------------------------------------------------------------------------------------------------
+
+#if test
+// Only what changes nothing a person sees: nothing is opened, and there is no sound.
+from "std" import assert
+
+@test fn structuresHaveTheSizesOfTheHeaders() {
+    assert!(sizeOf(ShellExecuteInfoW) == 112 && offsetOf(ShellExecuteInfoW, hProcess) == 104)
+    assert!(sizeOf(ReasonContext) == 32 && offsetOf(ReasonContext, reason) == 8)
+}
+
+@test fn theShellGetsNoQuoteAndNoControlCharacter() {
+    assert!(isPlain(&String("https://example.com/a?b=c%20d&e#f")) && isPlain(&String("C:\\Dökümanlar\\a b.txt")))
+    assert!(!isPlain(&String("https://example.com/\" --flag")))
+    assert!(!isPlain(&String("a\0b")) && !isPlain(&String("a\nb")))
+    // These are refused before the shell sees them, so nothing opens.
+    assert!(!open(&String("https://example.com/\"")) && !openPath(&String("a\0b")) && !reveal(&String("a\"b")))
+}
+
+@test fn aPathThatDoesNotExistIsNotRevealed() {
+    assert!(!reveal(&String("C:\\xl-window-no-such-folder\\no-such-file")))
+}
+
+@test fn theIdleTimeIsNotNegative() {
+    switch idleNanos() {
+        case Option.Some(n) { assert!(n >= 0) }
+        case Option.None { assert!(false) }
+    }
+}
+
+@test fn theLanguageIsATag() {
+    switch preferredLanguage() {
+        case Option.Some(tag) { assert!(tag.length() >= 2 && tag.at(2) == b'-') }
+        case Option.None { assert!(false) }
+    }
+}
+
+@test fn theAccentColorIsOpaqueWhenKnown() {
+    switch accentColor() {
+        case Option.Some(c) { assert!(c.a == 255) }
+        case Option.None { }
+    }
+}
+
+@test fn withoutAWindowThereIsNothingToActivate() {
+    assert!(!activate() && !hide())
+}
+#endif

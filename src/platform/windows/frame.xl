@@ -5,22 +5,17 @@
 // minimize animation and the system menu work. Its frame goes away because WM_NCCALCSIZE gives the client area the
 // whole window (window/windows_nonclient.xl).
 
-from "std" import Option
+from "std" import Option, Result
 from "../../dpi" import Size, sizeToPhysical
 from "../../window" import Fullscreen, WindowLevel, BackgroundMaterial, BUTTON_CLOSE, BUTTON_MINIMIZE, BUTTON_MAXIMIZE
 from "../../window/windows_geometry" import Extent, pixels, clampExtent
+from "../../error" import OsError
 from "../../event" import Theme
-from "state" import WinState, scaleOf, clientSize, dpiOf, zeroRect
-from "display" import readSystemTheme, monitorInfoOf
+from "../../monitor" import VideoMode
+from "state" import WinState, scaleOf, clientSize, dpiOf, zeroRect, endVideoMode, stillOpen
+from "display" import readSystemTheme, monitorInfoOf, describeMonitor
+from "display_mode" import ModeChange
 import * from "win32"
-
-@library("user32") declare fn GetMenu(hwnd: *void) -> *void
-@library("gdi32") declare fn CreateRectRgn(left: i32, top: i32, right: i32, bottom: i32) -> *void
-@library("dwmapi") declare fn DwmEnableBlurBehindWindow(hwnd: *void, blur: *BlurBehind) -> i32
-
-/// DWM_BLURBEHIND (dwmapi.h).
-@repr(c)
-struct BlurBehind { flags: u32, enable: i32, region: *void, transitionOnMaximized: i32 }
 
 const DWM_BB_ENABLE: u32 = 1
 const DWM_BB_BLURREGION: u32 = 2
@@ -146,8 +141,10 @@ export fn applyLevel(st: *WinState) {
     SetWindowPos(st.hwnd, levelAfter(st.level), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)
 }
 
-/// Enters fullscreen `mode` (Borderless or Simple): a window without a frame that covers the monitor it is on.
+/// Enters fullscreen `mode` (Borderless or Simple): a window without a frame that covers the monitor it is on. It ends an
+/// exclusive one.
 export fn enterFullscreen(st: *WinState, mode: Fullscreen) {
+    endVideoMode(st)
     if !isFullscreen(st) {
         if IsIconic(st.hwnd) != 0 && IsWindowVisible(st.hwnd) != 0 { ShowWindow(st.hwnd, SW_RESTORE) }
         GetWindowPlacement(st.hwnd, &st.savedPlacement)
@@ -163,6 +160,43 @@ export fn enterFullscreen(st: *WinState, mode: Fullscreen) {
     coverMonitor(st)
 }
 
+/// Covers the monitor the window is on and gives the monitor the video mode `mode`. When the monitor refuses it, the window
+/// goes back to what it was.
+export fn enterExclusive(st: *WinState, mode: *VideoMode) -> Result<(), OsError> {
+    local before = st.fullscreen
+    // Before the change of the mode, which moves the windows.
+    enterFullscreen(st, Fullscreen.Borderless)
+    local monitor = describeMonitor(MonitorFromWindow(st.hwnd, MONITOR_DEFAULTTONEAREST))
+    local change = new ModeChange(&monitor.device[0], mode)
+    switch change.apply() {
+        case Result.Ok { }
+        case Result.Err(e) {
+            delete change
+            if before == Fullscreen.Windowed { leaveFullscreen(st) }
+            return Result.Err(e)
+        }
+    }
+    st.videoMode = change
+    coverMonitor(st)
+    return Result.Ok(())
+}
+
+/// The video mode follows the focus: the user gets the own mode back while another program is in front, and the window,
+/// which has the size of the other mode, goes out of the way.
+export fn pauseExclusive(st: *WinState) {
+    if st.videoMode == nil { return }
+    st.videoMode.pause()
+    if stillOpen(st) && isFullscreen(st) { ShowWindow(st.hwnd, SW_MINIMIZE) }
+}
+
+/// Sets the video mode of a window in exclusive fullscreen again.
+export fn resumeExclusive(st: *WinState) {
+    if st.videoMode == nil { return }
+    // Refused, the window covers the monitor in the mode it has.
+    st.videoMode.apply()
+    if stillOpen(st) && isFullscreen(st) { coverMonitor(st) }
+}
+
 /// Gives a fullscreen window the size of the monitor it is on.
 export fn coverMonitor(st: *WinState) {
     local mon = monitorInfoOf(MonitorFromWindow(st.hwnd, MONITOR_DEFAULTTONEAREST))
@@ -173,6 +207,7 @@ export fn coverMonitor(st: *WinState) {
 /// Leaves fullscreen: the frame and the placement come back. A hidden window stays hidden.
 export fn leaveFullscreen(st: *WinState) {
     if !isFullscreen(st) { return }
+    endVideoMode(st)
     if IsIconic(st.hwnd) != 0 && IsWindowVisible(st.hwnd) != 0 { ShowWindow(st.hwnd, SW_RESTORE) }
     st.fullscreen = Fullscreen.Windowed
     local visible = currentStyle(st.hwnd) & WS_VISIBLE

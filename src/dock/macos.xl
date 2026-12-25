@@ -3,11 +3,12 @@
 // The progress bar is drawn by a content view of the Dock tile: the application icon, then a track and a fill along the
 // lower part of the tile. Indeterminate progress fills the whole bar and does not move. Paused is orange, failed red.
 
+from "std" import String
 from "../handle" import RawWindowHandle
 from "../image" import Image
 from "../menu" import Menu
 from "../menu/macos" import buildMenu, unregisterMenu, releaseLater
-from "../platform/macos/app" import app, newClass, addMethod, nsImageOf, setDockMenuObject
+from "../platform/macos/app" import app, isHeadless, newClass, addMethod, nsImageOf, setDockMenuObject
 from "../platform/macos/objc" import cls, sel, send, msgP, msgI, msgRect, msgRetRect, nsString, nsRect, NSRect,
     objc_registerClassPair
 from "index" import Progress
@@ -53,16 +54,16 @@ export fn setIcon(icon: *Image) -> bool {
     return true
 }
 
-/// The badge text on the Dock icon; "" removes it.
-export fn setBadge(text: str) -> bool {
+/// The badge text on the Dock icon; an empty one removes it.
+export fn setBadge(text: *String) -> bool {
     local tile = send(app(), "dockTile")
     if tile == nil { return false }
-    msgP(tile, sel("setBadgeLabel:"), text.len == 0 ? nil : nsString(text))
+    msgP(tile, sel("setBadgeLabel:"), text.length() == 0 ? nil : nsString(text))
     return true
 }
 
 /// Windows only: the Dock has no overlay.
-export fn setOverlay(window: RawWindowHandle, icon: *Image, description: str) -> bool { return false }
+export fn setOverlay(window: RawWindowHandle, icon: *Image, description: *String) -> bool { return false }
 
 /// Items above the standard ones in the Dock menu; nil removes them.
 export fn setMenu(menu: *Menu) -> bool {
@@ -83,6 +84,7 @@ export fn setMenu(menu: *Menu) -> bool {
 export fn setVisible(visible: bool) -> bool {
     local nsApp = app()
     if nsApp == nil { return false }
+    if isHeadless() { return true }
     return msgIRetB(nsApp, sel("setActivationPolicy:"), visible ? POLICY_REGULAR : POLICY_ACCESSORY) != 0
 }
 
@@ -151,3 +153,58 @@ fn drawBar(bounds: NSRect, fraction: f64, color: *u8) {
     send(send(cls("NSColor"), color), "setFill")
     NSRectFill(nsRect(x, y, width * fraction, height))
 }
+
+// ---- tests ------------------------------------------------------------------------------------
+
+#if test
+// The tests go through the public functions.
+from "std" import assert, Result, Vec
+from "../image" import imageFromRgba
+from "../platform/macos/app" import initApp
+from "../platform/macos/objc" import objc_autoreleasePoolPush, objc_autoreleasePoolPop
+from "index" import setDockBadge, setDockProgress, setDockIcon, setDockMenu, setDockVisible, setTaskbarOverlay
+
+@test fn theDockTakesItsBadgeProgressAndIcon() {
+    local pool = objc_autoreleasePoolPush()
+    defer objc_autoreleasePoolPop(pool)
+    initApp()
+    assert!(app() != nil)
+    assert!(setDockBadge(&String("3")))
+    assert!(setDockBadge(&String()))
+    assert!(setDockProgress(RawWindowHandle.Unavailable, Progress.Normal(0.5)))
+    assert!(setDockProgress(RawWindowHandle.Unavailable, Progress.Paused(0.25)))
+    assert!(setDockProgress(RawWindowHandle.Unavailable, Progress.Failed(2.0)))
+    assert!(setDockProgress(RawWindowHandle.Unavailable, Progress.Indeterminate))
+    assert!(setDockProgress(RawWindowHandle.Unavailable, Progress.None))
+    local bytes: [u8; 16] = [255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 0, 0, 0, 0]
+    local pixels = Vec<u8>()
+    for b in bytes { pixels.push(*b) }
+    switch imageFromRgba(2, 2, pixels) {
+        case Result.Ok(image) {
+            assert!(setDockIcon(&image))
+        }
+        case Result.Err(e) { assert!(false) }
+    }
+    assert!(setDockIcon(nil))
+    // The overlay is a Windows feature.
+    assert!(!setTaskbarOverlay(RawWindowHandle.Unavailable, nil, &String()))
+}
+
+@test fn theDockMenuIsSetAndCleared() {
+    local pool = objc_autoreleasePoolPush()
+    defer objc_autoreleasePoolPop(pool)
+    initApp()
+    local menu = Menu(String())
+    menu.add(1, String("Open"), &String())
+    assert!(setDockMenu(&menu))
+    assert!(setDockMenu(nil))
+}
+
+@test fn theDockCanBeHiddenAndShownAgain() {
+    local pool = objc_autoreleasePoolPush()
+    defer objc_autoreleasePoolPop(pool)
+    initApp()
+    assert!(setDockVisible(false))
+    assert!(setDockVisible(true))
+}
+#endif

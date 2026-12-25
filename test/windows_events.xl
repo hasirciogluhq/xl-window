@@ -50,9 +50,9 @@ fn scan(code: isize) -> isize { return code << 16 }
 fn point(x: i32, y: i32) -> isize { return ((y & 0xFFFF) << 16 | (x & 0xFFFF)) as isize }
 
 /// The logical key as text: a character as it is, a name in <>, a dead key as ^ and its number.
-fn keyText(k: Key) -> String {
-    switch k {
-        case Key.Character(text) { return String(text) }
+fn keyText(k: *Key) -> String {
+    switch *k {
+        case Key.Character(text) { return text.clone() }
         case Key.Named(name) { return format("<{}>", namedKeyName(name)) }
         case Key.Dead(c) { return format("^{}", c) }
         case Key.Unidentified(code) { return String("?") }
@@ -130,12 +130,12 @@ class Check : ApplicationHandler {
 
     fn open(self, title: str) -> *Window {
         local attrs = windowAttributes()
-        attrs.title = title
+        attrs.title = String(title)
         attrs.innerSize = Option.Some(physical(300, 200))
         switch self.el.createWindow(&attrs) {
             case Result.Ok(w) { return w }
             case Result.Err(e) {
-                println("FAIL createWindow: {} (code {})", e.message, e.code)
+                println("FAIL createWindow: {} (code {})", &e.message, e.code)
                 self.failures += 1
                 return nil
             }
@@ -204,7 +204,7 @@ class Check : ApplicationHandler {
             case 17 {
                 self.late = self.open("late")
                 w.close()
-                self.check(!w.isOpen() && w.title() == "", "a closed window answers")
+                self.check(!w.isOpen() && w.title().equals(""), "a closed window answers")
             }
             default { }
         }
@@ -328,9 +328,9 @@ class Check : ApplicationHandler {
 
     /// A menu bar takes a part of the window, and its shortcuts take their keys.
     fn actMenu(self) {
-        local item = Menu("&Test")
-        item.add(ITEM_PLAIN, "Plain", "F9")
-        local bar = Menu("")
+        local item = Menu(String("&Test"))
+        item.add(ITEM_PLAIN, String("Plain"), &String("F9"))
+        local bar = Menu(String())
         bar.submenu(item)
         self.check(setWindowMenu(self.window.rawWindowHandle(), &bar), "setWindowMenu")
         self.window.requestInnerSize(physical(480, 320))
@@ -346,9 +346,9 @@ class Check : ApplicationHandler {
         // A second window whose menu item closes it.
         self.second = self.open("menu")
         if self.second == nil { return }
-        local closing = Menu("&Close")
-        closing.add(ITEM_CLOSE, "Close", "F8")
-        local other = Menu("")
+        local closing = Menu(String("&Close"))
+        closing.add(ITEM_CLOSE, String("Close"), &String("F8"))
+        local other = Menu(String())
         other.submenu(closing)
         setWindowMenu(self.second.rawWindowHandle(), &other)
         PostMessageW(hwndOf(self.second), WM_KEYDOWN, 0x77, scan(0x42))
@@ -462,9 +462,9 @@ class Check : ApplicationHandler {
 
     /// Alt+J from a menu bar. Windows opens the bar when Alt goes up and it saw no other key.
     fn actAltShortcut(self) {
-        local item = Menu("&Test")
-        item.add(ITEM_ALT, "Alt", "Alt+J")
-        local bar = Menu("")
+        local item = Menu(String("&Test"))
+        item.add(ITEM_ALT, String("Alt"), &String("Alt+J"))
+        local bar = Menu(String())
         bar.submenu(item)
         setWindowMenu(self.window.rawWindowHandle(), &bar)
         self.holdKeys(false, true)
@@ -492,13 +492,13 @@ class Check : ApplicationHandler {
     override fn resumed(self, el: *ActiveEventLoop) {
         self.el = el
         local attrs = windowAttributes()
-        attrs.title = "xl-window e2e"
+        attrs.title = String("xl-window e2e")
         attrs.innerSize = Option.Some(logical(400.0, 300.0))
         attrs.position = Option.Some(Position.Physical(PhysicalPosition { x: 200, y: 200 }))
         switch el.createWindow(&attrs) {
             case Result.Ok(w) { self.window = w }
             case Result.Err(e) {
-                println("FAIL createWindow: {} (code {})", e.message, e.code)
+                println("FAIL createWindow: {} (code {})", &e.message, e.code)
                 self.failures += 1
                 el.exit()
                 return
@@ -511,10 +511,10 @@ class Check : ApplicationHandler {
         self.check(s.width as f64 == 400.0 * scale && s.height as f64 == 300.0 * scale, "innerSize is 400x300 logical")
         local at = self.window.outerPosition()
         self.check(at.x == 200 && at.y == 200, "position")
-        self.check(self.window.title() == "xl-window e2e", "title")
-        self.window.setTitle("\xC3\xA7\xF0\x9F\x98\x80")
-        self.check(self.window.title() == "\xC3\xA7\xF0\x9F\x98\x80", "setTitle outside ASCII")
-        self.window.setTitle("xl-window e2e")
+        self.check(self.window.title().equals("xl-window e2e"), "title")
+        self.window.setTitle(&String("\xC3\xA7\xF0\x9F\x98\x80"))
+        self.check(self.window.title().equals("\xC3\xA7\xF0\x9F\x98\x80"), "setTitle outside ASCII")
+        self.window.setTitle(&String("xl-window e2e"))
         self.proxy = el.createProxy()
         self.deadline = el.nowNanos() + RUN_LIMIT_NANOS
     }
@@ -556,14 +556,14 @@ class Check : ApplicationHandler {
                 self.note(format("item {}", item).asStr())
                 if item == ITEM_CLOSE { self.second.close() }
             }
-            default { self.note(appEventName(ev)) }
+            default { self.note(appEventName(ev).asStr()) }
         }
     }
 
     override fn windowEvent(self, el: *ActiveEventLoop, id: WindowId, ev: *WindowEvent) {
         if id.id != self.mainId {
             self.note(format("2:{}", windowEventName(ev)).asStr())
-            if self.closeOn.len > 0 && windowEventName(ev) == self.closeOn {
+            if self.closeOn.len > 0 && windowEventName(ev).equals(self.closeOn) {
                 self.closeOn = ""
                 self.second.close()
             }
@@ -594,19 +594,19 @@ class Check : ApplicationHandler {
                 }
             }
             case WindowEvent.RedrawRequested { self.redraw() }
-            default { self.note(windowEventName(ev)) }
+            default { self.note(windowEventName(ev).asStr()) }
         }
     }
 
     fn noteKey(self, k: *KeyEvent) {
-        local name = "?"
+        local name = String("?")
         switch k.physicalKey {
             case PhysicalKey.Code(code) { name = keyCodeName(code) }
             case PhysicalKey.Unidentified { }
         }
         local sign = k.state == ElementState.Pressed ? "+" : "-"
-        local logicalText = keyText(k.logicalKey)
-        self.note(format("{}{} {} [{}]{}", sign, name, logicalText.asStr(), k.text, k.repeat ? " repeat" : "").asStr())
+        local logicalText = keyText(&k.logicalKey)
+        self.note(format("{}{} {} [{}]{}", sign, &name, &logicalText, &k.text, k.repeat ? " repeat" : "").asStr())
     }
 
     fn redraw(self) {
@@ -641,7 +641,7 @@ const VK_RETURN: usize = 0x0D
     app.check(app.step > LAST_STEP, "every step ran")
     if app.late != nil {
         app.check(!app.late.isOpen(), "the loop closes the window that is left")
-        app.late.setTitle("gone")
+        app.late.setTitle(&String("gone"))
         app.late.setFullscreen(Fullscreen.Borderless)
         delete app.late
     }

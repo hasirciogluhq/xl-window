@@ -1,11 +1,11 @@
 // Notifications on Linux: the desktops take them over D-Bus, which this library does not speak. Every function refuses.
 
-from "std" import Option
+from "std" import Option, String
 from "../error" import OsError, unsupported
 from "index" import Notification
 
 export fn show(notification: *Notification) -> Option<OsError> {
-    return Option.Some(unsupported("notifications are not supported on Linux"))
+    return Option.Some(unsupported(String("notifications are not supported on Linux")))
 }
 
 export fn remove(id: u32) -> bool { return false }

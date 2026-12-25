@@ -5,18 +5,14 @@
 // would change the dead-key state the system keeps. WM_CHAR without a key (Alt and digits on the keypad, text that
 // another program injects) reaches `handleChar`.
 
-from "std" import Option, fromParts
-import "../core" as core
+from "std" import Option, String
 from "index" import logicalKeyOf
-from "keyboard" import PhysicalKey, KeyCode, Key, MOD_SHIFT, MOD_CONTROL, MOD_ALT, MOD_SUPER, MODKEY_LSHIFT,
+from "keyboard" import PhysicalKey, KeyCode, Key, NamedKey, MOD_SHIFT, MOD_CONTROL, MOD_ALT, MOD_SUPER, MODKEY_LSHIFT,
     MODKEY_RSHIFT, MODKEY_LCONTROL, MODKEY_RCONTROL, MODKEY_LALT, MODKEY_RALT, MODKEY_LSUPER, MODKEY_RSUPER
 from "keymap/windows" import windowsScanCodeToKey, windowsVirtualKeyToNamed
 from "../platform/windows/state" import WinState, stillOpen
-from "../platform/windows/text" import utf16ToUtf8
+from "../platform/windows/wide" import fromWide
 import * from "../platform/windows/win32"
-
-@library("user32") declare fn GetMessageTime() -> i32
-@library("user32") declare fn MapVirtualKeyW(code: u32, kind: u32) -> u32
 
 const WM_QUIT: u32 = 0x0012
 const PM_NOREMOVE: u32 = 0
@@ -106,13 +102,10 @@ fn takeTyped(hwnd: *void) -> Typed {
     return typed
 }
 
-/// The event text of `len` units, "" for none and for a control character (Ctrl and a letter, Enter, Tab).
-fn textOf(units: *u16, len: usize) -> str {
-    if len == 0 || units[0] < 0x20 || units[0] == 0x7F { return "" }
-    // Three bytes per unit at most, and the NUL.
-    local utf8: [u8; 49] = [0; 49]
-    local n = utf16ToUtf8(units, len, &utf8[0], 49)
-    return core.intern(fromParts(&utf8[0], n))
+/// The event text of `len` units, empty for none and for a control character (Ctrl and a letter, Enter, Tab).
+fn textOf(units: *u16, len: usize) -> String {
+    if len == 0 || units[0] < 0x20 || units[0] == 0x7F { return String() }
+    return fromWide(units, len)
 }
 
 /// The units are one character, not what a failed dead key and the next key gave together.
@@ -126,7 +119,8 @@ fn characterOf(vk: u32, sc: u32, state: *u8) -> Option<Key> {
     local n = ToUnicode(vk, sc, state, &units[0], 8, KEEP_KEY_STATE)
     if n < 0 { return Option.Some(Key.Dead(units[0] as u32)) }
     local text = textOf(&units[0], n as usize)
-    return text.len > 0 ? Option.Some(Key.Character(text)) : Option.None
+    if text.length() == 0 { return Option.None }
+    return Option.Some(Key.Character(text))
 }
 
 /// The character the layout has on a key, with Shift and Caps Lock but without Control and Alt: Ctrl+Q is the logical
@@ -168,7 +162,7 @@ fn physicalOf(vk: u32, lp: isize) -> PhysicalKey {
 }
 
 /// The logical key of a press or a release of `vk`; `typed` is what a press typed.
-fn logicalOf(physical: PhysicalKey, vk: u32, sc: u32, typed: *Typed, text: str) -> Key {
+fn logicalOf(physical: PhysicalKey, vk: u32, sc: u32, typed: *Typed, text: *String) -> Key {
     if typed.dead != 0 {
         gDeadKey = vk
         gDeadChar = typed.dead
@@ -178,7 +172,7 @@ fn logicalOf(physical: PhysicalKey, vk: u32, sc: u32, typed: *Typed, text: str) 
         gDeadKey = 0
         return Key.Dead(gDeadChar as u32)
     }
-    if text.len > 0 && isOneCharacter(typed) { return logicalKeyOf(physical, Key.Character(text)) }
+    if text.length() > 0 && isOneCharacter(typed) { return logicalKeyOf(physical, Key.Character(text.clone())) }
     return logicalKeyOf(physical, layoutKey(vk, sc))
 }
 
@@ -199,11 +193,11 @@ export fn handleKey(st: *WinState, msg: u32, wp: usize, lp: isize) {
 
     local physical = physicalOf(vk, lp)
     local text = textOf(&typed.units[0], typed.len)
-    local logical = logicalOf(physical, vk, ((lp >> 16) & 0xFF) as u32, &typed, text)
     // Windows sends only the release of Print Screen.
     if vk == VK_SNAPSHOT && !down && !st.input.held[KeyCode.PrintScreen as usize] {
-        st.input.key(physical, logical, "", true)
+        st.input.key(physical, Key.Named(NamedKey.PrintScreen), String(), true)
     }
+    local logical = logicalOf(physical, vk, ((lp >> 16) & 0xFF) as u32, &typed, &text)
     st.input.key(physical, logical, text, down)
 }
 
@@ -223,8 +217,8 @@ export fn handleChar(st: *WinState, wp: usize) {
     }
     st.highSurrogate = 0
     local text = textOf(&units[0], len)
-    if text.len == 0 { return }
+    if text.length() == 0 { return }
     local physical = PhysicalKey.Unidentified(0)
-    st.input.key(physical, Key.Character(text), text, true)
-    st.input.key(physical, Key.Character(text), "", false)
+    st.input.key(physical, Key.Character(text.clone()), text.clone(), true)
+    st.input.key(physical, Key.Character(text), String(), false)
 }

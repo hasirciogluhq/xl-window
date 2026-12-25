@@ -11,6 +11,8 @@ from "../../cursor" import CursorIcon, CursorGrabMode
 from "../../event" import Theme
 from "../../input" import InputState
 from "../../window" import Fullscreen, WindowLevel, BackgroundMaterial, BUTTONS_ALL
+from "display_mode" import ModeChange
+from "drop_target" import FileDrops
 import * from "win32"
 
 /// What the backend keeps for one window.
@@ -32,6 +34,8 @@ export struct WinState {
     /// The BUTTON_* bits of `enabledButtons`.
     buttons: u32
     fullscreen: Fullscreen
+    /// The video mode of exclusive fullscreen; nil outside it.
+    videoMode: *ModeChange
     /// The placement to restore when leaving fullscreen; its `showCmd` says whether the window is maximized then.
     savedPlacement: WindowPlacementW
     /// Whether a hidden window is maximized once it is shown.
@@ -82,6 +86,10 @@ export struct WinState {
     /// The composition area in client coordinates, `imeSet` once `setImeCursorArea` was called.
     imeSet: bool
     imeArea: WinRect
+    /// The target of file drops; nil when OLE refused it, and once the window is destroyed.
+    drops: *FileDrops
+    /// The pointer id of the pen that touches the window.
+    penDown: Option<u32>
 }
 
 /// A new record for the window `id`, not yet attached to a native window.
@@ -98,6 +106,7 @@ export fn newRecord(id: u64, hinstance: *void) -> *WinState {
         movable: true,
         buttons: BUTTONS_ALL,
         fullscreen: Fullscreen.Windowed,
+        videoMode: nil,
         savedPlacement: WindowPlacementW {
             length: 44,
             flags: 0,
@@ -137,8 +146,26 @@ export fn newRecord(id: u64, hinstance: *void) -> *WinState {
         imeAllowed: false,
         composing: false,
         imeSet: false,
-        imeArea: WinRect { left: 0, top: 0, right: 0, bottom: 0 }
+        imeArea: WinRect { left: 0, top: 0, right: 0, bottom: 0 },
+        drops: nil,
+        penDown: Option.None
     }
+}
+
+/// WM_DESTROY: gives back what needs the native window or changed more than it, the drop target and the video mode.
+export fn releaseNative(st: *WinState) {
+    if st.drops != nil { delete st.drops }
+    st.drops = nil
+    endVideoMode(st)
+}
+
+/// Gives the monitor the user's video mode back, when the window changed it.
+export fn endVideoMode(st: *WinState) {
+    if st.videoMode == nil { return }
+    // Cleared first: the change sends messages to the window.
+    local mode = st.videoMode
+    st.videoMode = nil
+    delete mode
 }
 
 /// The record stored in the window `hwnd`, nil when there is none.

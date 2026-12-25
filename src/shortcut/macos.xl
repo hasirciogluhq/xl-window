@@ -4,7 +4,7 @@
 // The handler sends `AppEvent.Shortcut(id, state)` for a key press (`kEventHotKeyPressed`) and a release. It answers
 // `eventNotHandledErr` for a hot key that this module did not register.
 
-from "std" import Vec, Option
+from "std" import Vec, Option, String
 from "../error" import OsError, osError
 from "../event" import AppEvent, ElementState
 from "../core" import appEvent
@@ -128,16 +128,16 @@ fn installHandler(s: *ShortcutState) -> bool {
 /// (it is taken, or not allowed). `id` must not be registered already: `registerShortcut` removes it first.
 export fn registerKey(id: u32, keys: Accelerator) -> Option<OsError> {
     local code = macosKeyCodeOf(keys.key)
-    if code == NO_KEY_CODE { return Option.Some(osError("this key has no macOS key code")) }
+    if code == NO_KEY_CODE { return Option.Some(osError(String("this key has no macOS key code"))) }
     local s = state()
-    if !installHandler(s) { return Option.Some(osError("the shortcut handler could not be installed")) }
+    if !installHandler(s) { return Option.Some(osError(String("the shortcut handler could not be installed"))) }
     local ref: *void = nil
     local status = RegisterEventHotKey(code as u32, carbonModifiers(keys.modifiers),
         HotKeyId { signature: SIGNATURE, id: id }, GetApplicationEventTarget(), 0, &ref)
     if status != 0 {
         return Option.Some(OsError {
             code: status as i64,
-            message: "the system refused the shortcut: it is taken or not allowed",
+            message: String("the system refused the shortcut: it is taken or not allowed"),
         })
     }
     s.keys.push(HotKey { id: id, ref: ref })
@@ -170,3 +170,41 @@ export fn sendHotKeyEvent(id: u32, pressed: bool) -> i32 {
     ReleaseEvent(event)
     return status
 }
+
+// ---- tests ------------------------------------------------------------------------------------
+
+#if test
+// The key combination is one no program uses, so the registration cannot take a shortcut of the user.
+from "std" import assert
+from "../input/accelerator" import accelerator
+from "../input/keyboard" import KeyCode
+
+@test fn anExoticShortcutIsRegisteredDeliveredAndRemoved() {
+    // Control, Option, Shift and Command with F19.
+    local keys = accelerator(MOD_SUPER | MOD_CONTROL | MOD_ALT | MOD_SHIFT, KeyCode.F19)
+    assert!(!registerKey(4242, keys).isSome())
+    // The handler takes the press and the release of its own id, and leaves other ids to the system.
+    assert!(sendHotKeyEvent(4242, true) == 0)
+    assert!(sendHotKeyEvent(4242, false) == 0)
+    assert!(sendHotKeyEvent(4243, true) != 0)
+    assert!(unregister(4242))
+    assert!(!unregister(4242))
+    assert!(sendHotKeyEvent(4242, true) != 0)
+}
+
+@test fn aKeyWithoutMacCodeIsRefused() {
+    switch registerKey(4244, accelerator(0, KeyCode.PrintScreen)) {
+        case Option.Some(e) { assert!(!e.isUnsupported()) }
+        case Option.None { assert!(false) }
+    }
+    assert!(!unregister(4244))
+}
+
+@test fn modifiersMapToCarbonBits() {
+    assert!(carbonModifiers(0) == 0)
+    assert!(carbonModifiers(MOD_SUPER) == 256)
+    assert!(carbonModifiers(MOD_SHIFT) == 512)
+    assert!(carbonModifiers(MOD_ALT) == 2048)
+    assert!(carbonModifiers(MOD_CONTROL) == 4096)
+}
+#endif

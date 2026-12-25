@@ -4,14 +4,12 @@
 // checked after a call that sends.
 
 from "std" import Option, String, Vec
-from "std/str" import fromParts
-from "../core" import intern
 from "../cursor/linux" import resumeGrab, suspendGrab, holdLocked
 from "../event" import MouseButton, MouseScrollDelta, TouchPhase, Ime
 from "keyboard" import Key, NamedKey, PhysicalKey, MOD_SHIFT, MOD_CONTROL, MOD_ALT, MOD_SUPER
 from "keymap/linux" import linuxEvdevToKey, x11KeysymToNamed, x11DeadKeyCodePoint
 from "../platform/linux/state" import XWin, xs
-from "../platform/linux/text" import appendCodePoint, latin1ToUtf8, keysymCodePoint, isTypedText
+from "../platform/linux/text" import appendCodePoint, latin1ToUtf8, keysymCodePoint, isTypedText, textOfParts
 from "../platform/linux/xlib" import evU32, evI32, evU64, X_SHIFT_MASK, X_CONTROL_MASK, X_MOD1_MASK, X_MOD4_MASK,
     X_NOTIFY_NORMAL, X_NOTIFY_GRAB, X_NOTIFY_UNGRAB, X_NOTIFY_INFERIOR, X_NOTIFY_POINTER, X_BUFFER_OVERFLOW,
     X_LOOKUP_CHARS, X_LOOKUP_KEYSYM, X_LOOKUP_BOTH, Xutf8LookupString, XLookupString, XSetICFocus, XUnsetICFocus
@@ -64,8 +62,8 @@ export fn wheelDeltaOf(button: u32) -> Option<MouseScrollDelta> {
 /// What a key event means in the keyboard layout.
 struct Lookup {
     keysym: u32
-    /// UTF-8, "" for none; in the storage of `intern`.
-    text: str
+    /// UTF-8, empty for none.
+    text: String
 }
 
 /// Reads a key event through the input context, or through XLookupString for a release (Xlib allows only presses with
@@ -75,23 +73,23 @@ fn lookup(x: *XWin, ev: *u8, pressed: bool) -> Lookup {
     local keysym: u64 = 0
     if !pressed || x.ic == nil {
         local n = XLookupString(ev, &room[0], TEXT_BYTES, &keysym, nil)
-        local text = latin1ToUtf8(fromParts(&room[0], n as usize))
+        local text = latin1ToUtf8(&textOfParts(&room[0], n as usize))
         // XLookupString knows only Latin-1; the keysym names the characters of the other alphabets.
         local c = keysymCodePoint(keysym as u32)
         if n == 0 && c > 0xFF { appendCodePoint(&text, c) }
-        return Lookup { keysym: keysym as u32, text: intern(text.asStr()) }
+        return Lookup { keysym: keysym as u32, text: text }
     }
     local status: i32 = 0
     local n = Xutf8LookupString(x.ic, ev, &room[0], TEXT_BYTES, &keysym, &status)
-    local text = ""
+    local text = String()
     if status == X_BUFFER_OVERFLOW {
         // `n` is the size the text needs, and nothing was written.
         local more = Vec<u8>()
         for i in 0..n { more.push(0) }
         n = Xutf8LookupString(x.ic, ev, more.get(0), n, &keysym, &status)
-        if status == X_LOOKUP_CHARS || status == X_LOOKUP_BOTH { text = intern(fromParts(more.get(0), n as usize)) }
+        if status == X_LOOKUP_CHARS || status == X_LOOKUP_BOTH { text = textOfParts(more.get(0), n as usize) }
     } else if status == X_LOOKUP_CHARS || status == X_LOOKUP_BOTH {
-        text = intern(fromParts(&room[0], n as usize))
+        text = textOfParts(&room[0], n as usize)
     }
     // The keysym is not set for a text alone.
     if status != X_LOOKUP_KEYSYM && status != X_LOOKUP_BOTH { keysym = 0 }
@@ -99,7 +97,7 @@ fn lookup(x: *XWin, ev: *u8, pressed: bool) -> Lookup {
 }
 
 /// The logical key: a name, a dead key, the text, or the character of the keysym when the key types nothing (Ctrl+A).
-fn logicalKey(found: Lookup) -> Key {
+fn logicalKey(found: *Lookup) -> Key {
     if found.keysym == KEYSYM_SPACE { return Key.Named(NamedKey.Space) }
     switch x11KeysymToNamed(found.keysym) {
         case Option.Some(name) { return Key.Named(name) }
@@ -107,22 +105,22 @@ fn logicalKey(found: Lookup) -> Key {
     }
     local dead = x11DeadKeyCodePoint(found.keysym)
     if dead != 0 { return Key.Dead(dead) }
-    if isTypedText(found.text) { return Key.Character(found.text) }
+    if isTypedText(&found.text) { return Key.Character(found.text.clone()) }
     local c = keysymCodePoint(found.keysym)
     if c == 0 { return Key.Unidentified(found.keysym) }
     local text = String()
     appendCodePoint(&text, c)
-    return Key.Character(intern(text.asStr()))
+    return Key.Character(text)
 }
 
 /// Text the input method finished: it comes as a press of the keycode 0. With `Ime` events off (an accent composed
 /// with a dead key, for example) it is the text of a key without a position.
-fn onComposed(x: *XWin, text: str) {
-    if text.len == 0 { return }
+fn onComposed(x: *XWin, text: *String) {
+    if text.length() == 0 { return }
     if x.imeAllowed {
-        x.input.ime(Ime.Commit(text))
+        x.input.ime(Ime.Commit(text.clone()))
     } else {
-        x.input.key(PhysicalKey.Unidentified(0), Key.Character(text), text, true)
+        x.input.key(PhysicalKey.Unidentified(0), Key.Character(text.clone()), text.clone(), true)
     }
 }
 
@@ -130,7 +128,10 @@ fn onComposed(x: *XWin, text: str) {
 export fn onKey(x: *XWin, ev: *u8, pressed: bool) {
     local keycode = evU32(ev, 84)
     if keycode < KEYCODE_OFFSET {
-        if pressed { onComposed(x, lookup(x, ev, true).text) }
+        if pressed {
+            local composed = lookup(x, ev, true)
+            onComposed(x, &composed.text)
+        }
         return
     }
     if pressed { xs().inputTime = evU64(ev, 56) }
@@ -138,7 +139,8 @@ export fn onKey(x: *XWin, ev: *u8, pressed: bool) {
     // Read before anything is sent: the callback may close the window and with it the input context.
     local found = lookup(x, ev, pressed)
     x.input.trackModifierKey(physical, pressed, modifierBits(evU32(ev, 80)))
-    x.input.key(physical, logicalKey(found), pressed && isTypedText(found.text) ? found.text : "", pressed)
+    local typed = pressed && isTypedText(&found.text) ? found.text.clone() : String()
+    x.input.key(physical, logicalKey(&found), typed, pressed)
 }
 
 // ---- pointer ------------------------------------------------------------------------------------
@@ -189,3 +191,58 @@ export fn onFocus(x: *XWin, ev: *u8, focused: bool) {
     }
     x.input.setFocused(focused)
 }
+
+// ---- tests ------------------------------------------------------------------------------------
+
+#if test
+from "std" import assert
+from "../shortcut/linux" import stateBitsOf
+
+@test fn modifiersBothWays() {
+    assert!(modifierBits(0) == 0)
+    // CapsLock (2) and NumLock (16) are no modifiers of an event.
+    assert!(modifierBits(2 | 16) == 0)
+    local all: u32 = MOD_SHIFT | MOD_CONTROL | MOD_ALT | MOD_SUPER
+    // Shift 1, Control 4, Alt (Mod1) 8, Super (Mod4) 64.
+    assert!(modifierBits(77) == all)
+    assert!(stateBitsOf(all) == 77)
+    assert!(stateBitsOf(0) == 0)
+}
+
+fn isOther(button: MouseButton, number: u16) -> bool {
+    switch button {
+        case MouseButton.Other(n) { return n == number }
+        default { return false }
+    }
+}
+
+@test fn buttons() {
+    switch mouseButtonOf(2) {
+        case MouseButton.Middle { }
+        default { assert!(false) }
+    }
+    switch mouseButtonOf(9) {
+        case MouseButton.Forward { }
+        default { assert!(false) }
+    }
+    assert!(isOther(mouseButtonOf(10), 10))
+}
+
+fn scrolls(button: u32, x: f32, y: f32) -> bool {
+    switch wheelDeltaOf(button) {
+        case Option.Some(delta) {
+            switch delta {
+                case MouseScrollDelta.LineDelta(dx, dy) { return dx == x && dy == y }
+                default { return false }
+            }
+        }
+        case Option.None { return false }
+    }
+}
+
+@test fn wheelButtons() {
+    assert!(scrolls(4, 0.0, 1.0) && scrolls(5, 0.0, -1.0))
+    assert!(scrolls(6, 1.0, 0.0) && scrolls(7, -1.0, 0.0))
+    assert!(wheelDeltaOf(1).isNone() && wheelDeltaOf(8).isNone())
+}
+#endif

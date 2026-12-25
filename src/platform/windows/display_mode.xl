@@ -1,0 +1,102 @@
+// The video modes of a Windows monitor, and the change of the mode for a window in exclusive fullscreen.
+
+from "std" import Vec, Result, String
+from "../../dpi" import PhysicalSize
+from "../../error" import OsError
+from "../../monitor" import VideoMode
+import * from "win32"
+
+const DM_PELSWIDTH: u32 = 0x00080000
+const DM_PELSHEIGHT: u32 = 0x00100000
+const DM_DISPLAYFREQUENCY: u32 = 0x00400000
+/// In `displayFlags`: the mode is interlaced.
+const DM_INTERLACED: u32 = 0x00000002
+/// The mode ends with the program, whatever happens to it.
+const CDS_FULLSCREEN: u32 = 0x00000004
+const DISP_CHANGE_SUCCESSFUL: i32 = 0
+const MILLIHERTZ: u32 = 1000
+
+fn emptyMode() -> DevModeW {
+    return DevModeW {
+        deviceName: [0; 32], specVersion: 0, driverVersion: 0, size: sizeOf(DevModeW) as u16, driverExtra: 0, fields: 0,
+        position: WinPoint { x: 0, y: 0 }, orientation: 0, fixedOutput: 0, printer: [0; 5], formName: [0; 32], logPixels: 0,
+        bitsPerPel: 0, width: 0, height: 0, displayFlags: 0, frequency: 0, reserved: [0; 8]
+    }
+}
+
+/// The refresh rate of a mode in millihertz. 0 and 1 stand for the default rate of the hardware, which is not told.
+fn millihertzOf(mode: *DevModeW) -> u32 { return mode.frequency > 1 ? mode.frequency * MILLIHERTZ : 0 }
+
+/// The refresh rate of the display device now in millihertz, 0 when Windows does not tell.
+export fn currentRefreshRate(device: *u16) -> u32 {
+    local now = emptyMode()
+    return EnumDisplaySettingsExW(device, ENUM_CURRENT_SETTINGS, &now, 0) == 0 ? 0 : millihertzOf(&now)
+}
+
+/// The modes the display device has with the colours it uses now, in the order of Windows.
+export fn modesOf(device: *u16) -> Vec<VideoMode> {
+    local modes = Vec<VideoMode>()
+    local now = emptyMode()
+    if EnumDisplaySettingsExW(device, ENUM_CURRENT_SETTINGS, &now, 0) == 0 { return modes }
+    local mode = emptyMode()
+    local i: u32 = 0
+    while EnumDisplaySettingsExW(device, i, &mode, 0) != 0 {
+        i += 1
+        if mode.bitsPerPel != now.bitsPerPel || (mode.displayFlags & DM_INTERLACED) != 0 { continue }
+        local found = VideoMode {
+            size: PhysicalSize { width: mode.width, height: mode.height }, refreshRateMillihertz: millihertzOf(&mode)
+        }
+        // Modes that differ only in how the panel scales them look the same here.
+        if !contains(&modes, &found) { modes.push(found) }
+    }
+    return modes
+}
+
+fn contains(modes: *Vec<VideoMode>, wanted: *VideoMode) -> bool {
+    for m in modes {
+        if m.size.width == wanted.size.width && m.size.height == wanted.size.height
+            && m.refreshRateMillihertz == wanted.refreshRateMillihertz { return true }
+    }
+    return false
+}
+
+/// The video mode a window in exclusive fullscreen has set. The user's mode comes back when it is dropped, and with `pause`
+/// while the window is not in front.
+export class ModeChange {
+    device: [u16; 32]
+    mode: DevModeW
+    active: bool
+
+    fn init(self, device: *u16, wanted: *VideoMode) {
+        for i in 0..self.device.len { self.device[i] = device[i] }
+        self.mode = emptyMode()
+        self.mode.width = wanted.size.width
+        self.mode.height = wanted.size.height
+        self.mode.fields = DM_PELSWIDTH | DM_PELSHEIGHT
+        if wanted.refreshRateMillihertz != 0 {
+            self.mode.frequency = wanted.refreshRateMillihertz / MILLIHERTZ
+            self.mode.fields |= DM_DISPLAYFREQUENCY
+        }
+        self.active = false
+    }
+
+    fn drop(self) { self.pause() }
+
+    /// Sets the mode. The error has the DISP_CHANGE_* code of Windows.
+    fn apply(self) -> Result<(), OsError> {
+        if self.active { return Result.Ok(()) }
+        // Set first: the change sends messages, and a callback may end the fullscreen, which drops this object.
+        self.active = true
+        local status = ChangeDisplaySettingsExW(&self.device[0], &self.mode, nil, CDS_FULLSCREEN, nil)
+        if status == DISP_CHANGE_SUCCESSFUL { return Result.Ok(()) }
+        self.active = false
+        return Result.Err(OsError { code: status as i64, message: String("the monitor refused the video mode") })
+    }
+
+    /// Gives the user's mode back until the next `apply`.
+    fn pause(self) {
+        if !self.active { return }
+        self.active = false
+        ChangeDisplaySettingsExW(&self.device[0], nil, nil, 0, nil)
+    }
+}

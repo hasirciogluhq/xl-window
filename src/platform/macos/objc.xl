@@ -11,6 +11,7 @@
 // same C layout, but xlc passes and returns a struct of nested float structs wrongly on arm64
 // (it is not classified as a homogeneous float aggregate); see README.md, "Compiler issues".
 
+from "std" import String
 from "std/str" import fromC
 
 @repr(c) export struct NSPoint { x: f64, y: f64 }
@@ -146,18 +147,18 @@ export fn send(r: *void, name: *u8) -> *void { return msg(r, sel_registerName(na
 /// `[r name a]`.
 export fn send1(r: *void, name: *u8, a: *void) -> *void { return msgP(r, sel_registerName(name), a) }
 
-/// An autoreleased NSString holding the UTF-8 bytes of `s`.
-export fn nsString(s: str) -> *void {
+/// An autoreleased NSString with a copy of the UTF-8 bytes of `s`.
+export fn nsString(s: *String) -> *void {
+    local bytes = s.asStr()
     local o = msg(objc_getClass("NSString"), sel_registerName("alloc"))
-    o = msgPUU(o, sel_registerName("initWithBytes:length:encoding:"), s.ptr as *void, s.len as u64, 4)
+    o = msgPUU(o, sel_registerName("initWithBytes:length:encoding:"), bytes.ptr as *void, bytes.len as u64, 4)
     return msg(o, sel_registerName("autorelease"))
 }
 
-/// The UTF-8 bytes of an NSString, valid while the string lives (the current autorelease
-/// pool); "" for nil.
-export fn strOf(ns: *void) -> str {
-    if ns == nil { return "" }
+/// A copy of the text of an NSString, empty for nil.
+export fn stringOf(ns: *void) -> String {
+    if ns == nil { return String() }
     local p = msg(ns, sel_registerName("UTF8String")) as *u8
-    if p == nil { return "" }
-    return fromC(p)
+    if p == nil { return String() }
+    return String(fromC(p))
 }

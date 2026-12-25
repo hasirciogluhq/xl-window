@@ -4,7 +4,7 @@
 // The notifications are here too, because Windows shows a balloon only for an icon of the notification area: a visible
 // icon of the application, or one this file adds for as long as the balloon is there.
 
-from "std" import Vec, Option, Result
+from "std" import Vec, Option, Result, String
 from "../core" import appEvent
 from "../dpi" import PhysicalPosition, PhysicalSize
 from "../error" import OsError, osError
@@ -14,42 +14,9 @@ from "../menu" import Menu
 from "../menu/windows" import menuBuild, menuRelease, menuTrackAt
 from "../platform/windows/icon" import iconOf
 from "../platform/windows/messages" import WM_TRAY, messageWindow, setTrayHandler, setTaskbarHandler, atRelease
-from "../platform/windows/text" import utf8ToUtf16
+from "../platform/windows/wide" import copyWide
 import * from "../platform/windows/win32"
 from "index" import TrayRect
-
-/// The sizes of szTip, szInfo and szInfoTitle in units, the NUL included. Longer text is cut between characters.
-const TIP_UNITS = 128
-const INFO_UNITS = 256
-const TITLE_UNITS = 64
-
-/// NOTIFYICONDATAW (shellapi.h), 976 bytes on x64.
-@repr(c)
-export struct NotifyIconDataW {
-    cbSize: u32
-    hWnd: *void
-    uID: u32
-    uFlags: u32
-    uCallbackMessage: u32
-    hIcon: *void
-    szTip: [u16; TIP_UNITS]
-    dwState: u32
-    dwStateMask: u32
-    szInfo: [u16; INFO_UNITS]
-    /// A union with uTimeout, which Windows no longer reads.
-    uVersion: u32
-    szInfoTitle: [u16; TITLE_UNITS]
-    dwInfoFlags: u32
-    guidItem: [u8; 16]
-    hBalloonIcon: *void
-}
-
-/// NOTIFYICONIDENTIFIER (shellapi.h), 40 bytes on x64.
-@repr(c)
-export struct NotifyIconIdentifier { cbSize: u32, hWnd: *void, uID: u32, guidItem: [u8; 16] }
-
-@library("shell32") declare fn Shell_NotifyIconW(message: u32, data: *NotifyIconDataW) -> i32
-@library("shell32") declare fn Shell_NotifyIconGetRect(id: *NotifyIconIdentifier, rect: *WinRect) -> i32
 
 const NIM_ADD: u32 = 0
 const NIM_MODIFY: u32 = 1
@@ -211,14 +178,14 @@ fn removeIcon(rec: *TrayRec) {
 
 /// Adds an icon; `id` comes back in its events. Windows shows the image as it is, `template` is for macOS.
 export fn create(id: u32, icon: *Image, template: bool) -> Result<*void, OsError> {
-    if !prepare() { return Result.Err(osError("the window of the services cannot be made")) }
+    if !prepare() { return Result.Err(osError(String("the window of the services cannot be made"))) }
     local handle = iconOf(icon, false, 0, 0)
-    if handle == nil { return Result.Err(osError("the icon cannot be made")) }
+    if handle == nil { return Result.Err(osError(String("the icon cannot be made"))) }
     local rec = newRec(id, newUid(), handle)
     if !addIcon(rec) {
         DestroyIcon(handle)
         delete rec
-        return Result.Err(osError("the notification area refused the icon"))
+        return Result.Err(osError(String("the notification area refused the icon")))
     }
     gIcons.push(rec)
     return Result.Ok(rec as *void)
@@ -230,10 +197,10 @@ export fn destroy(native: *void) {
     if rec != nil { removeIcon(rec) }
 }
 
-export fn setTooltip(native: *void, text: str) -> bool {
+export fn setTooltip(native: *void, text: *String) -> bool {
     local rec = recOf(native)
     if rec == nil { return false }
-    utf8ToUtf16(text.ptr, text.len, &rec.tip[0], TIP_UNITS)
+    copyWide(text, &rec.tip[0], TIP_UNITS)
     return update(rec)
 }
 
@@ -258,7 +225,7 @@ export fn setVisible(native: *void, visible: bool) -> bool {
 }
 
 /// Windows shows no text beside the icon.
-export fn setTitle(native: *void, title: str) -> bool { return false }
+export fn setTitle(native: *void, title: *String) -> bool { return false }
 
 /// Replaces the popup menu of an icon; nil removes it.
 export fn setMenu(native: *void, menu: *Menu) -> bool {
@@ -334,21 +301,25 @@ fn trayEvent(uid: u32, event: u32, anchor: u32) {
 // ---- notifications ------------------------------------------------------------------------------------------------
 
 /// Shows the notification `id` in a balloon. One icon has one balloon, so an earlier one of this icon goes first.
-export fn showBalloon(id: u32, title: str, body: str, sound: bool) -> Option<OsError> {
-    if title.len == 0 && body.len == 0 { return Option.Some(osError("the notification has no text")) }
+export fn showBalloon(id: u32, title: *String, body: *String, sound: bool) -> Option<OsError> {
+    if title.length() == 0 && body.length() == 0 {
+        return Option.Some(osError(String("the notification has no text")))
+    }
     local rec = balloonIcon()
-    if rec == nil { return Option.Some(osError("the notification area refused the icon of the notification")) }
+    if rec == nil {
+        return Option.Some(osError(String("the notification area refused the icon of the notification")))
+    }
     if rec.balloon.isSome() { clearBalloon(rec) }
     local data = dataOf(rec)
     data.uFlags = NIF_INFO
     data.dwInfoFlags = NIIF_INFO | (sound ? 0 : NIIF_NOSOUND)
+    copyWide(title, &data.szInfoTitle[0], TITLE_UNITS)
+    copyWide(body, &data.szInfo[0], INFO_UNITS)
     // An empty text would remove the balloon, so a notification with a title only gets a blank.
-    local text = body.len == 0 ? " " : body
-    utf8ToUtf16(title.ptr, title.len, &data.szInfoTitle[0], TITLE_UNITS)
-    utf8ToUtf16(text.ptr, text.len, &data.szInfo[0], INFO_UNITS)
+    if body.length() == 0 { data.szInfo[0] = b' ' as u16 }
     if Shell_NotifyIconW(NIM_MODIFY, &data) == 0 {
         if rec.uid == BALLOON_UID { removeIcon(rec) }
-        return Option.Some(osError("the notification area refused the notification"))
+        return Option.Some(osError(String("the notification area refused the notification")))
     }
     rec.balloon = Option.Some(id)
     return Option.None
@@ -407,3 +378,87 @@ fn balloonIcon() -> *TrayRec {
     gIcons.push(rec)
     return rec
 }
+
+// ---- tests --------------------------------------------------------------------------------------------------------
+
+#if test
+// One icon is there for a moment. No notification is shown.
+from "std" import assert
+import "../core" as core
+from "../event" import StartCause
+from "../image" import imageFromRgba
+
+/// The number of TrayClicked events, and the id of the last one.
+global gClicks: u32 = 0
+global gLastId: u32 = 0
+
+fn record(m: *core.Message) {
+    switch *m {
+        case core.Message.App(ev) {
+            switch ev {
+                case AppEvent.TrayClicked(id, button) {
+                    gClicks += 1
+                    gLastId = id
+                }
+                default { }
+            }
+        }
+        default { }
+    }
+}
+
+fn startCause() -> StartCause { return StartCause.Init }
+
+@test fn structuresHaveTheSizesOfTheHeaders() {
+    assert!(sizeOf(NotifyIconDataW) == 976)
+    assert!(offsetOf(NotifyIconDataW, szInfo) == 304 && offsetOf(NotifyIconDataW, guidItem) == 952)
+    assert!(sizeOf(NotifyIconIdentifier) == 40)
+}
+
+@test fn onlyClicksAreButtons() {
+    assert!(buttonOf(0x0400).isSome() && buttonOf(0x007B).isSome() && buttonOf(0x0208).isSome())
+    // WM_MOUSEMOVE, WM_LBUTTONUP (NIN_SELECT follows it) and NIN_BALLOONSHOW.
+    assert!(buttonOf(0x0200).isNone() && buttonOf(0x0202).isNone() && buttonOf(0x0402).isNone())
+}
+
+@test fn anAnchorMayBeNegative() {
+    local p = anchorPoint(0x0010FFF0)
+    assert!(p.x == -16 && p.y == 16)
+}
+
+@test fn anIconIsAddedChangedAndRemoved() {
+    core.start(record, startCause)
+    defer core.stop()
+    local pixels = Vec<u8>()
+    for b in [255, 0, 0, 255] { pixels.push(*b as u8) }
+    switch imageFromRgba(1, 1, pixels) {
+        case Result.Ok(image) {
+            switch create(7001, &image, false) {
+                case Result.Ok(native) {
+                    local long = String()
+                    for i in 0..200 { long.append("😀") }
+                    assert!(setTooltip(native, &String("xl-window test")) && setTooltip(native, &long))
+                    assert!(setVisible(native, false) && setVisible(native, true) && setIcon(native, &image, false))
+                    // Its id is the first one, 1, in the high word. A move of the mouse is no click.
+                    SendMessageW(messageWindow(), WM_TRAY, 0, 0x10200)
+                    assert!(gClicks == 0)
+                    SendMessageW(messageWindow(), WM_TRAY, 0, 0x10400)
+                    assert!(gClicks == 1 && gLastId == 7001)
+                    destroy(native)
+                    SendMessageW(messageWindow(), WM_TRAY, 0, 0x10400)
+                    assert!(gClicks == 1)
+                    assert!(!setTooltip(native, &String("gone")) && rect(native).isNone())
+                    destroy(native)
+                }
+                case Result.Err(e) { assert!(false) }
+            }
+        }
+        case Result.Err(e) { assert!(false) }
+    }
+}
+
+@test fn whatIsNotThereIsRefused() {
+    assert!(!setTitle(nil, &String("x")) && !setVisible(nil, true) && !removeBalloon(1))
+    assert!(showBalloon(1, &String(), &String(), false).isSome())
+}
+#endif

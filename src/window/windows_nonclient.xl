@@ -12,12 +12,6 @@ from "../platform/windows/frame" import outerSizeFor, extentOf, isFrameless, isF
 from "windows_proc" import classNameWide
 import * from "../platform/windows/win32"
 
-@library("user32") declare fn GetSystemMetricsForDpi(index: i32, dpi: u32) -> i32
-@library("user32") declare fn MonitorFromRect(rect: *WinRect, flags: u32) -> *void
-
-@library("user32") declare fn FindWindowExW(parent: *void, after: *void, cls: *u16, title: *u16) -> *void
-@library("user32") declare fn GetWindow(hwnd: *void, cmd: u32) -> *void
-
 /// GetWindow: the owner of a window (winuser.h).
 const GW_OWNER: u32 = 4
 /// The width of a resize border is that of the frame and of the padding around it (winuser.h).

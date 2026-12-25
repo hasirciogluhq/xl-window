@@ -10,12 +10,14 @@
 //     local app = new App()
 //     defer delete app
 //     return el.runApp(app as *ApplicationHandler)
+//
+// A program with a loop of its own takes the same events from `pollEvent` or `waitEvent` instead.
 
 from "std" import Vec, Option, Result, Box
 import "../core" as core
 from "../core" import Message
 from "../error" import OsError
-from "../event" import WindowEvent, DeviceEvent, AppEvent, DeviceId, StartCause, Theme
+from "../event" import WindowEvent, DeviceEvent, GamepadEvent, AppEvent, DeviceId, GamepadId, StartCause, Theme
 from "../handle" import RawDisplayHandle
 from "../monitor" import MonitorInfo
 import "../monitor" as monitor
@@ -41,6 +43,22 @@ export enum ControlFlow {
     WaitUntil(i64)
 }
 
+/// What `EventLoop.pollEvent` and `EventLoop.waitEvent` return.
+export enum Event {
+    /// An event of the window.
+    Window(WindowId, WindowEvent)
+    /// Raw device input.
+    Device(DeviceId, DeviceEvent)
+    /// An event of a gamepad.
+    Gamepad(GamepadId, GamepadEvent)
+    /// An event of no window: a menu item, the tray, a global shortcut, the activation of the application.
+    App(AppEvent)
+    /// An `EventLoopProxy` woke the loop.
+    ProxyWakeUp
+    /// The system or the user ends the program. It comes once, and no event follows it.
+    ExitRequested
+}
+
 /// The application. Derive from it and override the callbacks you need; every callback has an empty default.
 export class ApplicationHandler {
     /// The start of a loop iteration, before its other callbacks.
@@ -57,6 +75,9 @@ export class ApplicationHandler {
 
     /// Raw device input.
     virtual fn deviceEvent(self, el: *ActiveEventLoop, device: DeviceId, ev: *DeviceEvent) { }
+
+    /// An event of the gamepad `id`.
+    virtual fn gamepadEvent(self, el: *ActiveEventLoop, id: GamepadId, ev: *GamepadEvent) { }
 
     /// An event of no window: a menu item, the tray, a global shortcut, the activation of the application.
     virtual fn appEvent(self, el: *ActiveEventLoop, ev: *AppEvent) { }
@@ -142,6 +163,7 @@ fn deliver(m: *Message) {
         case Message.Start(cause) { el.handler.newEvents(el, cause) }
         case Message.Window(id, ev) { el.handler.windowEvent(el, WindowId { id: id }, &ev) }
         case Message.Device(id, ev) { el.handler.deviceEvent(el, DeviceId { id: id }, &ev) }
+        case Message.Gamepad(id, ev) { el.handler.gamepadEvent(el, GamepadId { id: id }, &ev) }
         case Message.App(ev) { el.handler.appEvent(el, &ev) }
     }
 }
@@ -164,31 +186,107 @@ fn startCause() -> StartCause {
     }
 }
 
-/// The event loop. Make one on the main thread and call `runApp` once.
+fn eventOf(m: Message) -> Option<Event> {
+    switch m {
+        // Only `runApp` has iterations.
+        case Message.Start(_) { return Option.None }
+        case Message.Window(id, ev) { return Option.Some(Event.Window(WindowId { id: id }, ev)) }
+        case Message.Device(id, ev) { return Option.Some(Event.Device(DeviceId { id: id }, ev)) }
+        case Message.Gamepad(id, ev) { return Option.Some(Event.Gamepad(GamepadId { id: id }, ev)) }
+        case Message.App(ev) { return Option.Some(Event.App(ev)) }
+    }
+}
+
+/// The event loop. Make one on the main thread, then either call `runApp` once, or take the events with `pollEvent` and
+/// `waitEvent`. In the second case the end of the `EventLoop` closes the windows that are still open.
 export class EventLoop {
     /// On the heap: `gActive` points at it while the loop runs, and the `EventLoop` itself may be a local.
     active: Box<ActiveEventLoop>
     failure: Option<OsError>
     started: bool
+    /// The program takes the events itself.
+    pulling: bool
+    /// `ExitRequested` was returned.
+    ended: bool
+    /// The redraws of this round of `pollEvent` were returned.
+    drawn: bool
 
     fn init(self) {
         self.active = Box<ActiveEventLoop>()
         self.active.set(ActiveEventLoop())
         self.failure = backend.init()
         self.started = false
+        self.pulling = false
+        self.ended = false
+        self.drawn = false
+    }
+
+    fn drop(self) {
+        if self.pulling { finish() }
     }
 
     /// False when the platform could not start (no display, for example); `error` says why.
     fn isAvailable(self) -> bool { return self.failure.isNone() }
 
-    fn error(self) -> Option<OsError> { return self.failure }
+    fn error(self) -> Option<OsError> { return self.failure.map(|e| e.clone()) }
 
     fn setControlFlow(self, flow: ControlFlow) { self.active.get().flow = flow }
 
     fn createProxy(self) -> EventLoopProxy { return EventLoopProxy { valid: true } }
 
-    /// Runs the loop until `ActiveEventLoop.exit` is called. Returns 0, or 1 when the platform could not start or a loop
-    /// already ran.
+    /// The next event, `None` when there is none now. Never waits. A window that asked for a redraw gets one
+    /// `RedrawRequested` before each `None`, so `while` over the events of a frame ends. `None` as well when the platform
+    /// could not start or `runApp` was called.
+    fn pollEvent(self) -> Option<Event> { return self.waitEvent(0) }
+
+    /// The next event, waiting for it at most `timeoutNanos`; -1 waits as long as it takes. `None` when the time is over,
+    /// after `Event.ExitRequested`, and in the cases where `pollEvent` has none.
+    fn waitEvent(self, timeoutNanos: i64) -> Option<Event> {
+        if !self.startPulling() { return Option.None }
+        local start = timeoutNanos > 0 ? backend.nowNanos() : 0
+        while true {
+            switch core.next() {
+                case Option.Some(m) { return eventOf(m) }
+                case Option.None { }
+            }
+            if core.exitRequested() { return self.exitEvent() }
+            local left = timeoutNanos
+            if timeoutNanos > 0 {
+                left = timeoutNanos - (backend.nowNanos() - start)
+                if left < 0 { left = 0 }
+            }
+            backend.pump(core.redrawPending() || core.wakePending() ? 0 : left)
+            if timeoutNanos != 0 || !self.drawn {
+                self.drawn = core.redrawPending()
+                core.deliverRedraws()
+            }
+            if core.messageQueued() || core.exitRequested() { continue }
+            if core.takeWake() { return Option.Some(Event.ProxyWakeUp) }
+            if left == 0 {
+                self.drawn = false
+                return Option.None
+            }
+        }
+    }
+
+    /// Makes the program the one that takes the events. False when it cannot be.
+    fn startPulling(self) -> bool {
+        if self.pulling { return true }
+        if !self.isAvailable() || self.started || gActive != nil { return false }
+        self.started = true
+        self.pulling = true
+        core.startPulling()
+        return true
+    }
+
+    fn exitEvent(self) -> Option<Event> {
+        if self.ended { return Option.None }
+        self.ended = true
+        return Option.Some(Event.ExitRequested)
+    }
+
+    /// Runs the loop until `ActiveEventLoop.exit` is called. Returns 0, or 1 when the platform could not start, a loop
+    /// already ran or the program took events with `pollEvent`.
     fn runApp(self, app: *ApplicationHandler) -> i32 {
         if !self.isAvailable() || self.started || gActive != nil { return 1 }
         self.started = true
@@ -222,12 +320,16 @@ export class EventLoop {
             app.exiting(el)
             core.leave()
         }
-        core.stop()
-        closeWindows()
-        backend.shutdown()
+        finish()
         gActive = nil
         return 0
     }
+}
+
+fn finish() {
+    core.stop()
+    closeWindows()
+    backend.shutdown()
 }
 
 /// Closes the windows the application left open, while the backend still runs. Their `Window` objects stay valid and do

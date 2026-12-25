@@ -1,7 +1,7 @@
 // macOS monitors: the screens of AppKit as `MonitorInfo`. The primary screen is the first one AppKit lists;
 // its menu bar and the Dock are outside the work area.
 
-from "std" import Vec, Option
+from "std" import Vec, Option, String
 from "../dpi" import PhysicalPosition, PhysicalSize
 from "../monitor" import MonitorInfo
 from "../platform/macos/objc" import cls, sel, send, nsString, msgP, msgPRetB, msgRetI, msgRetRect, msgRetU,
@@ -16,7 +16,7 @@ export fn monitorOf(screen: *void, primary: bool, primaryHeight: f64) -> Monitor
     local s = screenScale(screen)
     // The CGDirectDisplayID, an NSNumber under the key NSScreenNumber.
     local native: u64 = 0
-    local num = msgP(send(screen, "deviceDescription"), sel("objectForKey:"), nsString("NSScreenNumber"))
+    local num = msgP(send(screen, "deviceDescription"), sel("objectForKey:"), nsString(&String("NSScreenNumber")))
     if num != nil { native = msgRetU32(num, sel("unsignedIntValue")) as u64 }
     // maximumFramesPerSecond is macOS 12; an older system reports 0.
     local fps: i64 = 0

@@ -1,7 +1,7 @@
 // Global shortcuts of the Windows backend, RegisterHotKey on the window of the services, and the two translations the
 // menus share with them: the virtual key of a `KeyCode` and the modifiers that are down now.
 
-from "std" import Vec, Option
+from "std" import Vec, Option, String
 from "../error" import OsError, osError, unsupported
 from "../event" import AppEvent, ElementState
 from "../core" import appEvent
@@ -9,9 +9,6 @@ from "../input/keyboard" import KeyCode, MOD_SHIFT, MOD_CONTROL, MOD_ALT, MOD_SU
 from "../input/accelerator" import Accelerator
 from "../platform/windows/messages" import messageWindow, setHotkeyHandler, atRelease
 import * from "../platform/windows/win32"
-
-@library("user32") declare fn RegisterHotKey(hwnd: *void, id: i32, mods: u32, vk: u32) -> i32
-@library("user32") declare fn UnregisterHotKey(hwnd: *void, id: i32) -> i32
 
 // The modifiers of RegisterHotKey (winuser.h: MOD_ALT, MOD_CONTROL, MOD_SHIFT, MOD_WIN).
 const HOTKEY_ALT: u32 = 0x1
@@ -34,22 +31,22 @@ global gNextId: u32 = 1
 /// Registers `keys` under the application's `id`, which must not be registered (the index removes an earlier one).
 export fn registerKey(id: u32, keys: Accelerator) -> Option<OsError> {
     local vk = vkOfKey(keys.key)
-    if vk == 0 { return Option.Some(unsupported("this key cannot be a global shortcut")) }
+    if vk == 0 { return Option.Some(unsupported(String("this key cannot be a global shortcut"))) }
     local window = messageWindow()
-    if window == nil { return Option.Some(osError("the window of the services cannot be made")) }
+    if window == nil { return Option.Some(osError(String("the window of the services cannot be made"))) }
     if gHotkeys == nil {
         gHotkeys = new Vec<Hotkey>()
         setHotkeyHandler(pressed)
         atRelease(releaseAll)
     }
     local hotkey = newId()
-    if hotkey == 0 { return Option.Some(osError("too many global shortcuts")) }
+    if hotkey == 0 { return Option.Some(osError(String("too many global shortcuts"))) }
     if RegisterHotKey(window, hotkey as i32, hotkeyModifiers(keys.modifiers) | HOTKEY_NOREPEAT, vk) == 0 {
         local code = GetLastError()
         return Option.Some(OsError {
             code: code as i64,
-            message: code == ERROR_HOTKEY_ALREADY_REGISTERED ? "another program already uses this shortcut"
-                : "RegisterHotKey failed"
+            message: String(code == ERROR_HOTKEY_ALREADY_REGISTERED ? "another program already uses this shortcut"
+                : "RegisterHotKey failed")
         })
     }
     gHotkeys.push(Hotkey { appId: id, id: hotkey })
@@ -171,3 +168,75 @@ export fn vkOfKey(key: KeyCode) -> u32 {
     }
     return 0
 }
+
+// ---- tests --------------------------------------------------------------------------------------------------------
+
+#if test
+// A hotkey is registered, pressed (the message is sent, no key is) and released.
+from "std" import assert
+import "../core" as core
+from "../event" import StartCause
+from "../input/accelerator" import accelerator
+
+const WM_HOTKEY = 0x0312
+
+global gPressed: u32 = 0
+
+fn record(m: *core.Message) {
+    switch *m {
+        case core.Message.App(ev) {
+            switch ev {
+                case AppEvent.Shortcut(id, state) { gPressed = id }
+                default { }
+            }
+        }
+        default { }
+    }
+}
+
+fn startCause() -> StartCause { return StartCause.Init }
+
+@test fn keysMapToVirtualKeys() {
+    assert!(vkOfKey(KeyCode.KeyA) == 0x41 && vkOfKey(KeyCode.KeyZ) == 0x5A)
+    assert!(vkOfKey(KeyCode.Digit0) == 0x30 && vkOfKey(KeyCode.Digit9) == 0x39)
+    assert!(vkOfKey(KeyCode.Numpad0) == 0x60 && vkOfKey(KeyCode.Numpad9) == 0x69)
+    assert!(vkOfKey(KeyCode.F1) == 0x70 && vkOfKey(KeyCode.F24) == 0x87 && vkOfKey(KeyCode.F25) == 0)
+    // The two tables stay in step from the first entry to the last.
+    assert!(vkOfKey(KeyCode.Backspace) == 0x08 && vkOfKey(KeyCode.CapsLock) == 0x14)
+    assert!(vkOfKey(KeyCode.PageUp) == 0x21 && vkOfKey(KeyCode.ArrowRight) == 0x27)
+    assert!(vkOfKey(KeyCode.ContextMenu) == 0x5D && vkOfKey(KeyCode.NumpadSubtract) == 0x6D)
+    assert!(vkOfKey(KeyCode.BrowserBack) == 0xA6 && vkOfKey(KeyCode.BrowserSearch) == 0xAA)
+    assert!(vkOfKey(KeyCode.AudioVolumeDown) == 0xAE && vkOfKey(KeyCode.MediaStop) == 0xB2)
+    assert!(vkOfKey(KeyCode.Minus) == 0xBD && vkOfKey(KeyCode.BracketRight) == 0xDD && vkOfKey(KeyCode.Quote) == 0xDE)
+    assert!(vkOfKey(KeyCode.ShiftLeft) == 0 && vkOfKey(KeyCode.Lang1) == 0)
+}
+
+@test fn aHotkeySendsItsIdAndIsTakenOnce() {
+    core.start(record, startCause)
+    defer core.stop()
+    // The tests of other files in this process register hotkeys too.
+    gNextId = 1
+    // An unusual combination, so that no other program has it.
+    local keys = accelerator(MOD_CONTROL | MOD_ALT, KeyCode.F21)
+    assert!(registerKey(4001, keys).isNone())
+    switch registerKey(4002, keys) {
+        case Option.Some(e) { assert!(e.code == 1409) }
+        case Option.None { assert!(false) }
+    }
+    // The first hotkey has the id 1; the refused one has none.
+    SendMessageW(messageWindow(), WM_HOTKEY, 1, 0)
+    assert!(gPressed == 4001)
+    gPressed = 0
+    SendMessageW(messageWindow(), WM_HOTKEY, 2, 0)
+    assert!(gPressed == 0)
+    assert!(unregister(4001) && !unregister(4001) && !unregister(4002))
+    assert!(registerKey(4003, keys).isNone() && unregister(4003))
+}
+
+@test fn aKeyWithoutAVirtualKeyIsUnsupported() {
+    switch registerKey(4004, accelerator(MOD_CONTROL, KeyCode.Lang1)) {
+        case Option.Some(e) { assert!(e.isUnsupported()) }
+        case Option.None { assert!(false) }
+    }
+}
+#endif

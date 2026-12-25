@@ -1,11 +1,12 @@
 // Events the event loop delivers to the application handler.
 //
-// A `str` inside an event (key text, IME text, a dropped file path) is a view into storage the
-// event loop owns. It is valid during the callback that receives the event only; copy it into
-// a `String` to keep it.
+// A callback borrows its event: the texts in it (key text, IME text, a dropped file path) go with
+// the event when the callback returns. `clone()` a text to keep it.
 
+from "std" import Option, String
 from "dpi" import PhysicalSize, PhysicalPosition, PhysicalPositionF64
 from "input/keyboard" import PhysicalKey, Key, KeyLocation, Modifiers
+from "platform/names" import memberName
 
 /// The light or dark appearance.
 export enum Theme: i32 { Light, Dark }
@@ -17,6 +18,7 @@ export struct DeviceId { id: u64 }
 export enum ElementState: i32 { Pressed, Released }
 
 /// A mouse button. `Other` carries the platform's button number.
+@memberName
 export enum MouseButton {
     Left
     Right
@@ -49,13 +51,35 @@ export struct Touch {
     id: u64
 }
 
+/// How far a pen leans from upright, in degrees from -90 to 90: `x` to the right, `y` towards the user.
+export struct PenTilt { x: f64, y: f64 }
+
+/// A pen on or above the surface.
+export struct Pen {
+    device: DeviceId
+    /// `Started` when the tip touches the surface and `Ended` when it leaves it; `Moved` for the rest, also above it.
+    phase: TouchPhase
+    /// The tip touches the surface.
+    inContact: bool
+    location: PhysicalPositionF64
+    /// From 0.0 to 1.0. `None`, as for `tilt` and `rotation`, when the pen does not measure it.
+    pressure: Option<f64>
+    tilt: Option<PenTilt>
+    /// The turn around its own axis in degrees, clockwise from 0 to 359.
+    rotation: Option<f64>
+    /// The user holds the end with the eraser, or its button.
+    eraser: bool
+    /// The button on the side is held.
+    barrelButton: bool
+}
+
 /// Input method (IME) events, for composed text such as Chinese, Japanese or Korean.
 export enum Ime {
     Enabled
     /// The text being composed and the cursor range in it in bytes, (-1, -1) when hidden.
-    Preedit(str, i64, i64)
+    Preedit(String, i64, i64)
     /// The finished text to insert.
-    Commit(str)
+    Commit(String)
     Disabled
 }
 
@@ -63,8 +87,8 @@ export enum Ime {
 export struct KeyEvent {
     physicalKey: PhysicalKey
     logicalKey: Key
-    /// The text the key inserts, "" when none. Never a control character: Enter, Tab and Backspace have only a name.
-    text: str
+    /// The text the key inserts, empty when none. Never a control character: Enter, Tab and Backspace have only a name.
+    text: String
     location: KeyLocation
     state: ElementState
     repeat: bool
@@ -83,6 +107,7 @@ export enum StartCause {
 }
 
 /// An event that belongs to one window.
+@memberName
 export enum WindowEvent {
     /// The inner (client area) size changed; in physical pixels.
     Resized(PhysicalSize)
@@ -94,9 +119,9 @@ export enum WindowEvent {
     /// The window was destroyed; its id will not be used again.
     Destroyed
     /// A file was dropped on the window; the payload is its path.
-    DroppedFile(str)
+    DroppedFile(String)
     /// A file is being dragged over the window.
-    HoveredFile(str)
+    HoveredFile(String)
     /// The drag left the window or was cancelled.
     HoveredFileCancelled
     /// The window gained (true) or lost (false) keyboard focus.
@@ -124,6 +149,8 @@ export enum WindowEvent {
     RotationGesture(DeviceId, f32, TouchPhase)
     /// A touch screen event.
     Touch(Touch)
+    /// A pen event (Windows). The pen also moves the cursor and clicks, as a mouse does.
+    Pen(Pen)
     /// The scale factor changed (the window moved to another monitor, or the user changed the
     /// display settings). The size is the new inner size the platform suggests.
     ScaleFactorChanged(f64, PhysicalSize)
@@ -137,7 +164,9 @@ export enum WindowEvent {
 
 /// Raw input from a device, not tied to a window and not changed by acceleration or the
 /// cursor position.
+@memberName
 export enum DeviceEvent {
+    /// The device was plugged in (Windows); also sent for each one that is there when the loop starts.
     Added
     Removed
     /// Relative mouse motion, in unaccelerated device units where the platform has them.
@@ -152,6 +181,7 @@ export enum DeviceEvent {
 }
 
 /// An event that belongs to the application rather than to a window. The `u32` ids are those the application gave.
+@memberName
 export enum AppEvent {
     /// A menu item was chosen, in the menu bar, a context menu, the tray menu or the Dock menu: the item id.
     MenuItem(u32)
@@ -167,76 +197,60 @@ export enum AppEvent {
     /// The user opened the running application again (macOS: a click on the Dock icon); true when it has visible windows.
     Reopened(bool)
     /// The system asks the application to open a URL (a `file:` URL for a document).
-    OpenUrl(str)
+    OpenUrl(String)
     /// Monitors were added, removed or changed.
     MonitorsChanged
+    /// The system is about to sleep (Windows). It waits about two seconds for the callback.
+    SystemSuspended
+    /// The system woke up (Windows).
+    SystemResumed
 }
+
+/// Identifies a gamepad while it is connected.
+export struct GamepadId { id: u64 }
+
+/// A button of a gamepad. The four in the right half are named by their place: `South` is A on an Xbox pad.
+@memberName
+export enum GamepadButton: i32 {
+    South, East, West, North
+    LeftShoulder, RightShoulder
+    /// A press on the stick.
+    LeftStick, RightStick
+    Back, Start
+    DpadUp, DpadDown, DpadLeft, DpadRight
+}
+
+/// The sticks go from -1.0 to 1.0, right and up positive, and the triggers from 0.0 to 1.0.
+@memberName
+export enum GamepadAxis: i32 { LeftX, LeftY, RightX, RightY, LeftTrigger, RightTrigger }
+
+/// An event of a gamepad.
+@memberName
+export enum GamepadEvent {
+    Connected
+    Disconnected
+    Button(GamepadButton, ElementState)
+    /// The new position of an axis. A stick at rest is seldom at exactly 0.0.
+    Axis(GamepadAxis, f64)
+}
+
+/// The name of a gamepad event, for logs.
+export fn gamepadEventName(ev: *GamepadEvent) -> String { return nameOfGamepadEvent(ev) }
+
+/// The name of a gamepad button ("South", "DpadUp").
+export fn gamepadButtonName(b: GamepadButton) -> String { return nameOfGamepadButton(&b) }
+
+/// The name of a gamepad axis ("LeftX").
+export fn gamepadAxisName(a: GamepadAxis) -> String { return nameOfGamepadAxis(&a) }
 
 /// The name of an application event, for logs.
-export fn appEventName(ev: *AppEvent) -> str {
-    switch *ev {
-        case AppEvent.MenuItem { return "MenuItem" }
-        case AppEvent.TrayClicked { return "TrayClicked" }
-        case AppEvent.Shortcut { return "Shortcut" }
-        case AppEvent.NotificationClicked { return "NotificationClicked" }
-        case AppEvent.Activated { return "Activated" }
-        case AppEvent.Deactivated { return "Deactivated" }
-        case AppEvent.Reopened { return "Reopened" }
-        case AppEvent.OpenUrl { return "OpenUrl" }
-        case AppEvent.MonitorsChanged { return "MonitorsChanged" }
-    }
-}
+export fn appEventName(ev: *AppEvent) -> String { return nameOfAppEvent(ev) }
 
 /// The name of an event variant, for logs ("Resized", "KeyboardInput", ...).
-export fn windowEventName(ev: *WindowEvent) -> str {
-    switch *ev {
-        case WindowEvent.Resized { return "Resized" }
-        case WindowEvent.Moved { return "Moved" }
-        case WindowEvent.CloseRequested { return "CloseRequested" }
-        case WindowEvent.Destroyed { return "Destroyed" }
-        case WindowEvent.DroppedFile { return "DroppedFile" }
-        case WindowEvent.HoveredFile { return "HoveredFile" }
-        case WindowEvent.HoveredFileCancelled { return "HoveredFileCancelled" }
-        case WindowEvent.Focused { return "Focused" }
-        case WindowEvent.KeyboardInput { return "KeyboardInput" }
-        case WindowEvent.ModifiersChanged { return "ModifiersChanged" }
-        case WindowEvent.Ime { return "Ime" }
-        case WindowEvent.CursorMoved { return "CursorMoved" }
-        case WindowEvent.CursorEntered { return "CursorEntered" }
-        case WindowEvent.CursorLeft { return "CursorLeft" }
-        case WindowEvent.MouseWheel { return "MouseWheel" }
-        case WindowEvent.MouseInput { return "MouseInput" }
-        case WindowEvent.PinchGesture { return "PinchGesture" }
-        case WindowEvent.RotationGesture { return "RotationGesture" }
-        case WindowEvent.Touch { return "Touch" }
-        case WindowEvent.ScaleFactorChanged { return "ScaleFactorChanged" }
-        case WindowEvent.ThemeChanged { return "ThemeChanged" }
-        case WindowEvent.Occluded { return "Occluded" }
-        case WindowEvent.RedrawRequested { return "RedrawRequested" }
-    }
-}
+export fn windowEventName(ev: *WindowEvent) -> String { return nameOfWindowEvent(ev) }
 
 /// The name of a device event variant, for logs.
-export fn deviceEventName(ev: *DeviceEvent) -> str {
-    switch *ev {
-        case DeviceEvent.Added { return "Added" }
-        case DeviceEvent.Removed { return "Removed" }
-        case DeviceEvent.MouseMotion { return "MouseMotion" }
-        case DeviceEvent.MouseWheel { return "MouseWheel" }
-        case DeviceEvent.Motion { return "Motion" }
-        case DeviceEvent.Button { return "Button" }
-        case DeviceEvent.Key { return "Key" }
-    }
-}
+export fn deviceEventName(ev: *DeviceEvent) -> String { return nameOfDeviceEvent(ev) }
 
 /// The name of a mouse button ("Left", "Other").
-export fn mouseButtonName(b: MouseButton) -> str {
-    switch b {
-        case MouseButton.Left { return "Left" }
-        case MouseButton.Right { return "Right" }
-        case MouseButton.Middle { return "Middle" }
-        case MouseButton.Back { return "Back" }
-        case MouseButton.Forward { return "Forward" }
-        case MouseButton.Other { return "Other" }
-    }
-}
+export fn mouseButtonName(b: MouseButton) -> String { return nameOfMouseButton(&b) }

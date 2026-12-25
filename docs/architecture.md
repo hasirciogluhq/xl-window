@@ -10,11 +10,12 @@ as `backend.name(...)`.
 
 | Folder | What it does |
 | --- | --- |
-| `core` | the window registry, the event queue, event text; no OS calls |
+| `core` | the window registry and the event queue; no OS calls |
 | `loop` | `EventLoop`, `ActiveEventLoop`, `ApplicationHandler`; the backend waits for native events |
 | `window` | `Window` and its attributes |
 | `input` | `InputState`: every rule about keyboard, mouse and focus events; backends only read native events |
 | `input/keymap` | pure key tables: native key code to `KeyCode` |
+| `gamepad` | the gamepads; the pump of the loop polls them |
 | `cursor`, `monitor`, `theme` | the mouse cursor, the monitors, light and dark |
 | `menu`, `tray`, `dock` | menu bar and context menus, tray icons, Dock and task bar |
 | `dialog`, `clipboard`, `shortcut`, `notification`, `system` | one desktop service each |
@@ -30,16 +31,31 @@ as `backend.name(...)`.
   tray and the Dock show a native menu that the menu backend builds).
 - `menu`, `tray`, `dock`, `dialog` do not import `window`: they take a `RawWindowHandle`.
 
+## Tests
+
+- Unit tests are `@test fn` in an `#if test` block at the end of the file they test. An ordinary build leaves the block out.
+- `test/<os>_events.xl` drives real windows from end to end. `test/run.sh` runs everything.
+- Tests MUST NOT show a window or take the focus on macOS. In headless mode (`XL_WINDOW_HEADLESS=1`, and always in a test
+  build) windows are created and answer as if they were shown, and stay off the screen.
+
+## Text
+
+- Text is a std `String`. A function that only reads it takes `*String`, one that keeps it takes `String`.
+- `str` is for quoted constants and for the border in `platform/<os>`. UTF-16, `char *`, handles and COM objects MUST NOT
+  leave a backend; `RawWindowHandle` and `RawDisplayHandle` are the exceptions.
+- An event owns its text. The handler gets the event lent.
+
 ## Core functions a backend calls
 
-- `windowEvent(id, ev)`, `deviceEvent(device, ev)`, `appEvent(ev)`: deliver an event. Safe inside a native callback at any
+- `windowEvent(id, ev)`, `deviceEvent(device, ev)`, `gamepadEvent(id, ev)`, `appEvent(ev)`: deliver an event. Safe inside a native callback at any
   time: while the handler runs, the event is queued.
-- `intern(text)`: copies event text into storage that lives until the end of the loop iteration. Every `str` in an event
-  MUST come from here or be a literal.
 - `requestRedraw(id)`: the platform asked for a repaint. `redrawNow(id)`: sends a pending redraw at once, for a platform
   that runs its own loop during a live resize.
 - `windowClosed(id)`: the platform destroyed the window without `Window.close`.
 - `requestExit()`, `exitRequested()`.
+
+A backend does not know who takes the events. `runApp` registers a handler with `start`, and an event goes to it at once.
+`pollEvent` calls `startPulling`: every event is queued then, and `next` takes the oldest.
 
 ## Contract of a backend
 
@@ -63,6 +79,14 @@ of `Window`.
   `destroy` closes the `InputState` and puts the record on a list that the next `pump` and `shutdown` free. Code that goes
   on after sending an event MUST NOT touch the native window without checking that the record is still open.
 - A `Window` may be destroyed after `shutdown`.
+
+## Windows
+
+- The Win32 declarations are in `platform/windows/win32.xl`. A struct is `@repr(c)` and a `staticAssert` holds its size.
+- What the system gives back is a class with `drop`: `FileDrops` (the OLE drop target), `ModeChange` (the video mode),
+  `WaitTimer`, `Gamepads`. The window record holds the first two until WM_DESTROY.
+- The message-only window of the loop gets what belongs to no window: raw input, devices, sleep, display changes.
+- An API that Windows 10 1607 does not have is taken with `GetProcAddress`; without it the feature is `unsupported`.
 
 ## Rules for the events
 

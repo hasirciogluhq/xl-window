@@ -1,12 +1,11 @@
 // The input method (IMM32) of a Windows window: the composition messages and where the candidate list opens. The input
 // method is off until `allowIme`; the application then draws the composition itself, so Windows shows no window for it.
 
-from "std" import Vec, String, fromParts
-import "../core" as core
+from "std" import Vec, String
 from "../dpi" import Position, Size, positionToPhysical, sizeToPhysical
 from "../event" import Ime
 from "../platform/windows/state" import WinState, scaleOf, stillOpen
-from "../platform/windows/text" import utf16ToUtf8
+from "../platform/windows/wide" import fromWide, zeroUnits
 import * from "../platform/windows/win32"
 
 /// WM_IME_SETCONTEXT: Windows shows its own composition window (imm.h).
@@ -71,34 +70,25 @@ export fn handleImeStart(st: *WinState) { applyImeArea(st) }
 
 /// One string of the composition (`kind` GCS_*) in UTF-16.
 fn compositionString(himc: *void, kind: u32) -> Vec<u16> {
-    local units = Vec<u16>()
     // The sizes are in bytes, a negative one is an error.
     local bytes = ImmGetCompositionStringW(himc, kind, nil, 0)
-    if bytes < 2 { return units }
+    if bytes < 2 { return Vec<u16>() }
     local count = (bytes as usize) / 2
-    units.reserve(count)
-    for i in 0..count { units.push(0) }
+    local units = zeroUnits(count)
     ImmGetCompositionStringW(himc, kind, units.get(0) as *void, (count * 2) as u32)
     return units
 }
 
 /// The first `count` units as UTF-8.
 fn utf8Of(units: *Vec<u16>, count: usize) -> String {
-    if count == 0 { return String() }
-    // Three bytes per unit at most, and the NUL.
-    local cap = count * 3 + 1
-    local bytes = Vec<u8>()
-    bytes.reserve(cap)
-    for i in 0..cap { bytes.push(0) }
-    local n = utf16ToUtf8(units.get(0), count, bytes.get(0), cap)
-    return String(fromParts(bytes.get(0), n))
+    return count == 0 ? String() : fromWide(units.get(0), count)
 }
 
 /// The composition text is gone: tells it once.
 fn endComposition(st: *WinState) {
     if !st.composing { return }
     st.composing = false
-    st.input.ime(Ime.Preedit("", -1, -1))
+    st.input.ime(Ime.Preedit(String(), -1, -1))
 }
 
 /// WM_IME_COMPOSITION: the finished text becomes a `Commit`, the text still being composed a `Preedit` with the caret.
@@ -123,12 +113,12 @@ export fn handleImeComposition(st: *WinState, lp: isize) {
 
     if hasResult || units.isEmpty() { endComposition(st) }
     if hasResult && !result.isEmpty() {
-        st.input.ime(Ime.Commit(core.intern(utf8Of(&result, result.length()).asStr())))
+        st.input.ime(Ime.Commit(utf8Of(&result, result.length())))
     }
     if units.isEmpty() || !stillOpen(st) { return }
     st.composing = true
     local before = utf8Of(&units, caret).length() as i64
-    st.input.ime(Ime.Preedit(core.intern(utf8Of(&units, units.length()).asStr()), before, before))
+    st.input.ime(Ime.Preedit(utf8Of(&units, units.length()), before, before))
 }
 
 /// WM_IME_ENDCOMPOSITION.

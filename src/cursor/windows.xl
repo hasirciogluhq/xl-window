@@ -9,8 +9,6 @@ from "../platform/windows/state" import WinState, liveOf, scaleOf, zeroRect
 from "../platform/windows/icon" import iconOf
 import * from "../platform/windows/win32"
 
-@library("user32") declare fn GetCursorPos(pt: *WinPoint) -> i32
-
 /// The system cursor of a CursorIcon. Shapes Windows has no cursor for use the nearest one: ContextMenu, Alias,
 /// Copy, ZoomIn and ZoomOut show the arrow.
 export fn cursorHandleOf(icon: CursorIcon) -> *void {

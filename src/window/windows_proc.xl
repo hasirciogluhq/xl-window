@@ -9,6 +9,7 @@
 // Moving, resizing and menus run a loop of Windows inside DefWindowProcW, where `pump` does not return. Messages still
 // arrive here and are delivered; a timer sends the redraws the application asks for meanwhile.
 
+from "std" import String
 import "../core" as core
 from "../dpi" import PhysicalSize, PhysicalPosition
 from "../event" import WindowEvent, AppEvent, MouseButton
@@ -16,18 +17,18 @@ from "index" import BUTTON_CLOSE
 import "../menu/windows" as menu
 from "windows_nonclient" import wholeClientArea, framelessHit, applyLimits, snapSizing, keepLevel, moveOwned,
     dpiChanged
-from "../platform/windows/state" import WinState, stateOf, stillOpen, zeroRect, loopWindow
-from "../platform/windows/frame" import isFrameless, isFullscreen, hasMenuBar, coverMonitor, resolveTheme
+from "../platform/windows/state" import WinState, stateOf, stillOpen, zeroRect, loopWindow, releaseNative
+from "../platform/windows/frame" import isFrameless, isFullscreen, hasMenuBar, coverMonitor, resolveTheme,
+    pauseExclusive, resumeExclusive
 from "../platform/windows/display" import applyDarkMode
-from "../platform/windows/text" import utf8ToUtf16, wideIs
+from "../platform/windows/text" import wideIs
+from "../platform/windows/wide" import copyWide
 import "../input/windows" as input
 from "../input/windows_keys" import handleKey, handleChar
 from "../input/windows_ime" import imeContextFlags, handleImeStart, handleImeComposition, handleImeEnd
+from "../input/windows_pen" import handlePointer
 import "../cursor/windows" as cursor
 import * from "../platform/windows/win32"
-
-@library("user32") declare fn SetTimer(hwnd: *void, id: usize, ms: u32, proc: *void) -> usize
-@library("user32") declare fn KillTimer(hwnd: *void, id: usize) -> i32
 
 /// The timer of the loops Windows runs itself, and its period: the shortest that SetTimer takes.
 const REDRAW_TIMER: usize = 1
@@ -50,8 +51,7 @@ global gAppActive: bool
 export fn ensureClass() -> bool {
     if gClassReady { return true }
     gHinstance = GetModuleHandleW(nil)
-    local name = "xl-window"
-    utf8ToUtf16(name.ptr, name.len, &gClassName[0], 32)
+    copyWide(&String("xl-window"), &gClassName[0], gClassName.len)
     local wc = WndClassExW {
         cbSize: 80,
         style: CS_HREDRAW | CS_VREDRAW | CS_OWNDC,
@@ -100,6 +100,15 @@ fn destroyedByWindows(st: *WinState) {
     st.hwnd = nil
     st.input.close()
     if wasOpen { core.windowClosed(st.input.window) }
+}
+
+/// WM_SETFOCUS and WM_KILLFOCUS. The second names the window that gets the focus when it belongs to this program: a dialog
+/// does not end the video mode.
+fn focusChanged(st: *WinState, gained: bool, wp: usize) {
+    if gained { resumeExclusive(st) }
+    if !stillOpen(st) { return }
+    input.handleFocus(st, gained)
+    if !gained && wp == 0 && stillOpen(st) { pauseExclusive(st) }
 }
 
 /// WM_SETTINGCHANGE "ImmersiveColorSet": the user may have chosen the other theme.
@@ -200,7 +209,10 @@ export(c) fn wndProc(hwnd: *void, msg: u32, wp: usize, lp: isize) -> isize {
     // These count for a window that is going away too.
     switch msg {
         case WM_ACTIVATEAPP { activateApp(wp != 0) }
-        case WM_DESTROY { menu.windowDestroyed(hwnd) }
+        case WM_DESTROY {
+            menu.windowDestroyed(hwnd)
+            releaseNative(st)
+        }
         case WM_NCDESTROY {
             if !st.closing { destroyedByWindows(st) }
         }
@@ -235,7 +247,7 @@ fn handle(st: *WinState, hwnd: *void, msg: u32, wp: usize, lp: isize) -> isize {
             return 1
         }
         case WM_SETFOCUS, WM_KILLFOCUS {
-            input.handleFocus(st, msg == WM_SETFOCUS)
+            focusChanged(st, msg == WM_SETFOCUS, wp)
             return 0
         }
         case WM_SETTINGCHANGE {
@@ -319,7 +331,7 @@ fn handle(st: *WinState, hwnd: *void, msg: u32, wp: usize, lp: isize) -> isize {
         }
         case WM_IME_ENDCOMPOSITION { handleImeEnd(st) }
 
-        // The mouse, touch and files.
+        // The mouse, touch and the pen.
         case WM_MOUSEMOVE {
             input.handleMouseMove(st, lp)
             return 0
@@ -349,11 +361,7 @@ fn handle(st: *WinState, hwnd: *void, msg: u32, wp: usize, lp: isize) -> isize {
                 return 1
             }
         }
-        case WM_INPUT { input.handleRawInput(lp) }
-        case WM_DROPFILES {
-            input.handleDrop(st, wp)
-            return 0
-        }
+        case WM_POINTERDOWN, WM_POINTERUPDATE, WM_POINTERUP, WM_POINTERCAPTURECHANGED { handlePointer(st, msg, wp) }
         case WM_TOUCH {
             input.handleTouch(st, wp, lp)
             return 0

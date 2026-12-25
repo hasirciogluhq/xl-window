@@ -3,11 +3,10 @@
 // request travels in parts (INCR) in both directions. Images are not supported: other programs pass them as PNG.
 
 from "std" import Option, String, Vec
-from "std/str" import fromParts, view
 from "../image" import Image
 from "../platform/linux/state" import X11State, Atom, xs, atomOf, waitForEvent, maxPropertyBytes
 from "../platform/linux/syscalls" import sysMonotonicNanos
-from "../platform/linux/text" import latin1ToUtf8, utf8ToLatin1
+from "../platform/linux/text" import latin1ToUtf8, utf8ToLatin1, textOfBytes
 from "../platform/linux/wm" import takeBytes, putLongs
 from "../platform/linux/xlib" import XCreateSimpleWindow, XDestroyWindow, XSelectInput, XSetSelectionOwner,
     XGetSelectionOwner, XConvertSelection, XChangeProperty, XSendEvent, XFlush, emptyEvent, evI32, evU64, evPutI32,
@@ -92,7 +91,7 @@ fn serverTime(s: *X11State, win: u64) -> u64 {
 }
 
 /// Takes the clipboard with a copy of `text`.
-export fn writeText(text: str) -> bool {
+export fn writeText(text: *String) -> bool {
     local s = xs()
     if s == nil { return false }
     local o = owner()
@@ -103,7 +102,7 @@ export fn writeText(text: str) -> bool {
     if XGetSelectionOwner(s.display, atomOf(Atom.Clipboard)) != o.window { return false }
     o.owned = true
     o.time = time
-    o.text = String(text)
+    o.text = text.clone()
     return true
 }
 
@@ -163,7 +162,7 @@ fn serve(s: *X11State, requestor: u64, property: u64, target: u64) -> bool {
         return true
     }
     if target != utf8 && target != plain && target != XA_STRING { return false }
-    sendText(s, requestor, property, target, target == XA_STRING ? utf8ToLatin1(o.text.asStr()) : o.text.clone())
+    sendText(s, requestor, property, target, target == XA_STRING ? utf8ToLatin1(&o.text) : o.text.clone())
     return true
 }
 
@@ -172,14 +171,15 @@ fn partSize(s: *X11State) -> usize {
     return most < MAX_PART ? most : MAX_PART
 }
 
-fn putPart(s: *X11State, requestor: u64, property: u64, target: u64, part: str) {
-    XChangeProperty(s.display, requestor, property, target, 8, X_PROP_MODE_REPLACE, part.ptr as *void, part.len as i32)
+/// Writes the `n` bytes of `text` from `first` on, which lie inside it. `n` is at most `MAX_PART`.
+fn putPart(s: *X11State, requestor: u64, property: u64, target: u64, text: *String, first: usize, n: usize) {
+    XChangeProperty(s.display, requestor, property, target, 8, X_PROP_MODE_REPLACE, &text.cstr()[first] as *void, n as i32)
 }
 
 /// Writes the text at once when it fits, else announces a transfer: the property then has the type INCR and the size.
 fn sendText(s: *X11State, requestor: u64, property: u64, target: u64, text: String) {
     if text.length() <= partSize(s) {
-        putPart(s, requestor, property, target, text.asStr())
+        putPart(s, requestor, property, target, &text, 0, text.length())
         return
     }
     dropStalled(s)
@@ -205,7 +205,7 @@ export fn onForeignProperty(ev: *u8) {
         local rest = t.text.length() - t.sent
         local n = rest < partSize(s) ? rest : partSize(s)
         // The part after the last one is empty, which ends the transfer.
-        putPart(s, t.requestor, t.property, t.target, view(t.text.asStr(), t.sent, n))
+        putPart(s, t.requestor, t.property, t.target, &t.text, t.sent, n)
         t.sent += n
         t.active = sysMonotonicNanos()
         if n == 0 { endTransfer(s, i) }
@@ -244,8 +244,8 @@ export fn readText() -> Option<String> {
     // This program cannot answer a request of its own while it waits for the answer.
     if owns(s) { return Option.Some(owner().text.clone()) }
     local bytes = Vec<u8>()
-    if fetch(s, atomOf(Atom.Utf8String), &bytes) { return Option.Some(String(textOf(&bytes))) }
-    if fetch(s, XA_STRING, &bytes) { return Option.Some(latin1ToUtf8(textOf(&bytes))) }
+    if fetch(s, atomOf(Atom.Utf8String), &bytes) { return Option.Some(textOfBytes(&bytes)) }
+    if fetch(s, XA_STRING, &bytes) { return Option.Some(latin1ToUtf8(&textOfBytes(&bytes))) }
     return Option.None
 }
 
@@ -253,12 +253,10 @@ export fn readFiles() -> Vec<String> {
     local s = xs()
     local bytes = Vec<u8>()
     if s == nil || owns(s) || !fetch(s, atomOf(Atom.UriList), &bytes) { return Vec<String>() }
-    return parseUriList(textOf(&bytes))
+    return parseUriList(&textOfBytes(&bytes))
 }
 
 export fn readImage() -> Option<Image> { return Option.None }
-
-fn textOf(bytes: *Vec<u8>) -> str { return bytes.isEmpty() ? "" : fromParts(bytes.get(0), bytes.length()) }
 
 /// Reads the clipboard as `target` into `out`. False when nobody owns it, the owner refuses, or it is too slow.
 /// Each request has its own window, so an answer that comes too late cannot be taken for that of the next request.

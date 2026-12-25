@@ -3,11 +3,10 @@
 // XdndSelection as text/uri-list, asked for at the first position, so `HoveredFile` can name them before the drop.
 
 from "std" import Vec, String
-from "std/str" import fromParts
 from "../clipboard/linux_codec" import parseUriList
-from "../core" import intern
 from "../event" import WindowEvent
 from "../platform/linux/state" import XWin, Atom, xs, atomOf
+from "../platform/linux/text" import textOfBytes
 from "../platform/linux/wm" import propLongs, takeBytes
 from "../platform/linux/xlib" import XConvertSelection, XSendEvent, XFlush, clientMessage, evI64, evU64, XA_ATOM
 
@@ -114,7 +113,7 @@ export fn onDropData(x: *XWin, ev: *u8) {
     // The property is 0 when the source refused.
     if evU64(ev, 56) != 0 && takeBytes(x.win, atomOf(Atom.XlDrop), &bytes, MAX_LIST) == atomOf(Atom.UriList)
         && !bytes.isEmpty() {
-        d.paths = parseUriList(fromParts(bytes.get(0), bytes.length()))
+        d.paths = parseUriList(&textOfBytes(&bytes))
     }
     d.hovered = true
     if d.dropped {
@@ -122,7 +121,7 @@ export fn onDropData(x: *XWin, ev: *u8) {
         return
     }
     // The callback may close the window, which does not end the drag: `d` stays valid.
-    for path in d.paths { x.input.emit(WindowEvent.HoveredFile(intern(path.asStr()))) }
+    for path in d.paths { x.input.emit(WindowEvent.HoveredFile(path.clone())) }
 }
 
 /// The pointer left the window, or the source gave up.
@@ -136,7 +135,7 @@ fn endHover(x: *XWin) {
 fn finish(x: *XWin) {
     local d = drag()
     reply(d, Atom.XdndFinished, !d.paths.isEmpty())
-    for path in d.paths { x.input.emit(WindowEvent.DroppedFile(intern(path.asStr()))) }
+    for path in d.paths { x.input.emit(WindowEvent.DroppedFile(path.clone())) }
     forgetDrag()
 }
 

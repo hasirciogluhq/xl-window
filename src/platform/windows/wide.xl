@@ -1,16 +1,21 @@
-// Owned UTF-16 strings for the Windows services: text of any length, where text.xl fills a buffer of a fixed size.
+// `String` to and from the UTF-16 of the Windows W functions, for text of any length. The conversion itself is in text.xl.
 
 from "std" import Vec, String, fromParts
 from "text" import utf8ToUtf16, utf16ToUtf8
-
-@library("kernel32") declare fn GetFullPathNameW(path: *u16, cap: u32, out: *u16, filePart: *void) -> u32
+from "win32" import GetFullPathNameW
 
 /// `text` as UTF-16 with a NUL at the end; pass `.get(0)` to a W function. A NUL inside `text` ends it for Windows.
-export fn toWide(text: str) -> Vec<u16> {
+export fn toWide(text: *String) -> Vec<u16> {
     // A character takes at least as many bytes in UTF-8 as units in UTF-16.
-    local wide = zeroUnits(text.len + 1)
-    utf8ToUtf16(text.ptr, text.len, wide.get(0), text.len + 1)
+    local wide = zeroUnits(text.length() + 1)
+    copyWide(text, wide.get(0), wide.length())
     return wide
+}
+
+/// Writes `text` with a NUL into the `cap` units at `out`; a longer text is cut between characters.
+export fn copyWide(text: *String, out: *u16, cap: usize) {
+    local bytes = text.asStr()
+    utf8ToUtf16(bytes.ptr, bytes.len, out, cap)
 }
 
 /// The `n` units at `p` as UTF-8.
@@ -33,7 +38,7 @@ export fn fromWideZ(p: *u16) -> String {
 
 /// The absolute form of `path` with backslashes, which the shell's parser needs: it refuses relative paths and "/".
 /// Empty text when Windows cannot make one.
-export fn fullPath(path: str) -> Vec<u16> {
+export fn fullPath(path: *String) -> Vec<u16> {
     local given = toWide(path)
     // Without a buffer the call returns the size it needs, the NUL included.
     local cap = GetFullPathNameW(given.get(0), 0, nil, nil)
@@ -45,7 +50,8 @@ export fn fullPath(path: str) -> Vec<u16> {
     return full
 }
 
-fn zeroUnits(n: usize) -> Vec<u16> {
+/// `n` units of zero: a buffer for a W function.
+export fn zeroUnits(n: usize) -> Vec<u16> {
     local units = Vec<u16>()
     units.reserve(n)
     for i in 0..n { units.push(0) }
