@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.2.0](https://github.com/hasirciogluhq/xl-window/compare/v0.1.0...v0.2.0) (2026-12-25)
+
+
+### Features
+
+* split the library into feature modules and add desktop integration ([da93ac9](https://github.com/hasirciogluhq/xl-window/commit/da93ac9795e16c63674deab9efe2714200f2c462))
+* split the library into feature modules and add desktop integration ([a4012b8](https://github.com/hasirciogluhq/xl-window/commit/a4012b89f01c466e6b1ba4545822ed80ba3a4583))
+
 ## 0.1.0 (2026-12-25)
 
 
