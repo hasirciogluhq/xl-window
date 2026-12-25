@@ -1,10 +1,11 @@
-// macOS end-to-end test: opens real windows, posts synthetic AppKit events to them, drives the window API and
+// macOS end-to-end test: makes real windows, posts synthetic AppKit events to them, drives the window API and
 // reads the native properties back from AppKit. A second window is closed inside its own event callback, and a
 // window the test leaves open is closed by the loop, so its object is deleted after `runApp`. Needs a
 // logged-in GUI session; it takes a few seconds.
 //
-//   xl run test/macos_events.xl
+//   XL_WINDOW_HEADLESS=1 xl run test/macos_events.xl
 //
+// Without the variable the windows come on the screen and take the focus, and the events go through the queue of AppKit.
 // Exit status 0 when every check passed.
 
 from "std" import println, Option, Result, String, Vec
@@ -14,7 +15,7 @@ from "../src" import EventLoop, ActiveEventLoop, ApplicationHandler, Window, Win
     Ime, TitlebarStyle, BackgroundMaterial, TabbingMode, WindowLevel, Color, PhysicalSize, imageFromRgba,
     BUTTON_CLOSE, BUTTONS_ALL
 from "../src/platform/macos/objc" import NSPoint, NSSize, cls, sel, send, msgRetI, msgRetU, msgRetB, msgRetD,
-    msgRetRect, msgPRetB, msgPB, msgU, nsString, stringOf, objc_autoreleasePoolPush, objc_autoreleasePoolPop
+    msgRetRect, msgPRetB, msgP, msgPB, msgU, nsString, stringOf, objc_autoreleasePoolPush, objc_autoreleasePoolPop
 
 @library("objc") @mangle("objc_msgSend") declare fn msgKeyEvent(r: *void, s: *void, kind: u64, loc: NSPoint,
     flags: u64, ts: f64, wn: i64, ctx: *void, chars: *void, plain: *void, rep: bool, code: u16) -> *void
@@ -168,7 +169,13 @@ class Check : ApplicationHandler {
         self.check(w.title().equals("xl-window e2e"), String("title restored"))
     }
 
-    fn post(self, event: *void) {
+    /// Puts the event in the queue of the application. In headless mode the window is not on the screen and AppKit finds no
+    /// window for the event, so the window gets it at once.
+    fn post(self, target: *void, event: *void) {
+        if msgRetB(target, sel("isVisible")) == 0 {
+            msgP(target, sel("sendEvent:"), event)
+            return
+        }
         msgPB(send(cls("NSApplication"), "sharedApplication"), sel("postEvent:atStart:"), event, false)
     }
 
@@ -178,7 +185,7 @@ class Check : ApplicationHandler {
         local e = msgKeyEvent(cls("NSEvent"),
             sel("keyEventWithType:location:modifierFlags:timestamp:windowNumber:context:characters:charactersIgnoringModifiers:isARepeat:keyCode:"),
             down ? 10 : 11, NSPoint { x: 0.0, y: 0.0 }, 0, 0.0, wn, nil, ch, ch, false, code)
-        self.post(e)
+        self.post(target, e)
     }
 
     fn postMouse(self, kind: u64, x: f64, y: f64) {
@@ -186,7 +193,19 @@ class Check : ApplicationHandler {
         local e = msgMouseEvent(cls("NSEvent"),
             sel("mouseEventWithType:location:modifierFlags:timestamp:windowNumber:context:eventNumber:clickCount:pressure:"),
             kind, NSPoint { x: x, y: y }, 0, 0.0, wn, nil, 0, 1, 1.0)
-        self.post(e)
+        if msgRetB(self.ns, sel("isVisible")) != 0 {
+            self.post(self.ns, e)
+            return
+        }
+        // A window that is not on the screen gives the mouse to no view.
+        local action = sel("mouseDown:")
+        switch kind {
+            case 2 { action = sel("mouseUp:") }
+            case 3 { action = sel("rightMouseDown:") }
+            case 4 { action = sel("rightMouseUp:") }
+            default { }
+        }
+        msgP(send(self.ns, "contentView"), action, e)
     }
 
     /// Fullscreen `Simple` covers the screen and hides the Dock and the menu bar; leaving it restores the frame.

@@ -14,7 +14,7 @@ from "../monitor" import MonitorInfo
 from "../monitor/macos" import monitorOf
 from "../theme/macos" import themeOfAppearance
 from "../cursor/macos" import releaseLock, dropImage
-from "../platform/macos/app" import app, activateApp
+from "../platform/macos/app" import app, activateApp, isHeadless
 from "../platform/macos/objc" import NSSize, nsRect, cls, sel, send, nsString, msgP, msgB, msgD, msgI, msgU,
     msgURetI, msgRetB, msgRetU, msgRect, msgRectUPP, msgRetRect, msgRectUUB, msgSize, msgPoint
 from "../platform/macos/screens" import primaryScreenHeight
@@ -103,6 +103,7 @@ fn newRecord(attrs: *WindowAttributes, id: u64, scale: f64) -> *MacWindow {
         imeH: 0.0,
         attention: 0,
         activates: attrs.active,
+        shownHeadless: false,
         locked: false
     }
 }
@@ -426,14 +427,20 @@ export fn setVisible(native: *void, visible: bool) {
     if visible {
         showWindow(w)
     } else {
+        w.shownHeadless = false
         msgP(w.ns, sel("orderOut:"), nil)
     }
 }
 
-export fn isVisible(native: *void) -> bool { return msgRetB((native as *MacWindow).ns, sel("isVisible")) != 0 }
+export fn isVisible(native: *void) -> bool {
+    local w = native as *MacWindow
+    return isHeadless() ? w.shownHeadless : msgRetB(w.ns, sel("isVisible")) != 0
+}
 
 export fn setMinimized(native: *void, minimized: bool) {
     local w = native as *MacWindow
+    // It would go to the Dock on the screen.
+    if isHeadless() { return }
     if minimized {
         msgP(w.ns, sel("miniaturize:"), nil)
     } else {
@@ -487,6 +494,7 @@ export fn setParent(native: *void, parent: *void) -> bool {
 }
 
 export fn focus(native: *void) {
+    if isHeadless() { return }
     activateApp()
     msgP((native as *MacWindow).ns, sel("makeKeyAndOrderFront:"), nil)
 }

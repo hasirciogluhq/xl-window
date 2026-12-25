@@ -118,3 +118,137 @@ export fn wideIs(p: *u16, expected: str) -> bool {
 fn cont(s: *u8, i: usize) -> bool {
     return (s[i] & 0xC0) == 0x80
 }
+
+// ---- tests --------------------------------------------------------------------------------------------------------
+
+#if test
+from "std" import assert
+
+/// Converts the literal `s` (bytes) into `out` (16 units) and returns the number of units.
+fn toWide(s: str, out: *u16) -> usize {
+    return utf8ToUtf16(s.ptr, s.len, out, 16)
+}
+
+@test fn asciiIsOneUnitEach() {
+    local out: [u16; 16] = [0; 16]
+    local n = toWide("abc", &out[0])
+    assert!(n == 3)
+    assert!(out[0] == 0x61 && out[1] == 0x62 && out[2] == 0x63 && out[3] == 0)
+}
+
+@test fn twoThreeAndFourByteCharacters() {
+    local out: [u16; 16] = [0; 16]
+    // U+00E9, U+20AC, U+1F600 (a surrogate pair)
+    local n = toWide("\xC3\xA9\xE2\x82\xAC\xF0\x9F\x98\x80", &out[0])
+    assert!(n == 4)
+    assert!(out[0] == 0xE9 && out[1] == 0x20AC && out[2] == 0xD83D && out[3] == 0xDE00 && out[4] == 0)
+}
+
+@test fn invalidBytesBecomeReplacementCharacters() {
+    local out: [u16; 16] = [0; 16]
+    local bad: [u8; 1] = [0xFF]
+    assert!(utf8ToUtf16(&bad[0], 1, &out[0], 16) == 1)
+    assert!(out[0] == 0xFFFD)
+    // A lone continuation byte, and an overlong two-byte form of NUL (C0 80).
+    local lone: [u8; 1] = [0x80]
+    assert!(utf8ToUtf16(&lone[0], 1, &out[0], 16) == 1 && out[0] == 0xFFFD)
+    local overlong: [u8; 2] = [0xC0, 0x80]
+    assert!(utf8ToUtf16(&overlong[0], 2, &out[0], 16) == 2)
+    assert!(out[0] == 0xFFFD && out[1] == 0xFFFD)
+}
+
+@test fn truncatedAndSurrogateSequencesAreReplaced() {
+    local out: [u16; 16] = [0; 16]
+    // E2 82 is the start of U+20AC cut at the end of the input.
+    local cut: [u8; 2] = [0xE2, 0x82]
+    assert!(utf8ToUtf16(&cut[0], 2, &out[0], 16) == 2)
+    assert!(out[0] == 0xFFFD && out[1] == 0xFFFD)
+    // ED A0 80 encodes the surrogate U+D800, which UTF-8 forbids.
+    local sur: [u8; 3] = [0xED, 0xA0, 0x80]
+    assert!(utf8ToUtf16(&sur[0], 3, &out[0], 16) == 1)
+    assert!(out[0] == 0xFFFD)
+}
+
+@test fn outputAlwaysEndsWithNul() {
+    local out: [u16; 8] = [7; 8]
+    // Room for 3 units and the NUL: the fourth character does not fit and is left out.
+    local n = utf8ToUtf16("abcdef".ptr, 6, &out[0], 4)
+    assert!(n == 3)
+    assert!(out[0] == 0x61 && out[2] == 0x63 && out[3] == 0)
+}
+
+@test fn characterThatDoesNotFitWholeIsLeftOut() {
+    local out: [u16; 8] = [9; 8]
+    // A surrogate pair needs two units and the NUL: with capacity 2 it is left out.
+    local n = utf8ToUtf16("\xF0\x9F\x98\x80".ptr, 4, &out[0], 2)
+    assert!(n == 0)
+    assert!(out[0] == 0)
+    local m = utf8ToUtf16("\xF0\x9F\x98\x80".ptr, 4, &out[0], 3)
+    assert!(m == 2)
+    assert!(out[2] == 0)
+}
+
+@test fn zeroCapacityWritesNothing() {
+    local out: [u16; 4] = [5; 4]
+    assert!(utf8ToUtf16("a".ptr, 1, &out[0], 0) == 0)
+    assert!(out[0] == 5)
+}
+
+@test fn emptyInputGivesEmptyString() {
+    local out: [u16; 4] = [5; 4]
+    assert!(utf8ToUtf16("".ptr, 0, &out[0], 4) == 0)
+    assert!(out[0] == 0)
+}
+
+@test fn utf16ToUtf8Encodes() {
+    local units: [u16; 4] = [0x41, 0x20AC, 0xD83D, 0xDE00]
+    local out: [u8; 16] = [0; 16]
+    local n = utf16ToUtf8(&units[0], 4, &out[0], 16)
+    assert!(n == 8)
+    assert!(out[0] == 0x41 && out[1] == 0xE2 && out[2] == 0x82 && out[3] == 0xAC)
+    assert!(out[4] == 0xF0 && out[5] == 0x9F && out[6] == 0x98 && out[7] == 0x80 && out[8] == 0)
+}
+
+@test fn unpairedSurrogatesBecomeReplacementCharacters() {
+    local out: [u8; 16] = [0; 16]
+    // A high surrogate followed by 'A', then a lone low surrogate.
+    local units: [u16; 3] = [0xD83D, 0x41, 0xDC00]
+    local n = utf16ToUtf8(&units[0], 3, &out[0], 16)
+    assert!(n == 7)
+    assert!(out[0] == 0xEF && out[1] == 0xBF && out[2] == 0xBD && out[3] == 0x41)
+    assert!(out[4] == 0xEF && out[5] == 0xBF && out[6] == 0xBD && out[7] == 0)
+}
+
+@test fn utf16ToUtf8KeepsNulAndDropsWholeCharacters() {
+    local units: [u16; 2] = [0x20AC, 0x41]
+    local out: [u8; 8] = [9; 8]
+    // Capacity 3 holds the three bytes of U+20AC and the NUL, not the 'A' after it.
+    assert!(utf16ToUtf8(&units[0], 2, &out[0], 4) == 3)
+    assert!(out[3] == 0)
+    // Capacity 2: U+20AC does not fit, so nothing is written but the NUL.
+    assert!(utf16ToUtf8(&units[0], 2, &out[0], 2) == 0)
+    assert!(out[0] == 0)
+    assert!(utf16ToUtf8(&units[0], 2, &out[0], 0) == 0)
+}
+
+@test fn wideIsComparesWholeString() {
+    local units: [u16; 4] = [0x61, 0x62, 0, 0]
+    assert!(wideIs(&units[0], "ab"))
+    assert!(!wideIs(&units[0], "a"))
+    assert!(!wideIs(&units[0], "abc"))
+}
+
+@test fn roundTripKeepsText() {
+    local out: [u16; 32] = [0; 32]
+    local text = "x\xC3\xA9\xE2\x82\xAC\xF0\x9F\x98\x80y"
+    local n = utf8ToUtf16(text.ptr, text.len, &out[0], 32)
+    local back: [u8; 32] = [0; 32]
+    local m = utf16ToUtf8(&out[0], n, &back[0], 32)
+    assert!(m == text.len)
+    local i: usize = 0
+    while i < m {
+        assert!(back[i] == text[i])
+        i += 1
+    }
+}
+#endif

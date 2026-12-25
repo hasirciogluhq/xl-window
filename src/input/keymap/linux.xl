@@ -335,3 +335,100 @@ export fn x11DeadKeyCodePoint(keysym: u32) -> u32 {
         default { return 0 }
     }
 }
+
+// ---- tests ------------------------------------------------------------------------------------
+
+#if test
+from "std" import assert
+
+fn isCode(k: PhysicalKey, want: KeyCode) -> bool {
+    switch k {
+        case PhysicalKey.Code(c) { return c == want }
+        case PhysicalKey.Unidentified { return false }
+    }
+}
+
+fn isUnidentified(k: PhysicalKey, code: u32) -> bool {
+    switch k {
+        case PhysicalKey.Code { return false }
+        case PhysicalKey.Unidentified(c) { return c == code }
+    }
+}
+
+fn isNamed(o: Option<NamedKey>, want: NamedKey) -> bool {
+    switch o {
+        case Option.Some(n) { return n == want }
+        case Option.None { return false }
+    }
+}
+
+struct CodeSample { native: u32, want: KeyCode }
+
+struct NameSample { native: u32, want: NamedKey }
+
+@test fn linuxEvdevCodes() {
+    local samples = [
+        CodeSample { native: 1, want: KeyCode.Escape }, CodeSample { native: 2, want: KeyCode.Digit1 },
+        CodeSample { native: 11, want: KeyCode.Digit0 }, CodeSample { native: 12, want: KeyCode.Minus },
+        CodeSample { native: 16, want: KeyCode.KeyQ }, CodeSample { native: 28, want: KeyCode.Enter },
+        CodeSample { native: 29, want: KeyCode.ControlLeft }, CodeSample { native: 30, want: KeyCode.KeyA },
+        CodeSample { native: 41, want: KeyCode.Backquote }, CodeSample { native: 42, want: KeyCode.ShiftLeft },
+        CodeSample { native: 43, want: KeyCode.Backslash }, CodeSample { native: 44, want: KeyCode.KeyZ },
+        CodeSample { native: 50, want: KeyCode.KeyM }, CodeSample { native: 53, want: KeyCode.Slash },
+        CodeSample { native: 54, want: KeyCode.ShiftRight }, CodeSample { native: 56, want: KeyCode.AltLeft },
+        CodeSample { native: 57, want: KeyCode.Space }, CodeSample { native: 59, want: KeyCode.F1 },
+        CodeSample { native: 82, want: KeyCode.Numpad0 }, CodeSample { native: 88, want: KeyCode.F12 },
+        CodeSample { native: 89, want: KeyCode.IntlRo }, CodeSample { native: 92, want: KeyCode.Convert },
+        CodeSample { native: 94, want: KeyCode.NonConvert }, CodeSample { native: 96, want: KeyCode.NumpadEnter },
+        CodeSample { native: 97, want: KeyCode.ControlRight }, CodeSample { native: 98, want: KeyCode.NumpadDivide },
+        CodeSample { native: 100, want: KeyCode.AltRight }, CodeSample { native: 102, want: KeyCode.Home },
+        CodeSample { native: 103, want: KeyCode.ArrowUp }, CodeSample { native: 105, want: KeyCode.ArrowLeft },
+        CodeSample { native: 111, want: KeyCode.Delete }, CodeSample { native: 115, want: KeyCode.AudioVolumeUp },
+        CodeSample { native: 124, want: KeyCode.IntlYen }, CodeSample { native: 125, want: KeyCode.SuperLeft },
+        CodeSample { native: 126, want: KeyCode.SuperRight }, CodeSample { native: 164, want: KeyCode.MediaPlayPause },
+        CodeSample { native: 183, want: KeyCode.F13 }, CodeSample { native: 194, want: KeyCode.F24 }
+    ]
+    for s in samples { assert!(isCode(linuxEvdevToKey(s.native), s.want)) }
+}
+
+@test fn linuxUnknownCodes() {
+    // 0 is KEY_RESERVED and 240 is KEY_UNKNOWN: neither has a KeyCode.
+    assert!(isUnidentified(linuxEvdevToKey(0), 0))
+    assert!(isUnidentified(linuxEvdevToKey(240), 240))
+    assert!(isUnidentified(linuxEvdevToKey(1000), 1000))
+}
+
+@test fn x11Keysyms() {
+    local samples = [
+        NameSample { native: 0xff08, want: NamedKey.Backspace }, NameSample { native: 0xff09, want: NamedKey.Tab },
+        NameSample { native: 0xff0d, want: NamedKey.Enter }, NameSample { native: 0xff1b, want: NamedKey.Escape },
+        NameSample { native: 0xff50, want: NamedKey.Home }, NameSample { native: 0xff51, want: NamedKey.ArrowLeft },
+        NameSample { native: 0xff52, want: NamedKey.ArrowUp }, NameSample { native: 0xff53, want: NamedKey.ArrowRight },
+        NameSample { native: 0xff54, want: NamedKey.ArrowDown }, NameSample { native: 0xff55, want: NamedKey.PageUp },
+        NameSample { native: 0xff57, want: NamedKey.End }, NameSample { native: 0xff63, want: NamedKey.Insert },
+        NameSample { native: 0xffff, want: NamedKey.Delete }, NameSample { native: 0xffbe, want: NamedKey.F1 },
+        NameSample { native: 0xffc9, want: NamedKey.F12 }, NameSample { native: 0xffe0, want: NamedKey.F35 },
+        NameSample { native: 0xffe1, want: NamedKey.Shift }, NameSample { native: 0xffe2, want: NamedKey.Shift },
+        NameSample { native: 0xffe3, want: NamedKey.Control }, NameSample { native: 0xffe5, want: NamedKey.CapsLock },
+        NameSample { native: 0xffe9, want: NamedKey.Alt }, NameSample { native: 0xffeb, want: NamedKey.Super },
+        NameSample { native: 0xfe03, want: NamedKey.AltGraph }, NameSample { native: 0x1008ff11, want: NamedKey.AudioVolumeDown },
+        NameSample { native: 0x1008ff12, want: NamedKey.AudioVolumeMute }, NameSample { native: 0x1008ff13, want: NamedKey.AudioVolumeUp },
+        NameSample { native: 0x1008ff14, want: NamedKey.MediaPlay }, NameSample { native: 0x1008ff17, want: NamedKey.MediaTrackNext },
+        NameSample { native: 0x1008ff26, want: NamedKey.BrowserBack }
+    ]
+    for s in samples { assert!(isNamed(x11KeysymToNamed(s.native), s.want)) }
+}
+
+@test fn x11CharactersHaveNoName() {
+    assert!(x11KeysymToNamed(0x61).isNone())
+    assert!(x11KeysymToNamed(0x41).isNone())
+    assert!(x11KeysymToNamed(0x20).isNone())
+    assert!(x11KeysymToNamed(0).isNone())
+}
+
+@test fn x11DeadKeys() {
+    assert!(x11DeadKeyCodePoint(0xfe51) == 0xb4)
+    assert!(x11DeadKeyCodePoint(0xfe52) == 0x5e)
+    assert!(x11DeadKeyCodePoint(0x61) == 0)
+}
+#endif

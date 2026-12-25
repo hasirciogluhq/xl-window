@@ -8,7 +8,7 @@ fn refusal() -> OsError { return unsupported(String("dialogs are not supported o
 
 export fn showMessage(dialog: *MessageDialog) -> Result<MessageChoice, OsError> { return Result.Err(refusal()) }
 
-export fn openFiles(dialog: *FileDialog, many: bool) -> Result<Vec<String>, OsError> { return Result.Err(refusal()) }
+export fn chooseFiles(dialog: *FileDialog, many: bool) -> Result<Vec<String>, OsError> { return Result.Err(refusal()) }
 
 export fn openFolder(dialog: *FileDialog) -> Result<Option<String>, OsError> { return Result.Err(refusal()) }
 

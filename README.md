@@ -148,11 +148,14 @@ xl build examples/window.xl --target x86_64-pc-windows-msvc -o window.exe
 ## Tests
 
 ```
-xl test --test             # the unit tests (Linux: add --crt dynamic --link-arg -lX11)
-test/run.sh                # what CI runs: unit tests and a type-check of every backend; on Windows also real windows
-test/run.sh --gui          # macOS: also the examples and the end-to-end test in real windows
-xvfb-run -a test/run.sh    # Linux: the same on a virtual X server
+test/run.sh                          # everything: unit tests, a type-check of every backend, examples, end-to-end test
+xvfb-run -a test/run.sh              # Linux: on a virtual X server
+xl test --test src/core/index.xl     # the unit tests of one file (Linux: add --crt dynamic --link-arg -lX11)
 ```
+
+- A unit test is a `@test fn` at the end of the file it tests.
+- On macOS nothing comes on the screen and no focus is taken: the script sets `XL_WINDOW_HEADLESS=1`, which works for any
+  program of the library. `test/run.sh --gui` shows the windows.
 
 `docs/architecture.md` describes the layout of the source and the contract of a backend.
 

@@ -144,3 +144,56 @@ export fn macosKeyCodeOf(k: KeyCode) -> u16 {
     }
     return 0xFFFF
 }
+
+// ---- tests ------------------------------------------------------------------------------------
+
+#if test
+from "std" import assert
+
+/// What `macosKeyCodeOf` gives for a key the Mac keyboard does not have.
+const NO_MAC_KEY = 0xFFFF
+
+fn isCode(k: PhysicalKey, want: KeyCode) -> bool {
+    switch k {
+        case PhysicalKey.Code(c) { return c == want }
+        case PhysicalKey.Unidentified { return false }
+    }
+}
+
+fn isUnidentified(k: PhysicalKey, code: u32) -> bool {
+    switch k {
+        case PhysicalKey.Code { return false }
+        case PhysicalKey.Unidentified(c) { return c == code }
+    }
+}
+
+struct CodeSample { native: u32, want: KeyCode }
+
+@test fn macosKeyCodes() {
+    local samples = [
+        CodeSample { native: 0x00, want: KeyCode.KeyA }, CodeSample { native: 0x01, want: KeyCode.KeyS },
+        CodeSample { native: 0x06, want: KeyCode.KeyZ }, CodeSample { native: 0x0A, want: KeyCode.IntlBackslash },
+        CodeSample { native: 0x12, want: KeyCode.Digit1 }, CodeSample { native: 0x1D, want: KeyCode.Digit0 },
+        CodeSample { native: 0x24, want: KeyCode.Enter }, CodeSample { native: 0x31, want: KeyCode.Space },
+        CodeSample { native: 0x33, want: KeyCode.Backspace }, CodeSample { native: 0x35, want: KeyCode.Escape },
+        CodeSample { native: 0x36, want: KeyCode.SuperRight }, CodeSample { native: 0x37, want: KeyCode.SuperLeft },
+        CodeSample { native: 0x3A, want: KeyCode.AltLeft }, CodeSample { native: 0x4C, want: KeyCode.NumpadEnter },
+        CodeSample { native: 0x52, want: KeyCode.Numpad0 }, CodeSample { native: 0x5A, want: KeyCode.F20 },
+        CodeSample { native: 0x5C, want: KeyCode.Numpad9 }, CodeSample { native: 0x6F, want: KeyCode.F12 },
+        CodeSample { native: 0x75, want: KeyCode.Delete }, CodeSample { native: 0x7A, want: KeyCode.F1 },
+        CodeSample { native: 0x7B, want: KeyCode.ArrowLeft }, CodeSample { native: 0x7E, want: KeyCode.ArrowUp }
+    ]
+    for s in samples { assert!(isCode(macosKeyCodeToKey(s.native as u16), s.want)) }
+    assert!(isUnidentified(macosKeyCodeToKey(0x42), 0x42))
+    assert!(isUnidentified(macosKeyCodeToKey(0x200), 0x200))
+}
+
+@test fn macosLettersGoBothWays() {
+    for c in (KeyCode.KeyA as i32)..=(KeyCode.KeyZ as i32) {
+        local code = macosKeyCodeOf(c as KeyCode)
+        assert!(code != NO_MAC_KEY)
+        assert!(isCode(macosKeyCodeToKey(code), c as KeyCode))
+    }
+    assert!(macosKeyCodeOf(KeyCode.F35) == NO_MAC_KEY)
+}
+#endif

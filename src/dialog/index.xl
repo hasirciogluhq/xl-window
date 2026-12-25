@@ -54,10 +54,10 @@ export fn fileDialog() -> FileDialog {
 export fn showMessage(dialog: *MessageDialog) -> Result<MessageChoice, OsError> { return backend.showMessage(dialog) }
 
 /// The path of one existing file; `None` when the user cancelled.
-export fn openFile(dialog: *FileDialog) -> Result<Option<String>, OsError> { return first(backend.openFiles(dialog, false)) }
+export fn openFile(dialog: *FileDialog) -> Result<Option<String>, OsError> { return first(backend.chooseFiles(dialog, false)) }
 
 /// The paths of one or more existing files; empty when the user cancelled.
-export fn openFiles(dialog: *FileDialog) -> Result<Vec<String>, OsError> { return backend.openFiles(dialog, true) }
+export fn openFiles(dialog: *FileDialog) -> Result<Vec<String>, OsError> { return backend.chooseFiles(dialog, true) }
 
 /// The path of an existing folder; `None` when the user cancelled.
 export fn openFolder(dialog: *FileDialog) -> Result<Option<String>, OsError> { return backend.openFolder(dialog) }

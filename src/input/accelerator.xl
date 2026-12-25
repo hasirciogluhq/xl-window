@@ -55,3 +55,29 @@ export fn parseAccelerator(text: *String) -> Option<Accelerator> {
     }
     return Option.None
 }
+
+// ---- tests ------------------------------------------------------------------------------------
+
+#if test
+from "std" import assert
+
+fn reads(text: str, modifiers: u32, key: KeyCode) -> bool {
+    switch parseAccelerator(&String(text)) {
+        case Option.Some(a) { return a.modifiers == modifiers && a.key == key }
+        case Option.None { return false }
+    }
+}
+
+@test fn acceleratorsAreRead() {
+    assert!(reads("CmdOrCtrl+Shift+K", MOD_PRIMARY | MOD_SHIFT, KeyCode.KeyK))
+    assert!(reads("ctrl+alt+f12", MOD_CONTROL | MOD_ALT, KeyCode.F12))
+    assert!(reads("Primary+,", MOD_PRIMARY, KeyCode.Comma))
+    assert!(reads("ArrowLeft", 0, KeyCode.ArrowLeft))
+}
+
+@test fn wrongAcceleratorsAreRefused() {
+    for text in ["", "Shift+", "Shift", "K+Shift", "Hyper2+K"] {
+        assert!(parseAccelerator(&String(*text)).isNone())
+    }
+}
+#endif

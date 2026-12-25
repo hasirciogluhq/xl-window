@@ -347,3 +347,75 @@ fn usCharacter(k: KeyCode, shift: bool) -> u8 {
     }
     return 0
 }
+
+// ---- tests ------------------------------------------------------------------------------------
+
+#if test
+from "std" import assert
+
+@test fn everyKeyCodeHasItsOwnName() {
+    assert!(keyCodeName(KeyCode.KeyA).equals("KeyA"))
+    assert!(keyCodeName(KeyCode.NumpadEnter).equals("NumpadEnter"))
+    assert!((KeyCode.F35 as i32) + 1 == KEY_CODE_COUNT)
+    for i in 0..KEY_CODE_COUNT {
+        for j in 0..i { assert!(keyCodeName(i as KeyCode) != keyCodeName(j as KeyCode)) }
+    }
+}
+
+@test fn everyNamedKeyHasItsOwnName() {
+    assert!(namedKeyName(NamedKey.ArrowLeft).equals("ArrowLeft"))
+    for i in 0..=(NamedKey.F35 as i32) {
+        for j in 0..i { assert!(namedKeyName(i as NamedKey) != namedKeyName(j as NamedKey)) }
+    }
+}
+
+@test fn locations() {
+    assert!(keyLocationOf(KeyCode.ShiftLeft) == KeyLocation.Left)
+    assert!(keyLocationOf(KeyCode.SuperRight) == KeyLocation.Right)
+    assert!(keyLocationOf(KeyCode.Numpad7) == KeyLocation.Numpad)
+    assert!(keyLocationOf(KeyCode.NumpadEnter) == KeyLocation.Numpad)
+    assert!(keyLocationOf(KeyCode.KeyQ) == KeyLocation.Standard)
+}
+
+fn isNamed(code: KeyCode, want: NamedKey) -> bool {
+    switch namedKeyOf(code) {
+        case Option.Some(n) { return n == want }
+        case Option.None { return false }
+    }
+}
+
+@test fn namedKeys() {
+    assert!(isNamed(KeyCode.Enter, NamedKey.Enter))
+    assert!(isNamed(KeyCode.NumpadEnter, NamedKey.Enter))
+    assert!(isNamed(KeyCode.F12, NamedKey.F12))
+    assert!(namedKeyOf(KeyCode.KeyA).isNone())
+    assert!(namedKeyOf(KeyCode.Digit1).isNone())
+}
+
+@test fn modifierBits() {
+    assert!(modifierBitOf(KeyCode.ShiftRight) == MOD_SHIFT)
+    assert!(modifierBitOf(KeyCode.ControlLeft) == MOD_CONTROL)
+    assert!(modifierBitOf(KeyCode.AltRight) == MOD_ALT)
+    assert!(modifierBitOf(KeyCode.SuperLeft) == MOD_SUPER)
+    assert!(modifierBitOf(KeyCode.KeyA) == 0)
+    assert!(modifierSideOf(KeyCode.ControlRight) == MODKEY_RCONTROL)
+    assert!(sidesOfModifier(MOD_SHIFT) == (MODKEY_LSHIFT | MODKEY_RSHIFT))
+    assert!(sidesOfModifier(0) == 0)
+}
+
+@test fn modifierState() {
+    local m = ModifiersState { bits: MOD_SHIFT | MOD_SUPER }
+    assert!(m.shift() && m.superKey())
+    assert!(!m.control() && !m.alt() && !m.isEmpty())
+}
+
+@test fn usLayout() {
+    assert!(usLayoutText(KeyCode.KeyA, false).equals("a"))
+    assert!(usLayoutText(KeyCode.KeyZ, true).equals("Z"))
+    assert!(usLayoutText(KeyCode.Digit2, true).equals("@"))
+    assert!(usLayoutText(KeyCode.Quote, true).equals("\""))
+    assert!(usLayoutText(KeyCode.NumpadAdd, false).equals("+"))
+    assert!(usLayoutText(KeyCode.Numpad9, true).equals("9"))
+    assert!(usLayoutText(KeyCode.F1, false).length() == 0)
+}
+#endif

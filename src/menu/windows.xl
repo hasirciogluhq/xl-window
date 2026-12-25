@@ -367,3 +367,191 @@ export fn setItemTitle(id: u32, title: *String) -> bool {
 
 /// Windows has no menu bar of the application.
 export fn setAppMenu(menu: *Menu) -> bool { return false }
+
+// ---- tests --------------------------------------------------------------------------------------------------------
+
+#if test
+// The HMENUs a `Menu` becomes are read back from Windows, and the events their commands send are recorded. The windows
+// are never shown and no popup is opened.
+from "std" import assert
+import "../core" as core
+from "../event" import StartCause
+from "../input/accelerator" import parseAccelerator
+from "../platform/windows/wide" import fromWideZ
+
+@library("user32") declare fn GetSubMenu(menu: *void, pos: i32) -> *void
+@library("user32") declare fn GetMenuItemCount(menu: *void) -> i32
+@library("user32") declare fn GetMenuItemID(menu: *void, pos: i32) -> u32
+@library("user32") declare fn GetMenuState(menu: *void, id: u32, flags: u32) -> u32
+@library("user32") declare fn GetMenuStringW(menu: *void, id: u32, buf: *u16, cap: i32, flags: u32) -> i32
+@library("user32") declare fn IsMenu(menu: *void) -> i32
+@library("user32") declare fn SetKeyboardState(state: *u8) -> i32
+
+const MF_BYPOSITION: u32 = 0x400
+
+/// The ids of the MenuItem events, in order.
+global gIds: [u32; 8] = [0; 8]
+global gCount: usize = 0
+
+fn record(m: *core.Message) {
+    switch *m {
+        case core.Message.App(ev) {
+            switch ev {
+                case AppEvent.MenuItem(id) {
+                    gIds[gCount] = id
+                    gCount += 1
+                }
+                default { }
+            }
+        }
+        default { }
+    }
+}
+
+fn startCause() -> StartCause { return StartCause.Init }
+
+fn startRecording() {
+    gCount = 0
+    core.start(record, startCause)
+}
+
+fn textAt(menu: *void, pos: u32) -> String {
+    local buf: [u16; 1024] = [0; 1024]
+    GetMenuStringW(menu, pos, &buf[0], 1024, MF_BYPOSITION)
+    return fromWideZ(&buf[0])
+}
+
+fn hiddenWindow() -> *void {
+    local name = toWide(&String("STATIC"))
+    return CreateWindowExW(0, name.get(0), nil, WS_OVERLAPPEDWINDOW, 0, 0, 300, 200, nil, nil, GetModuleHandleW(nil),
+        nil)
+}
+
+@test fn textsKeepEveryCharacter() {
+    assert!(itemText(&String("Save & Quit"), Option.None).equals("Save && Quit"))
+    local shortcut = parseAccelerator(&String("Ctrl+Shift+K"))
+    assert!(itemText(&String("a\tb\0c"), shortcut).equals("a b c\tCtrl+Shift+K"))
+    switch parseAccelerator(&String("Alt+,")) {
+        case Option.Some(acc) { assert!(acceleratorText(acc).asStr() == "Alt+,") }
+        case Option.None { assert!(false) }
+    }
+    switch parseAccelerator(&String("Ctrl+F5")) {
+        case Option.Some(acc) { assert!(acceleratorText(acc).asStr() == "Ctrl+F5") }
+        case Option.None { assert!(false) }
+    }
+}
+
+@test fn aPopupHasTheItemsOfTheMenu() {
+    local long = String()
+    for i in 0..600 { long.append("😀") }
+    local more = Menu(String("More"))
+    more.add(2, String("Copy"), &String())
+    local menu = Menu(String())
+    menu.add(1, String("Öffnen"), &String("Ctrl+O"))
+    menu.separator()
+    // About has no counterpart here, and Close has no window to act on.
+    menu.standard(StandardAction.About)
+    menu.standard(StandardAction.CloseWindow)
+    menu.submenu(more)
+    menu.add(3, long, &String())
+    menu.command(4, String("Off"), Option.None, false, true)
+    local root = menuBuild(&menu, false, nil)
+    assert!(GetMenuItemCount(root) == 5)
+    assert!(textAt(root, 0).asStr() == "Öffnen\tCtrl+O")
+    assert!(textAt(root, 2).asStr() == "More")
+    // A title of 1200 units is not cut, so no surrogate pair is.
+    assert!(GetMenuStringW(root, 3, nil, 0, MF_BYPOSITION) == 1200)
+    assert!((GetMenuState(root, 4, MF_BYPOSITION) & (MF_GRAYED | MF_CHECKED)) == (MF_GRAYED | MF_CHECKED))
+    assert!(setItemChecked(4, false) && setItemEnabled(4, true))
+    assert!(setItemTitle(2, &String("Copy it")))
+    assert!((GetMenuState(root, 4, MF_BYPOSITION) & (MF_GRAYED | MF_CHECKED)) == 0)
+    assert!(textAt(GetSubMenu(root, 2), 0).asStr() == "Copy it")
+    menuRelease(root)
+    assert!(IsMenu(root) == 0)
+    assert!(!setItemEnabled(1, false) && !setItemTitle(2, &String("x")))
+}
+
+@test fn commandsReachOnlyTheirWindow() {
+    startRecording()
+    defer core.stop()
+    local hwnd = hiddenWindow()
+    local other = hiddenWindow()
+    local file = Menu(String("File"))
+    file.add(11, String("Open"), &String())
+    file.command(12, String("Off"), Option.None, false, false)
+    local bar = Menu(String())
+    bar.submenu(file)
+    assert!(setWindowMenu(RawWindowHandle.Win32(hwnd, nil), &bar))
+    local sub = GetSubMenu(GetMenu(hwnd), 0)
+    local open = GetMenuItemID(sub, 0) as usize
+    assert!(menuCommand(hwnd, open, 0) && gCount == 1 && gIds[0] == 11)
+    // Another window, a control, an accelerator table of the application, and a disabled item.
+    assert!(!menuCommand(other, open, 0) && !menuCommand(hwnd, open, 1))
+    assert!(!menuCommand(hwnd, open | 0x10000, 0))
+    assert!(menuCommand(hwnd, GetMenuItemID(sub, 1) as usize, 0) && gCount == 1)
+
+    // The new bar destroys the old one and its items.
+    local first = GetMenu(hwnd)
+    local next = Menu(String())
+    next.add(13, String("Next"), &String())
+    assert!(setWindowMenu(RawWindowHandle.Win32(hwnd, nil), &next))
+    assert!(IsMenu(first) == 0 && IsMenu(sub) == 0 && !setItemEnabled(11, true))
+    assert!(setWindowMenu(RawWindowHandle.Win32(hwnd, nil), nil) && GetMenu(hwnd) == nil)
+    assert!(!setItemEnabled(13, true))
+    assert!(!setWindowMenu(RawWindowHandle.Unavailable, &next))
+
+    assert!(setWindowMenu(RawWindowHandle.Win32(hwnd, nil), &next))
+    windowDestroyed(hwnd)
+    assert!(!setItemEnabled(13, true))
+    DestroyWindow(hwnd)
+    DestroyWindow(other)
+}
+
+@test fn aShortcutCarriesOutItsItemOnce() {
+    startRecording()
+    defer core.stop()
+    local hwnd = hiddenWindow()
+    local bar = Menu(String())
+    bar.add(21, String("Open"), &String("Ctrl+O"))
+    assert!(setWindowMenu(RawWindowHandle.Win32(hwnd, nil), &bar))
+    local msg = WinMsg {
+        hwnd: hwnd, message: WM_KEYDOWN, wParam: 0x4F, lParam: 0, time: 0, pt: WinPoint { x: 0, y: 0 }
+    }
+    local keys: [u8; 256] = [0; 256]
+    SetKeyboardState(&keys[0])
+    assert!(!translateShortcut(&msg) && gCount == 0)
+    keys[VK_CONTROL] = 0x80
+    SetKeyboardState(&keys[0])
+    assert!(translateShortcut(&msg) && gCount == 1 && gIds[0] == 21)
+    // The key is held down.
+    msg.lParam = 0x40000000
+    assert!(translateShortcut(&msg) && gCount == 1)
+    msg.lParam = 0
+    setItemEnabled(21, false)
+    assert!(!translateShortcut(&msg) && gCount == 1)
+    keys[VK_CONTROL] = 0
+    SetKeyboardState(&keys[0])
+    windowDestroyed(hwnd)
+    DestroyWindow(hwnd)
+}
+
+@test fn commandIdsOfLivingItemsAreNotReused() {
+    local lasting = Menu(String())
+    lasting.add(31, String("Lasting"), &String())
+    local root = menuBuild(&lasting, false, nil)
+    local id = GetMenuItemID(root, 0)
+    // More items than there are ids, in menus that go again.
+    local many = Menu(String())
+    for i in 0..1000 { many.add(32, String("x"), &String()) }
+    for round in 0..62 {
+        local passing = menuBuild(&many, false, nil)
+        for pos in 0..1000 {
+            local other = GetMenuItemID(passing, pos)
+            assert!(other != id && other >= 1 && other <= 0xEFFF)
+        }
+        menuRelease(passing)
+    }
+    assert!(setItemEnabled(31, false))
+    menuRelease(root)
+}
+#endif

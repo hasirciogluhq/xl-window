@@ -218,3 +218,28 @@ export fn monitorAt(px: i32, py: i32) -> Option<MonitorInfo> {
     }
     return list.isEmpty() ? Option.None : Option.Some(*list.get(0))
 }
+
+// ---- tests ------------------------------------------------------------------------------------
+
+#if test
+from "std" import assert
+
+@test fn refreshRates() {
+    // 1920 x 1080 at 60 Hz: 148.5 MHz, 2200 x 1125.
+    assert!(refreshMillihertz(148500000, 2200, 1125, 0) == 60000)
+    // 1080i: the same lines at half the clock, two fields per frame.
+    assert!(refreshMillihertz(74250000, 2200, 1125, 0x10) == 60053)
+    assert!(refreshMillihertz(12587500, 400, 262, 0x20) == 60055)
+    assert!(refreshMillihertz(148500000, 0, 0, 0) == 0)
+}
+
+@test fn workAreas() {
+    local (a, b) = overlap(0, 100, 10, 90)
+    assert!(a == 10 && b == 90)
+    // The desktop reaches over two monitors: only the part on this one counts.
+    local (c, d) = overlap(100, 200, 0, 180)
+    assert!(c == 100 && d == 180)
+    local (e, f) = overlap(100, 200, 0, 50)
+    assert!(e == 100 && f == 200)
+}
+#endif

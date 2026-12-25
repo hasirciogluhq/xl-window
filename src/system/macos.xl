@@ -128,3 +128,40 @@ export fn hide() -> bool {
     msgP(ns, sel("hide:"), nil)
     return true
 }
+
+// ---- tests ------------------------------------------------------------------------------------
+
+#if test
+// Only the services that need no window. Nothing is opened, no sound is played, and the application is neither activated
+// nor hidden.
+from "std" import assert
+
+@test fn theAccentColorIsOpaqueSrgb() {
+    switch accentColor() {
+        case Option.Some(color) { assert!(color.a == 255) }
+        case Option.None { assert!(false) }
+    }
+}
+
+@test fn thePreferredLanguageIsATag() {
+    switch preferredLanguage() {
+        case Option.Some(tag) { assert!(tag.length() >= 2) }
+        case Option.None { assert!(false) }
+    }
+}
+
+@test fn theIdleTimeIsNotNegative() {
+    switch idleNanos() {
+        case Option.Some(nanos) { assert!(nanos >= 0) }
+        case Option.None { assert!(false) }
+    }
+}
+
+@test fn theDisplayCanBeKeptAwakeAndReleased() {
+    assert!(keepAwake(true, &String("xl test")))
+    // A second hold replaces the first one: both calls succeed and only one assertion is kept.
+    assert!(keepAwake(true, &String("xl test")))
+    assert!(keepAwake(false, &String()))
+    assert!(keepAwake(false, &String()))
+}
+#endif

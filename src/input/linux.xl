@@ -191,3 +191,58 @@ export fn onFocus(x: *XWin, ev: *u8, focused: bool) {
     }
     x.input.setFocused(focused)
 }
+
+// ---- tests ------------------------------------------------------------------------------------
+
+#if test
+from "std" import assert
+from "../shortcut/linux" import stateBitsOf
+
+@test fn modifiersBothWays() {
+    assert!(modifierBits(0) == 0)
+    // CapsLock (2) and NumLock (16) are no modifiers of an event.
+    assert!(modifierBits(2 | 16) == 0)
+    local all: u32 = MOD_SHIFT | MOD_CONTROL | MOD_ALT | MOD_SUPER
+    // Shift 1, Control 4, Alt (Mod1) 8, Super (Mod4) 64.
+    assert!(modifierBits(77) == all)
+    assert!(stateBitsOf(all) == 77)
+    assert!(stateBitsOf(0) == 0)
+}
+
+fn isOther(button: MouseButton, number: u16) -> bool {
+    switch button {
+        case MouseButton.Other(n) { return n == number }
+        default { return false }
+    }
+}
+
+@test fn buttons() {
+    switch mouseButtonOf(2) {
+        case MouseButton.Middle { }
+        default { assert!(false) }
+    }
+    switch mouseButtonOf(9) {
+        case MouseButton.Forward { }
+        default { assert!(false) }
+    }
+    assert!(isOther(mouseButtonOf(10), 10))
+}
+
+fn scrolls(button: u32, x: f32, y: f32) -> bool {
+    switch wheelDeltaOf(button) {
+        case Option.Some(delta) {
+            switch delta {
+                case MouseScrollDelta.LineDelta(dx, dy) { return dx == x && dy == y }
+                default { return false }
+            }
+        }
+        case Option.None { return false }
+    }
+}
+
+@test fn wheelButtons() {
+    assert!(scrolls(4, 0.0, 1.0) && scrolls(5, 0.0, -1.0))
+    assert!(scrolls(6, 1.0, 0.0) && scrolls(7, -1.0, 0.0))
+    assert!(wheelDeltaOf(1).isNone() && wheelDeltaOf(8).isNone())
+}
+#endif

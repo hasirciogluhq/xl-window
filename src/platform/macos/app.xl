@@ -1,7 +1,12 @@
 // The NSApplication object, its delegate and what every macOS module shares: building Objective-C classes and
 // turning an `Image` into an NSImage. The delegate sends the `AppEvent`s that come from AppKit itself.
+//
+// Headless mode is for tests that run while a person works at the machine. The windows are real, so their state, their
+// geometry and their events work, but none comes on the screen, and the application has no Dock icon and never becomes
+// active. The environment variable XL_WINDOW_HEADLESS=1 turns it on; a build with `--test` always has it.
 
 from "std" import Option, String
+from "std/os/env" import get
 import "../../core" as core
 from "../../error" import OsError, osError
 from "../../event" import AppEvent
@@ -12,14 +17,31 @@ from "objc" import cls, sel, send, msgB, msgI, msgP, msgPB, msgPRetB, msgU, msgR
 /// `NSEventTypeApplicationDefined`: the event `wakeUp` posts. The pump drops it.
 export const EVENT_APP_DEFINED = 15
 
+// NSApplicationActivationPolicy.
 const POLICY_REGULAR = 0
+const POLICY_PROHIBITED = 2
 
 global gApp: *void = nil
+global gHeadless: bool = false
 /// The menu above the standard items of the Dock icon, owned by src/dock/macos.xl; nil for none.
 global gDockMenu: *void = nil
 
 /// The shared NSApplication, nil before `initApp`.
 export fn app() -> *void { return gApp }
+
+/// Nothing may come on the screen. Known from `initApp` on.
+export fn isHeadless() -> bool { return gHeadless }
+
+fn headlessWanted() -> bool {
+#if test
+    return true
+#else
+    switch get(&String("XL_WINDOW_HEADLESS")) {
+        case Option.Some(value) { return value.equals("1") }
+        case Option.None { return false }
+    }
+#endif
+}
 
 /// Sets the NSMenu the Dock asks for; the caller keeps it alive until it sets another one.
 export fn setDockMenuObject(menu: *void) { gDockMenu = menu }
@@ -94,14 +116,15 @@ export fn initApp() -> Option<OsError> {
     if a == nil { return Option.Some(osError(String("NSApplication is not available"))) }
     msgP(a, sel("setDelegate:"), send(send(delegateClass(), "alloc"), "init"))
     // Regular: a Dock icon and a menu bar, even for a program started from a terminal.
-    msgI(a, sel("setActivationPolicy:"), POLICY_REGULAR)
+    gHeadless = headlessWanted()
+    msgI(a, sel("setActivationPolicy:"), gHeadless ? POLICY_PROHIBITED : POLICY_REGULAR)
     gApp = a
     return Option.None
 }
 
 /// Brings the application to the front. `activate` is macOS 14; before it, the older call has the same effect.
 export fn activateApp() -> bool {
-    if gApp == nil { return false }
+    if gApp == nil || gHeadless { return false }
     if msgPRetB(gApp, sel("respondsToSelector:"), sel("activate")) != 0 {
         send(gApp, "activate")
     } else {
@@ -154,3 +177,41 @@ export fn nsImageOf(image: *Image, width: f64, height: f64) -> *void {
     msgP(out, sel("addRepresentation:"), rep)
     return send(out, "autorelease")
 }
+
+// ---- tests ------------------------------------------------------------------------------------
+
+#if test
+from "std" import assert, Result, Vec
+from "../../image" import imageFromRgba
+from "objc" import msgRetI
+
+@test fn anImageKeepsItsPixels() {
+    local pool = objc_autoreleasePoolPush()
+    defer objc_autoreleasePoolPop(pool)
+    local bytes: [u8; 8] = [10, 20, 30, 255, 40, 50, 60, 0]
+    local pixels = Vec<u8>()
+    for b in bytes { pixels.push(*b) }
+    switch imageFromRgba(2, 1, pixels) {
+        case Result.Ok(image) {
+            local rep = bitmapOf(&image)
+            assert!(msgRetI(rep, sel("pixelsWide")) == 2 && msgRetI(rep, sel("pixelsHigh")) == 1)
+            local data = send(rep, "bitmapData") as *u8
+            for i in 0..8 { assert!(data[i] == bytes[i]) }
+            assert!(nsImageOf(&image, 1.0, 0.5) != nil)
+        }
+        case Result.Err(e) { assert!(false) }
+    }
+}
+
+@test fn aClassNameIsTakenOnce() {
+    assert!(newClass("NSObject", "NSObject") == nil)
+}
+
+@test fn aWrongImageSizeIsRefused() {
+    local pixels = Vec<u8>()
+    for i in 0..4 { pixels.push(0) }
+    assert!(imageFromRgba(0, 1, pixels.clone()).isErr())
+    assert!(imageFromRgba(2, 1, pixels.clone()).isErr())
+    assert!(imageFromRgba(1, 1, pixels).isOk())
+}
+#endif

@@ -30,6 +30,13 @@ as `backend.name(...)`.
   tray and the Dock show a native menu that the menu backend builds).
 - `menu`, `tray`, `dock`, `dialog` do not import `window`: they take a `RawWindowHandle`.
 
+## Tests
+
+- Unit tests are `@test fn` in an `#if test` block at the end of the file they test. An ordinary build leaves the block out.
+- `test/<os>_events.xl` drives real windows from end to end. `test/run.sh` runs everything.
+- Tests MUST NOT show a window or take the focus on macOS. In headless mode (`XL_WINDOW_HEADLESS=1`, and always in a test
+  build) windows are created and answer as if they were shown, and stay off the screen.
+
 ## Text
 
 - Text is a std `String`. A function that only reads it takes `*String`, one that keeps it takes `String`.

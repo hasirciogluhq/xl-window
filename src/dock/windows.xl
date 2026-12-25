@@ -116,3 +116,16 @@ export fn setIcon(icon: *Image) -> bool { return false }
 export fn setMenu(menu: *Menu) -> bool { return false }
 
 export fn setVisible(visible: bool) -> bool { return false }
+
+// ---- tests --------------------------------------------------------------------------------------------------------
+
+#if test
+// The test of the task bar object is in platform/windows/messages.xl, with the one that releases it.
+from "std" import assert
+
+@test fn progressIsKeptInRange() {
+    assert!(progressSteps(-1.0) == 0 && progressSteps(0.0) == 0 && progressSteps(0.0 / 0.0) == 0)
+    assert!(progressSteps(0.5) == 500 && progressSteps(1.0) == 1000 && progressSteps(1.0e300) == 1000)
+    assert!(!setProgress(RawWindowHandle.Unavailable, Progress.Normal(0.5)))
+}
+#endif

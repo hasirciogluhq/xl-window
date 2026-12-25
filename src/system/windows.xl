@@ -222,3 +222,52 @@ export(c) fn firstVisible(hwnd: *void, out: isize) -> i32 {
 
 /// Windows does not hide an application as a whole.
 export fn hide() -> bool { return false }
+
+// ---- tests --------------------------------------------------------------------------------------------------------
+
+#if test
+// Only what changes nothing a person sees: nothing is opened, and there is no sound.
+from "std" import assert
+
+@test fn structuresHaveTheSizesOfTheHeaders() {
+    assert!(sizeOf(ShellExecuteInfoW) == 112 && offsetOf(ShellExecuteInfoW, hProcess) == 104)
+    assert!(sizeOf(ReasonContext) == 32 && offsetOf(ReasonContext, reason) == 8)
+}
+
+@test fn theShellGetsNoQuoteAndNoControlCharacter() {
+    assert!(isPlain(&String("https://example.com/a?b=c%20d&e#f")) && isPlain(&String("C:\\Dökümanlar\\a b.txt")))
+    assert!(!isPlain(&String("https://example.com/\" --flag")))
+    assert!(!isPlain(&String("a\0b")) && !isPlain(&String("a\nb")))
+    // These are refused before the shell sees them, so nothing opens.
+    assert!(!open(&String("https://example.com/\"")) && !openPath(&String("a\0b")) && !reveal(&String("a\"b")))
+}
+
+@test fn aPathThatDoesNotExistIsNotRevealed() {
+    assert!(!reveal(&String("C:\\xl-window-no-such-folder\\no-such-file")))
+}
+
+@test fn theIdleTimeIsNotNegative() {
+    switch idleNanos() {
+        case Option.Some(n) { assert!(n >= 0) }
+        case Option.None { assert!(false) }
+    }
+}
+
+@test fn theLanguageIsATag() {
+    switch preferredLanguage() {
+        case Option.Some(tag) { assert!(tag.length() >= 2 && tag.at(2) == b'-') }
+        case Option.None { assert!(false) }
+    }
+}
+
+@test fn theAccentColorIsOpaqueWhenKnown() {
+    switch accentColor() {
+        case Option.Some(c) { assert!(c.a == 255) }
+        case Option.None { }
+    }
+}
+
+@test fn withoutAWindowThereIsNothingToActivate() {
+    assert!(!activate() && !hide())
+}
+#endif

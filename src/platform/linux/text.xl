@@ -123,3 +123,66 @@ export fn languageTag(locale: *String) -> String {
 
 /// True when `text` contains "dark" in any case: the name of a dark GTK theme.
 export fn namesDarkTheme(text: *String) -> bool { return text.toLowerAscii().contains("dark") }
+
+// ---- tests ------------------------------------------------------------------------------------
+
+#if test
+from "std" import assert
+
+@test fn codePointsOfOneToFourBytes() {
+    local out = String()
+    appendCodePoint(&out, 0x41)
+    appendCodePoint(&out, 0xE9)
+    appendCodePoint(&out, 0x20AC)
+    appendCodePoint(&out, 0x1F600)
+    assert!(out.equals("A\xC3\xA9\xE2\x82\xAC\xF0\x9F\x98\x80"))
+}
+
+@test fn latin1BothWays() {
+    assert!(latin1ToUtf8(&String()).length() == 0)
+    assert!(latin1ToUtf8(&String("a\xE9\xFF")).equals("a\xC3\xA9\xC3\xBF"))
+    assert!(utf8ToLatin1(&String("a\xC3\xA9\xC3\xBF")).equals("a\xE9\xFF"))
+    // The euro sign and an emoji have no Latin-1 form.
+    assert!(utf8ToLatin1(&String("\xE2\x82\xAC\xF0\x9F\x98\x80z")).equals("??z"))
+    // A lead byte at the end of the text.
+    assert!(utf8ToLatin1(&String("\xC3")).equals("?"))
+}
+
+@test fn keysymsOfCharacters() {
+    assert!(keysymCodePoint(0x61) == 0x61)
+    assert!(keysymCodePoint(0xE9) == 0xE9)
+    assert!(keysymCodePoint(0x010020AC) == 0x20AC)
+    // Return, and a keysym past the end of Unicode.
+    assert!(keysymCodePoint(0xFF0D) == 0)
+    assert!(keysymCodePoint(0x01110000) == 0)
+}
+
+@test fn controlCharactersAreNotTyped() {
+    for text in ["a", "\xC3\xA9", " "] { assert!(isTypedText(&String(*text))) }
+    for text in ["\t", "\r", "", "\x01", "\x1B", "\x7F"] { assert!(!isTypedText(&String(*text))) }
+}
+
+@test fn dpiOfTheResourceDatabase() {
+    assert!(parseXftDpi(&String("Xft.dpi:\t192\n")) == 2.0)
+    assert!(parseXftDpi(&String("Xft.antialias:\t1\nXft.dpi:\t144\nXcursor.size:\t24\n")) == 1.5)
+    local fraction = parseXftDpi(&String("Xft.dpi: 100.5"))
+    assert!(fraction > 1.046 && fraction < 1.047)
+    assert!(parseXftDpi(&String()) == 0.0)
+    assert!(parseXftDpi(&String("Xft.dpi:\tabc\n")) == 0.0)
+    assert!(parseXftDpi(&String("NotXft.dpi:\t192\n")) == 0.0)
+}
+
+@test fn localeNames() {
+    assert!(languageTag(&String("tr_TR.UTF-8")).equals("tr-TR"))
+    assert!(languageTag(&String("de")).equals("de"))
+    assert!(languageTag(&String("ca_ES@valencia")).equals("ca-ES"))
+    assert!(languageTag(&String("C.UTF-8")).length() == 0)
+    assert!(languageTag(&String("POSIX")).length() == 0)
+    assert!(languageTag(&String()).length() == 0)
+}
+
+@test fn darkThemeNames() {
+    assert!(namesDarkTheme(&String("Adwaita:dark")) && namesDarkTheme(&String("Yaru-Dark")))
+    assert!(!namesDarkTheme(&String("Adwaita")) && !namesDarkTheme(&String()))
+}
+#endif

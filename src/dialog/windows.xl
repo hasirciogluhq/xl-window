@@ -97,7 +97,7 @@ fn buttonsFlag(buttons: MessageButtons) -> u32 {
 }
 
 /// The paths of the files to open, one at most unless `multiple`; empty when the user cancelled.
-export fn openFiles(dialog: *FileDialog, multiple: bool) -> Result<Vec<String>, OsError> {
+export fn chooseFiles(dialog: *FileDialog, multiple: bool) -> Result<Vec<String>, OsError> {
     return run(dialog, multiple ? Ask.Files : Ask.File)
 }
 
@@ -284,3 +284,71 @@ fn appendPath(item: *void, paths: *Vec<String>) -> i32 {
     CoTaskMemFree(name as *void)
     return hr
 }
+
+// ---- tests --------------------------------------------------------------------------------------------------------
+
+#if test
+// A dialog waits for a person, so none is shown: the file dialogs are made and set up, and their settings are read back
+// through COM.
+from "std" import assert
+from "index" import fileDialog
+
+/// A slot of IFileDialog.
+const SLOT_GET_FILE_NAME: usize = 16
+
+fn optionsOf(dialog: *FileDialog, ask: Ask) -> u32 {
+    local options: u32 = 0
+    switch prepare(dialog, ask) {
+        case Result.Ok(obj) {
+            local get = comSlot(obj, SLOT_GET_OPTIONS) as fn(c)(*void, *u32) -> i32
+            assert!(get(obj, &options) == 0)
+            comRelease(obj)
+        }
+        case Result.Err(e) { assert!(false) }
+    }
+    return options
+}
+
+@test fn eachDialogAsksForItsKind() {
+    local dialog = fileDialog()
+    dialog.title = String("Choose")
+    dialog.folder = String("C:/windows")
+    dialog.filters.push(FileFilter { name: String("Images"), extensions: String("png,jpg") })
+    dialog.filters.push(FileFilter { name: String("All"), extensions: String() })
+    // FOS_FORCEFILESYSTEM, FOS_NOCHANGEDIR and FOS_PATHMUSTEXIST belong to every dialog.
+    local common: u32 = 0x40 | 0x8 | 0x800
+    local file = optionsOf(&dialog, Ask.File)
+    assert!((file & common) == common && (file & 0x1000) != 0 && (file & (0x200 | 0x20)) == 0)
+    assert!((optionsOf(&dialog, Ask.Files) & 0x200) != 0)
+    assert!((optionsOf(&dialog, Ask.Folder) & 0x20) != 0)
+    assert!((optionsOf(&dialog, Ask.SaveAs) & (0x2 | 0x8000)) == (0x2 | 0x8000))
+}
+
+@test fn aSaveDialogProposesTheName() {
+    local dialog = fileDialog()
+    dialog.fileName = String("görsel.png")
+    switch prepare(&dialog, Ask.SaveAs) {
+        case Result.Ok(obj) {
+            local name: *u16 = nil
+            local get = comSlot(obj, SLOT_GET_FILE_NAME) as fn(c)(*void, *void) -> i32
+            assert!(get(obj, &name as *void) == 0 && name != nil)
+            assert!(fromWideZ(name).asStr() == "görsel.png")
+            CoTaskMemFree(name as *void)
+            comRelease(obj)
+        }
+        case Result.Err(e) { assert!(false) }
+    }
+}
+
+@test fn patternsComeFromExtensions() {
+    assert!(filterPattern(&String("png,jpg")).equals("*.png;*.jpg"))
+    assert!(filterPattern(&String("png,")).equals("*.png"))
+    assert!(filterPattern(&String()).equals("*.*"))
+}
+
+@test fn pathsBecomeAbsolute() {
+    local path = fullPath(&String("C:/windows/../a b"))
+    assert!(fromWideZ(path.get(0)).asStr() == "C:\\a b")
+    assert!(*fullPath(&String()).get(0) == 0)
+}
+#endif

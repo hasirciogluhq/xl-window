@@ -179,3 +179,179 @@ export fn clear() -> bool {
     defer objc_autoreleasePoolPop(pool)
     return clearPasteboard(generalPasteboard())
 }
+
+// ---- tests --------------------------------------------------------------------------------------
+
+#if test
+// The tests work on private pasteboards: the user's clipboard is never read or written.
+from "std" import assert, Result
+from "../image" import imageFromRgba
+from "../platform/macos/objc" import msgPRetB
+
+/// A pasteboard only this test uses.
+fn privatePasteboard() -> *void {
+    return send(cls("NSPasteboard"), "pasteboardWithUniqueName")
+}
+
+fn pixelOf(image: *Image, x: usize, y: usize) -> usize {
+    return (y * image.width as usize + x) * 4
+}
+
+/// The channel `c` of the pixel `i` of `image`, as a byte.
+fn channelOf(image: *Image, i: usize, c: usize) -> u8 {
+    return *image.pixels.get(i + c)
+}
+
+@test fn textGoesOutAndComesBack() {
+    local pool = objc_autoreleasePoolPush()
+    defer objc_autoreleasePoolPop(pool)
+    local pb = privatePasteboard()
+    assert!(writeTextTo(pb, &String("héllo 世界")))
+    switch readTextFrom(pb) {
+        case Option.Some(text) { assert!(text.equals("héllo 世界")) }
+        case Option.None { assert!(false) }
+    }
+    assert!(clearPasteboard(pb))
+    assert!(readTextFrom(pb).isNone())
+    send(pb, "releaseGlobally")
+}
+
+@test fn anEmptyPasteboardHasNoText() {
+    local pool = objc_autoreleasePoolPush()
+    defer objc_autoreleasePoolPop(pool)
+    local pb = privatePasteboard()
+    assert!(readTextFrom(pb).isNone())
+    assert!(readImageFrom(pb).isNone())
+    assert!(readFilesFrom(pb).isEmpty())
+    send(pb, "releaseGlobally")
+}
+
+@test fn anImageComesBackWithItsPixels() {
+    local pool = objc_autoreleasePoolPush()
+    defer objc_autoreleasePoolPop(pool)
+    local bytes: [u8; 8] = [10, 20, 30, 255, 40, 50, 60, 255]
+    local pb = privatePasteboard()
+    local pixels = Vec<u8>()
+    for b in bytes { pixels.push(*b) }
+    switch imageFromRgba(2, 1, pixels) {
+        case Result.Ok(image) {
+            assert!(writeImageTo(pb, &image))
+            switch readImageFrom(pb) {
+                case Option.Some(back) {
+                    assert!(back.width == 2 && back.height == 1)
+                    for i in 0..8 { assert!(*back.pixels.get(i as usize) == bytes[i as usize]) }
+                }
+                case Option.None { assert!(false) }
+            }
+        }
+        case Result.Err(e) { assert!(false) }
+    }
+    send(pb, "releaseGlobally")
+}
+
+@test fn aSemiTransparentPixelIsUnpremultiplied() {
+    local pool = objc_autoreleasePoolPush()
+    defer objc_autoreleasePoolPop(pool)
+    local bytes: [u8; 4] = [200, 100, 50, 128]
+    local pb = privatePasteboard()
+    local pixels = Vec<u8>()
+    for b in bytes { pixels.push(*b) }
+    switch imageFromRgba(1, 1, pixels) {
+        case Result.Ok(image) {
+            assert!(writeImageTo(pb, &image))
+            switch readImageFrom(pb) {
+                case Option.Some(back) {
+                    // Premultiplying loses precision: the straight color comes back within two steps.
+                    for c in 0..3 {
+                        local got = channelOf(&back, 0, c as usize) as i32
+                        local want = bytes[c as usize] as i32
+                        assert!(got - want <= 2 && want - got <= 2)
+                    }
+                    assert!(*back.pixels.get(3) == 128)
+                }
+                case Option.None { assert!(false) }
+            }
+        }
+        case Result.Err(e) { assert!(false) }
+    }
+    send(pb, "releaseGlobally")
+}
+
+@test fn aPaddedRgbImageIsRedrawn() {
+    local pool = objc_autoreleasePoolPush()
+    defer objc_autoreleasePoolPop(pool)
+    // 3 x 2 pixels, 8 bits, no alpha, and 2 bytes of padding per row: the redraw must read the rows by their stride.
+    local rowBytes: i64 = 3 * 3 + 2
+    local rep = clipMsgInitBitmap(send(cls("NSBitmapImageRep"), "alloc"),
+        sel(INIT_BITMAP.ptr),
+        nil, 3, 2, 8, 3, false, false, nsString(&String("NSDeviceRGBColorSpace")), 0, rowBytes, 24)
+    local data = send(rep, "bitmapData") as *u8
+    for y in 0..2 {
+        for x in 0..3 {
+            local at = (y as usize) * (rowBytes as usize) + (x as usize) * 3
+            data[at] = (x * 80) as u8
+            data[at + 1] = (y * 100) as u8
+            data[at + 2] = 40
+        }
+    }
+    local png = clipMsgUP(rep, sel("representationUsingType:properties:"), 4, nil)
+    local pb = privatePasteboard()
+    msgPP(pb, sel("setData:forType:"), png, nsString(&String("public.png")))
+    switch readImageFrom(pb) {
+        case Option.Some(back) {
+            assert!(back.width == 3 && back.height == 2)
+            // Pixel (2, 1): red 160, green 100, blue 40, opaque.
+            local at = pixelOf(&back, 2, 1)
+            assert!(channelOf(&back, at, 0) == 160)
+            assert!(channelOf(&back, at, 1) == 100)
+            assert!(channelOf(&back, at, 2) == 40)
+            assert!(channelOf(&back, at, 3) == 255)
+        }
+        case Option.None { assert!(false) }
+    }
+    send(pb, "releaseGlobally")
+}
+
+@test fn aSixteenBitImageIsRedrawn() {
+    local pool = objc_autoreleasePoolPush()
+    defer objc_autoreleasePoolPop(pool)
+    // 1 x 1 pixel, 16 bits per sample, little endian, with alpha: red 0xFFFF, green 0x8000, blue 0, alpha 0xFFFF.
+    local rep = clipMsgInitBitmap(send(cls("NSBitmapImageRep"), "alloc"),
+        sel(INIT_BITMAP.ptr),
+        nil, 1, 1, 16, 4, true, false, nsString(&String("NSDeviceRGBColorSpace")), 256, 8, 64)
+    local data = send(rep, "bitmapData") as *u8
+    data[0] = 0xFF
+    data[1] = 0xFF
+    data[2] = 0x00
+    data[3] = 0x80
+    data[4] = 0x00
+    data[5] = 0x00
+    data[6] = 0xFF
+    data[7] = 0xFF
+    local png = clipMsgUP(rep, sel("representationUsingType:properties:"), 4, nil)
+    local pb = privatePasteboard()
+    msgPP(pb, sel("setData:forType:"), png, nsString(&String("public.png")))
+    switch readImageFrom(pb) {
+        case Option.Some(back) {
+            assert!(channelOf(&back, 0, 0) == 255)
+            assert!(channelOf(&back, 0, 1) >= 127 && channelOf(&back, 0, 1) <= 129)
+            assert!(channelOf(&back, 0, 2) == 0)
+            assert!(channelOf(&back, 0, 3) == 255)
+        }
+        case Option.None { assert!(false) }
+    }
+    send(pb, "releaseGlobally")
+}
+
+@test fn fileUrlsGoOutAndComeBack() {
+    local pool = objc_autoreleasePoolPush()
+    defer objc_autoreleasePoolPop(pool)
+    local pb = privatePasteboard()
+    local url = send1(cls("NSURL"), "fileURLWithPath:", nsString(&String("/usr/bin/true")))
+    msgPRetB(pb, sel("writeObjects:"), send1(cls("NSArray"), "arrayWithObject:", url))
+    local files = readFilesFrom(pb)
+    assert!(files.length() == 1)
+    assert!(files.get(0).equals("/usr/bin/true"))
+    send(pb, "releaseGlobally")
+}
+#endif

@@ -166,3 +166,20 @@ export fn activate() -> bool {
 }
 
 export fn hide() -> bool { return false }
+
+// ---- tests ------------------------------------------------------------------------------------
+
+#if test
+from "std" import assert
+
+@test fn pathsForXdgOpen() {
+    assert!(pathArgument(&String("-rf")).equals("./-rf"))
+    assert!(pathArgument(&String("/a b")).equals("/a b"))
+    assert!(folderOf(&String("/a/b.txt")).equals("/a"))
+    assert!(folderOf(&String("/a/b/")).equals("/a"))
+    assert!(folderOf(&String("/a//b")).equals("/a"))
+    assert!(folderOf(&String("/a")).equals("/"))
+    assert!(folderOf(&String("/")).equals("/"))
+    assert!(folderOf(&String("name")).equals("."))
+}
+#endif

@@ -1,11 +1,19 @@
 #!/usr/bin/env bash
-# The unit tests, a type-check of every backend, and the examples and the end-to-end test in real windows: on Windows, on
-# Linux with an X server (`xvfb-run test/run.sh`), and on macOS with `test/run.sh --gui`, which needs a GUI session.
+# The unit tests (the `@test fn` of the source files), a type-check of every backend, and the examples and the end-to-end
+# test with real windows: on Windows, on macOS, and on Linux with an X server (`xvfb-run test/run.sh`). On macOS nothing
+# comes on the screen and no focus is taken, unless the argument is `--gui`.
 set -u
 cd "$(dirname "$0")/.."
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 fail=0
+
+case "$(uname -s)" in
+  Linux) system=linux flags=(--crt dynamic --link-arg -lX11) ;;
+  Darwin) system=macos flags=() ;;
+  *) system=windows flags=() ;;
+esac
+[ "${1:-}" = --gui ] || export XL_WINDOW_HEADLESS=1
 
 report() { # name status log
   if [ "$2" -eq 0 ]; then echo "ok   [$1]"; else echo "FAIL [$1]"; cat "$3"; fail=1; fi
@@ -17,8 +25,6 @@ check() { # name command...: runs it, shows the output of a failure
 }
 window() { # source args...: builds a program and runs it, at most one minute
   local src=$1 bin="$work/program.exe"; shift
-  local flags=()
-  [ "$(uname -s)" = Linux ] && flags=(--crt dynamic --link-arg -lX11)
   xl build "$src" ${flags[@]+"${flags[@]}"} -o "$bin" || return 1
   "$bin" "$@" &
   local pid=$!
@@ -31,13 +37,22 @@ window() { # source args...: builds a program and runs it, at most one minute
 
 xl pkg install || exit 1
 
-unit=0
-if [ "$(uname -s)" = Linux ]; then
-  xl test --test --crt dynamic --link-arg -lX11 || unit=1
+# The files with tests that this system can link: the key tables are for every system, a backend only for its own.
+tests=()
+while IFS= read -r file; do
+  case "$file" in
+    src/input/keymap/*) ;;
+    *linux*) [ $system = linux ] || continue ;;
+    *macos*) [ $system = macos ] || continue ;;
+    *windows*) [ $system = windows ] || continue ;;
+  esac
+  tests+=("$file")
+done < <(grep -rl '^@test fn' src | sort)
+if xl test --test ${flags[@]+"${flags[@]}"} "${tests[@]}"; then
+  echo "ok   [unit tests]"
 else
-  xl test --test || unit=1
+  echo "FAIL [unit tests]"; fail=1
 fi
-[ $unit -eq 0 ] && echo "ok   [unit tests]" || { echo "FAIL [unit tests]"; fail=1; }
 
 # One target at a time, its programs at once.
 for target in x86_64-linux aarch64-linux x86_64-pc-windows-msvc x86_64-apple-darwin aarch64-apple-darwin; do
@@ -53,17 +68,11 @@ for target in x86_64-linux aarch64-linux x86_64-pc-windows-msvc x86_64-apple-dar
   done
 done
 
-events=
-case "$(uname -s)" in
-  Linux) [ -n "${DISPLAY:-}" ] && events=test/linux_events.xl ;;
-  Darwin) [ "${1:-}" = --gui ] && events=test/macos_events.xl ;;
-  MINGW* | MSYS* | CYGWIN*) events=test/windows_events.xl ;;
-esac
-if [ -n "$events" ]; then
+if [ $system != linux ] || [ -n "${DISPLAY:-}" ]; then
   check window window examples/window.xl --frames 5
   check multi_window window examples/multi_window.xl --auto
   check input_logger window examples/input_logger.xl --seconds 1
   check desktop window examples/desktop.xl --seconds 1
-  check events window "$events"
+  check events window "test/${system}_events.xl"
 fi
 exit $fail

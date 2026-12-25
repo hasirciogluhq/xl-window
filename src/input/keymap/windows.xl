@@ -1,9 +1,8 @@
 // Windows key tables: set 1 scan codes (the keyboard hardware codes, with the extended bit
 // of the key message) and virtual-key codes (winuser.h VK_*) to the library's key names.
 //
-// Pure data: no OS calls, so this file compiles on every target and the unit test
-// test/windows_keymap.test.xl checks it on any host. The names are those of the US keyboard; the
-// text a key types comes from the layout, not from this table.
+// Pure data: no OS calls, so this file compiles on every target and its tests run on any host. The
+// names are those of the US keyboard; the text a key types comes from the layout, not from this table.
 //
 // Scan codes: https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/keyboard/
 // Virtual keys: https://learn.microsoft.com/en-us/windows/win32/inputdev/virtual-key-codes
@@ -286,3 +285,147 @@ fn extendedScanCode(sc: u32) -> Option<KeyCode> {
     }
     return Option.None
 }
+
+// ---- tests --------------------------------------------------------------------------------------------------------
+
+#if test
+from "std" import assert
+
+fn scans(scancode: u32, extended: bool, want: KeyCode) -> bool {
+    switch windowsScanCodeToKey(scancode, extended) {
+        case PhysicalKey.Code(code) { return code == want }
+        case PhysicalKey.Unidentified { return false }
+    }
+}
+
+fn names(vk: u32, want: NamedKey) -> bool {
+    switch windowsVirtualKeyToNamed(vk) {
+        case Option.Some(name) { return name == want }
+        case Option.None { return false }
+    }
+}
+
+@test fn plainScanCodes() {
+    assert!(scans(0x1E, false, KeyCode.KeyA))
+    assert!(scans(0x36, false, KeyCode.ShiftRight))
+    assert!(scans(0x76, false, KeyCode.F24))
+}
+
+@test fn extendedBitTellsKeysApart() {
+    assert!(scans(0x48, true, KeyCode.ArrowUp) && scans(0x48, false, KeyCode.Numpad8))
+    assert!(scans(0x1C, true, KeyCode.NumpadEnter) && scans(0x1C, false, KeyCode.Enter))
+    assert!(scans(0x38, true, KeyCode.AltRight) && scans(0x38, false, KeyCode.AltLeft))
+    assert!(scans(0x35, true, KeyCode.NumpadDivide) && scans(0x35, false, KeyCode.Slash))
+}
+
+// Key messages carry the extended bit for NumLock and, from some keyboards, for the right Shift.
+@test fn numLockAndRightShiftMayBeExtended() {
+    assert!(scans(0x45, true, KeyCode.NumLock) && scans(0x45, false, KeyCode.NumLock))
+    assert!(scans(0x36, true, KeyCode.ShiftRight))
+}
+
+@test fn languageAndEditingKeys() {
+    assert!(scans(0x72, false, KeyCode.Lang1) && scans(0xF2, false, KeyCode.Lang1))
+    assert!(scans(0x71, false, KeyCode.Lang2) && scans(0xF1, false, KeyCode.Lang2))
+    assert!(scans(0x18, true, KeyCode.Copy) && scans(0x0A, true, KeyCode.Paste))
+}
+
+@test fn unknownScanCodeIsUnidentified() {
+    switch windowsScanCodeToKey(0x00, false) {
+        case PhysicalKey.Unidentified(code) { assert!(code == 0) }
+        case PhysicalKey.Code { assert!(false) }
+    }
+}
+
+@test fn virtualKeysWithoutACharacterHaveNames() {
+    assert!(names(0x0D, NamedKey.Enter))
+    // The generic Shift and both sides are one key.
+    assert!(names(0x10, NamedKey.Shift) && names(0xA0, NamedKey.Shift) && names(0xA1, NamedKey.Shift))
+    assert!(names(0x0C, NamedKey.Clear))
+}
+
+// Their meaning is a character. The keypad digits are sent only while NumLock is on, so they are not arrows either.
+@test fn lettersAndDigitsHaveNoName() {
+    assert!(windowsVirtualKeyToNamed(0x41).isNone())
+    assert!(windowsVirtualKeyToNamed(0x60).isNone() && windowsVirtualKeyToNamed(0x68).isNone())
+}
+
+fn isCode(k: PhysicalKey, want: KeyCode) -> bool {
+    switch k {
+        case PhysicalKey.Code(c) { return c == want }
+        case PhysicalKey.Unidentified { return false }
+    }
+}
+
+fn isUnidentified(k: PhysicalKey, code: u32) -> bool {
+    switch k {
+        case PhysicalKey.Code { return false }
+        case PhysicalKey.Unidentified(c) { return c == code }
+    }
+}
+
+fn isNamed(o: Option<NamedKey>, want: NamedKey) -> bool {
+    switch o {
+        case Option.Some(n) { return n == want }
+        case Option.None { return false }
+    }
+}
+
+struct CodeSample { native: u32, want: KeyCode }
+
+struct NameSample { native: u32, want: NamedKey }
+
+@test fn windowsScanCodes() {
+    local samples = [
+        CodeSample { native: 0x01, want: KeyCode.Escape }, CodeSample { native: 0x02, want: KeyCode.Digit1 },
+        CodeSample { native: 0x0B, want: KeyCode.Digit0 }, CodeSample { native: 0x10, want: KeyCode.KeyQ },
+        CodeSample { native: 0x1C, want: KeyCode.Enter }, CodeSample { native: 0x1D, want: KeyCode.ControlLeft },
+        CodeSample { native: 0x1E, want: KeyCode.KeyA }, CodeSample { native: 0x29, want: KeyCode.Backquote },
+        CodeSample { native: 0x2A, want: KeyCode.ShiftLeft }, CodeSample { native: 0x2B, want: KeyCode.Backslash },
+        CodeSample { native: 0x2C, want: KeyCode.KeyZ }, CodeSample { native: 0x32, want: KeyCode.KeyM },
+        CodeSample { native: 0x35, want: KeyCode.Slash }, CodeSample { native: 0x36, want: KeyCode.ShiftRight },
+        CodeSample { native: 0x37, want: KeyCode.NumpadMultiply }, CodeSample { native: 0x38, want: KeyCode.AltLeft },
+        CodeSample { native: 0x3B, want: KeyCode.F1 }, CodeSample { native: 0x44, want: KeyCode.F10 },
+        CodeSample { native: 0x45, want: KeyCode.NumLock }, CodeSample { native: 0x48, want: KeyCode.Numpad8 },
+        CodeSample { native: 0x4E, want: KeyCode.NumpadAdd }, CodeSample { native: 0x52, want: KeyCode.Numpad0 },
+        CodeSample { native: 0x56, want: KeyCode.IntlBackslash }, CodeSample { native: 0x57, want: KeyCode.F11 },
+        CodeSample { native: 0x58, want: KeyCode.F12 }, CodeSample { native: 0x64, want: KeyCode.F13 },
+        CodeSample { native: 0x6E, want: KeyCode.F23 }, CodeSample { native: 0x76, want: KeyCode.F24 }
+    ]
+    for s in samples { assert!(isCode(windowsScanCodeToKey(s.native, false), s.want)) }
+}
+
+@test fn windowsExtendedScanCodes() {
+    local samples = [
+        CodeSample { native: 0x1C, want: KeyCode.NumpadEnter }, CodeSample { native: 0x1D, want: KeyCode.ControlRight },
+        CodeSample { native: 0x20, want: KeyCode.AudioVolumeMute }, CodeSample { native: 0x22, want: KeyCode.MediaPlayPause },
+        CodeSample { native: 0x2E, want: KeyCode.AudioVolumeUp }, CodeSample { native: 0x35, want: KeyCode.NumpadDivide },
+        CodeSample { native: 0x37, want: KeyCode.PrintScreen }, CodeSample { native: 0x38, want: KeyCode.AltRight },
+        CodeSample { native: 0x47, want: KeyCode.Home }, CodeSample { native: 0x48, want: KeyCode.ArrowUp },
+        CodeSample { native: 0x49, want: KeyCode.PageUp }, CodeSample { native: 0x4B, want: KeyCode.ArrowLeft },
+        CodeSample { native: 0x4F, want: KeyCode.End }, CodeSample { native: 0x51, want: KeyCode.PageDown },
+        CodeSample { native: 0x52, want: KeyCode.Insert }, CodeSample { native: 0x53, want: KeyCode.Delete },
+        CodeSample { native: 0x5B, want: KeyCode.SuperLeft }, CodeSample { native: 0x5C, want: KeyCode.SuperRight },
+        CodeSample { native: 0x6A, want: KeyCode.BrowserBack }
+    ]
+    for s in samples { assert!(isCode(windowsScanCodeToKey(s.native, true), s.want)) }
+}
+
+@test fn windowsUnknownScanCodes() {
+    assert!(isUnidentified(windowsScanCodeToKey(0x00, false), 0))
+    assert!(isUnidentified(windowsScanCodeToKey(0x7F, true), 0x7F))
+}
+
+@test fn windowsVirtualKeys() {
+    local samples = [
+        NameSample { native: 0x0D, want: NamedKey.Enter }, NameSample { native: 0x1B, want: NamedKey.Escape },
+        NameSample { native: 0x2E, want: NamedKey.Delete }, NameSample { native: 0x5B, want: NamedKey.Super },
+        NameSample { native: 0x2D, want: NamedKey.Insert }, NameSample { native: 0x70, want: NamedKey.F1 },
+        NameSample { native: 0x87, want: NamedKey.F24 }, NameSample { native: 0x90, want: NamedKey.NumLock },
+        NameSample { native: 0xA0, want: NamedKey.Shift }, NameSample { native: 0xB3, want: NamedKey.MediaPlayPause }
+    ]
+    for s in samples { assert!(isNamed(windowsVirtualKeyToNamed(s.native), s.want)) }
+    // Letters depend on the layout: the table gives them no name.
+    assert!(windowsVirtualKeyToNamed(0x41).isNone())
+}
+#endif
