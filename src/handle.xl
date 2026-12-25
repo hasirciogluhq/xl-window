@@ -1,0 +1,25 @@
+// Native handles, for a renderer or for platform code of the application. The names follow the raw-window-handle crate.
+
+/// The native window, for a renderer (Metal, Vulkan, OpenGL, wgpu) to draw into.
+export enum RawWindowHandle {
+    /// macOS: the `NSView*` of the client area and its `NSWindow*`.
+    AppKit(*void, *void)
+    /// Windows: the `HWND` and the `HINSTANCE` of the module that created it.
+    Win32(*void, *void)
+    /// X11 through Xlib: the `Window` id and the visual id.
+    Xlib(u64, u64)
+    /// Wayland: the `wl_surface*`.
+    Wayland(*void)
+    Unavailable
+}
+
+/// The native display connection.
+export enum RawDisplayHandle {
+    AppKit
+    Windows
+    /// X11 through Xlib: the `Display*` and the screen number.
+    Xlib(*void, i32)
+    /// Wayland: the `wl_display*`.
+    Wayland(*void)
+    Unavailable
+}

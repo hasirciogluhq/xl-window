@@ -1,0 +1,173 @@
+// Global shortcuts of the Windows backend, RegisterHotKey on the window of the services, and the two translations the
+// menus share with them: the virtual key of a `KeyCode` and the modifiers that are down now.
+
+from "std" import Vec, Option
+from "../error" import OsError, osError, unsupported
+from "../event" import AppEvent, ElementState
+from "../core" import appEvent
+from "../input/keyboard" import KeyCode, MOD_SHIFT, MOD_CONTROL, MOD_ALT, MOD_SUPER
+from "../input/accelerator" import Accelerator
+from "../platform/windows/messages" import messageWindow, setHotkeyHandler, atRelease
+import * from "../platform/windows/win32"
+
+@library("user32") declare fn RegisterHotKey(hwnd: *void, id: i32, mods: u32, vk: u32) -> i32
+@library("user32") declare fn UnregisterHotKey(hwnd: *void, id: i32) -> i32
+
+// The modifiers of RegisterHotKey (winuser.h: MOD_ALT, MOD_CONTROL, MOD_SHIFT, MOD_WIN).
+const HOTKEY_ALT: u32 = 0x1
+const HOTKEY_CONTROL: u32 = 0x2
+const HOTKEY_SHIFT: u32 = 0x4
+const HOTKEY_WIN: u32 = 0x8
+/// MOD_NOREPEAT: a key held down sends the hotkey once.
+const HOTKEY_NOREPEAT: u32 = 0x4000
+const ERROR_HOTKEY_ALREADY_REGISTERED = 1409
+/// The hotkey ids of an application run from 0 to 0xBFFF; those above belong to DLLs.
+const HOTKEY_LAST: u32 = 0xBFFF
+
+/// A registered shortcut: the application's id, and the id RegisterHotKey got.
+struct Hotkey { appId: u32, id: u32 }
+
+/// The registered shortcuts; nil until the first one and after the services are released.
+global gHotkeys: *Vec<Hotkey> = nil
+global gNextId: u32 = 1
+
+/// Registers `keys` under the application's `id`, which must not be registered (the index removes an earlier one).
+export fn registerKey(id: u32, keys: Accelerator) -> Option<OsError> {
+    local vk = vkOfKey(keys.key)
+    if vk == 0 { return Option.Some(unsupported("this key cannot be a global shortcut")) }
+    local window = messageWindow()
+    if window == nil { return Option.Some(osError("the window of the services cannot be made")) }
+    if gHotkeys == nil {
+        gHotkeys = new Vec<Hotkey>()
+        setHotkeyHandler(pressed)
+        atRelease(releaseAll)
+    }
+    local hotkey = newId()
+    if hotkey == 0 { return Option.Some(osError("too many global shortcuts")) }
+    if RegisterHotKey(window, hotkey as i32, hotkeyModifiers(keys.modifiers) | HOTKEY_NOREPEAT, vk) == 0 {
+        local code = GetLastError()
+        return Option.Some(OsError {
+            code: code as i64,
+            message: code == ERROR_HOTKEY_ALREADY_REGISTERED ? "another program already uses this shortcut"
+                : "RegisterHotKey failed"
+        })
+    }
+    gHotkeys.push(Hotkey { appId: id, id: hotkey })
+    return Option.None
+}
+
+/// Removes the shortcut `id`. False when it is not registered.
+export fn unregister(id: u32) -> bool {
+    if gHotkeys == nil { return false }
+    for h, i in *gHotkeys {
+        if h.appId == id {
+            UnregisterHotKey(messageWindow(), h.id as i32)
+            gHotkeys.remove(i)
+            return true
+        }
+    }
+    return false
+}
+
+fn releaseAll() {
+    for h in *gHotkeys { UnregisterHotKey(messageWindow(), h.id as i32) }
+    delete gHotkeys
+    gHotkeys = nil
+}
+
+/// A hotkey id no registered shortcut has, 0 when all are taken.
+fn newId() -> u32 {
+    for i in 0..HOTKEY_LAST {
+        local id = gNextId
+        gNextId = gNextId == HOTKEY_LAST ? 1 : gNextId + 1
+        if hotkeyOf(id) == nil { return id }
+    }
+    return 0
+}
+
+fn hotkeyOf(id: u32) -> *Hotkey {
+    if gHotkeys == nil { return nil }
+    for h in *gHotkeys {
+        if h.id == id { return h }
+    }
+    return nil
+}
+
+/// WM_HOTKEY. Windows tells only the press.
+fn pressed(id: u32) {
+    local h = hotkeyOf(id)
+    if h != nil { appEvent(AppEvent.Shortcut(h.appId, ElementState.Pressed)) }
+}
+
+fn hotkeyModifiers(bits: u32) -> u32 {
+    local mods: u32 = 0
+    if (bits & MOD_ALT) != 0 { mods |= HOTKEY_ALT }
+    if (bits & MOD_CONTROL) != 0 { mods |= HOTKEY_CONTROL }
+    if (bits & MOD_SHIFT) != 0 { mods |= HOTKEY_SHIFT }
+    if (bits & MOD_SUPER) != 0 { mods |= HOTKEY_WIN }
+    return mods
+}
+
+/// The `MOD_*` bits of the modifier keys that are down in the message handled now.
+export fn modifiersNow() -> u32 {
+    local mods: u32 = 0
+    if isDown(VK_SHIFT) { mods |= MOD_SHIFT }
+    if isDown(VK_CONTROL) { mods |= MOD_CONTROL }
+    if isDown(VK_MENU) { mods |= MOD_ALT }
+    if isDown(VK_LWIN) || isDown(VK_RWIN) { mods |= MOD_SUPER }
+    return mods
+}
+
+/// GetKeyState has the state in the sign bit.
+fn isDown(vk: i32) -> bool { return GetKeyState(vk) < 0 }
+
+/// The virtual key of a key between `first` and `last`, whose virtual keys count up from `vk` in the order of KeyCode;
+/// 0 for a key outside.
+fn vkInRange(key: KeyCode, first: KeyCode, last: KeyCode, vk: u32) -> u32 {
+    if key as i32 < first as i32 || key as i32 > last as i32 { return 0 }
+    return vk + (key as i32 - first as i32) as u32
+}
+
+/// Keys outside the ranges of `vkOfKey`, each at the index of its virtual key in `OTHER_VKS`.
+const OTHER_COUNT = 59
+const OTHER_KEYS: [KeyCode; OTHER_COUNT] = [
+    KeyCode.Backspace, KeyCode.Tab, KeyCode.Enter, KeyCode.NumpadEnter, KeyCode.Pause, KeyCode.CapsLock,
+    KeyCode.KanaMode, KeyCode.Escape, KeyCode.Convert, KeyCode.NonConvert, KeyCode.Space, KeyCode.PageUp,
+    KeyCode.PageDown, KeyCode.End, KeyCode.Home, KeyCode.ArrowLeft, KeyCode.ArrowUp, KeyCode.ArrowRight,
+    KeyCode.ArrowDown, KeyCode.PrintScreen, KeyCode.Insert, KeyCode.Delete, KeyCode.Help, KeyCode.ContextMenu,
+    KeyCode.Sleep, KeyCode.NumpadMultiply, KeyCode.NumpadAdd, KeyCode.NumpadComma, KeyCode.NumpadSubtract,
+    KeyCode.NumpadDecimal, KeyCode.NumpadDivide, KeyCode.NumLock, KeyCode.ScrollLock, KeyCode.BrowserBack,
+    KeyCode.BrowserForward, KeyCode.BrowserRefresh, KeyCode.BrowserStop, KeyCode.BrowserSearch,
+    KeyCode.BrowserFavorites, KeyCode.BrowserHome, KeyCode.AudioVolumeMute, KeyCode.AudioVolumeDown,
+    KeyCode.AudioVolumeUp, KeyCode.MediaTrackNext, KeyCode.MediaTrackPrevious, KeyCode.MediaStop,
+    KeyCode.MediaPlayPause, KeyCode.LaunchMail, KeyCode.Semicolon, KeyCode.Equal, KeyCode.Comma, KeyCode.Minus,
+    KeyCode.Period, KeyCode.Slash, KeyCode.Backquote, KeyCode.BracketLeft, KeyCode.Backslash, KeyCode.BracketRight,
+    KeyCode.Quote
+]
+const OTHER_VKS: [u8; OTHER_COUNT] = [
+    0x08, 0x09, 0x0D, 0x0D, 0x13, 0x14,
+    0x15, 0x1B, 0x1C, 0x1D, 0x20, 0x21,
+    0x22, 0x23, 0x24, 0x25, 0x26, 0x27,
+    0x28, 0x2C, 0x2D, 0x2E, 0x2F, 0x5D,
+    0x5F, 0x6A, 0x6B, 0x6C, 0x6D,
+    0x6E, 0x6F, 0x90, 0x91, 0xA6,
+    0xA7, 0xA8, 0xA9, 0xAA,
+    0xAB, 0xAC, 0xAD, 0xAE,
+    0xAF, 0xB0, 0xB1, 0xB2,
+    0xB3, 0xB4, 0xBA, 0xBB, 0xBC, 0xBD,
+    0xBE, 0xBF, 0xC0, 0xDB, 0xDC, 0xDD,
+    0xDE
+]
+
+/// The virtual key (VK_* of winuser.h) of a key, 0 when it has none. A virtual key belongs to the layout of the user,
+/// so a letter is the key that types it; the punctuation keys are those of the US layout.
+export fn vkOfKey(key: KeyCode) -> u32 {
+    // A key is in one range at most, so the others add 0.
+    local vk = vkInRange(key, KeyCode.KeyA, KeyCode.KeyZ, 0x41) + vkInRange(key, KeyCode.Digit0, KeyCode.Digit9, 0x30) +
+        vkInRange(key, KeyCode.Numpad0, KeyCode.Numpad9, 0x60) + vkInRange(key, KeyCode.F1, KeyCode.F24, 0x70)
+    if vk != 0 { return vk }
+    for i in 0..OTHER_COUNT {
+        if OTHER_KEYS[i] == key { return OTHER_VKS[i] as u32 }
+    }
+    return 0
+}

@@ -1,0 +1,169 @@
+// Window properties and the window manager: reading properties, the EWMH requests that go to the root window as client
+// messages, and the window states of `_NET_WM_STATE`.
+
+from "std" import Vec, format
+from "std/str" import fromParts
+from "xlib" import XGetWindowProperty, XChangeProperty, XFree, XSendEvent, XFlush, XInternAtom, XGetSelectionOwner,
+    XRaiseWindow, XSetInputFocus, XDeleteProperty, clientMessage, evI64, MASK_ROOT_REQUESTS, XA_ATOM, XA_CARDINAL,
+    XA_WINDOW, X_PROP_MODE_REPLACE, X_REVERT_TO_PARENT, X_CURRENT_TIME, NET_STATE_ADD, NET_STATE_REMOVE
+from "state" import XWin, Atom, xs, atomOf
+
+/// The most atoms of a `_NET_WM_STATE` list that are read; EWMH defines 13 states.
+const MAX_STATES = 32
+
+/// The units of 4 bytes one read of a long property takes.
+const PROPERTY_UNITS = 65536
+
+/// The source indication of EWMH requests: a normal application.
+const SOURCE_APPLICATION = 1
+
+// ---- properties ------------------------------------------------------------------------------
+
+/// Reads up to `max` 32-bit values of the property `atom` of `win` into `out`; returns how many were read, 0 when the
+/// property is absent or has another type or format.
+export fn propLongs(win: u64, atom: u64, reqType: u64, out: *i64, max: usize) -> usize {
+    local actualType: u64 = 0
+    local actualFormat: i32 = 0
+    local nItems: u64 = 0
+    local after: u64 = 0
+    local data: *u8 = nil
+    local status = XGetWindowProperty(xs().display, win, atom, 0, max as i64, 0, reqType, &actualType, &actualFormat,
+        &nItems, &after, &data)
+    if status != 0 || data == nil { return 0 }
+    // Xlib gives a 32-bit item as a C long, 8 bytes on LP64.
+    local n: usize = actualFormat == 32 ? nItems as usize : 0
+    for i in 0..n { out[i] = evI64(data, i * 8) }
+    XFree(data as *void)
+    return n
+}
+
+/// Appends the bytes of the property `atom` of `win` to `out` and deletes the property. Returns its type: 0 when it is
+/// absent, or when `out` would pass `limit` bytes. Only the bytes of a property of format 8 are appended.
+export fn takeBytes(win: u64, atom: u64, out: *Vec<u8>, limit: usize) -> u64 {
+    local d = xs().display
+    local kind: u64 = 0
+    local offset: i64 = 0
+    local after: u64 = 1
+    while after != 0 {
+        local format: i32 = 0
+        local n: u64 = 0
+        local data: *u8 = nil
+        // Any type is taken: 0 is AnyPropertyType.
+        local status = XGetWindowProperty(d, win, atom, offset, PROPERTY_UNITS, 0, 0, &kind, &format, &n, &after, &data)
+        if status != 0 || data == nil { return 0 }
+        if format == 8 && out.length() + (n as usize) <= limit {
+            for b in fromParts(data, n as usize) { out.push(b) }
+        } else if format == 8 {
+            kind = 0
+        } else {
+            after = 0
+        }
+        XFree(data as *void)
+        if kind == 0 { break }
+        offset += PROPERTY_UNITS
+    }
+    XDeleteProperty(d, win, atom)
+    return kind
+}
+
+/// Writes `n` 32-bit values, each in an i64 as Xlib takes them.
+export fn putLongs(win: u64, atom: u64, typ: u64, values: *i64, n: usize) {
+    XChangeProperty(xs().display, win, atom, typ, 32, X_PROP_MODE_REPLACE, values as *void, n as i32)
+}
+
+// ---- requests ----------------------------------------------------------------------------------
+
+/// True when a window manager that follows EWMH runs. The window its property names must name itself, because the
+/// property outlives a window manager that crashed.
+export fn wmPresent() -> bool {
+    local check: [i64; 1] = [0]
+    local again: [i64; 1] = [0]
+    local atom = atomOf(Atom.NetSupportingWmCheck)
+    return propLongs(xs().root, atom, XA_WINDOW, &check[0], 1) == 1
+        && propLongs(check[0] as u64, atom, XA_WINDOW, &again[0], 1) == 1 && check[0] == again[0]
+}
+
+/// True when a compositor runs: it owns the selection `_NET_WM_CM_S<screen>`.
+export fn compositorPresent() -> bool {
+    local s = xs()
+    local name = format("_NET_WM_CM_S{}", s.screen)
+    return XGetSelectionOwner(s.display, XInternAtom(s.display, name.cstr(), 0)) != 0
+}
+
+/// Sends a client message to the root window, where the window manager receives the EWMH requests.
+export fn sendRootMessage(win: u64, msgType: u64, longs: [i64; 5]) {
+    local s = xs()
+    local ev = clientMessage(win, msgType, longs)
+    XSendEvent(s.display, s.root, 0, MASK_ROOT_REQUESTS, ev.ptr())
+    XFlush(s.display)
+}
+
+/// Raises `x` and gives it the focus: through the window manager when there is one, else directly.
+export fn activate(x: *XWin) {
+    local s = xs()
+    // The window may have been opened with the wish not to be focused.
+    XDeleteProperty(s.display, x.win, atomOf(Atom.NetWmUserTime))
+    XRaiseWindow(s.display, x.win)
+    if wmPresent() {
+        sendRootMessage(x.win, atomOf(Atom.NetActiveWindow), [SOURCE_APPLICATION, s.inputTime as i64, 0, 0, 0])
+    } else {
+        XSetInputFocus(s.display, x.win, X_REVERT_TO_PARENT, X_CURRENT_TIME)
+    }
+    XFlush(s.display)
+}
+
+// ---- window states -------------------------------------------------------------------------------
+
+/// True when the `_NET_WM_STATE` list of `win` holds `state`.
+export fn hasNetState(win: u64, state: Atom) -> bool {
+    local list: [i64; MAX_STATES] = [0; MAX_STATES]
+    local n = propLongs(win, atomOf(Atom.NetWmState), XA_ATOM, &list[0], MAX_STATES)
+    for i in 0..n {
+        if list[i] as u64 == atomOf(state) { return true }
+    }
+    return false
+}
+
+/// Turns a `_NET_WM_STATE` of `x` on or off.
+export fn setNetState(x: *XWin, state: Atom, on: bool) { changeStates(x, atomOf(state) as i64, 0, on) }
+
+/// Turns two states of `x` on or off in one step (maximized is one state for each direction).
+export fn setNetStatePair(x: *XWin, first: Atom, second: Atom, on: bool) {
+    changeStates(x, atomOf(first) as i64, atomOf(second) as i64, on)
+}
+
+/// `second` is 0 for a single state. The window manager does the change for a window it manages; for a hidden one the
+/// property is written, which the window manager reads when the window is shown.
+fn changeStates(x: *XWin, first: i64, second: i64, on: bool) {
+    if x.wantVisible {
+        sendRootMessage(x.win, atomOf(Atom.NetWmState),
+            [on ? NET_STATE_ADD : NET_STATE_REMOVE, first, second, SOURCE_APPLICATION, 0])
+        return
+    }
+    // Room for the two states that may be added.
+    local list: [i64; MAX_STATES + 2] = [0; MAX_STATES + 2]
+    local n = propLongs(x.win, atomOf(Atom.NetWmState), XA_ATOM, &list[0], MAX_STATES)
+    local kept: usize = 0
+    for i in 0..n {
+        if list[i] != first && list[i] != second {
+            list[kept] = list[i]
+            kept += 1
+        }
+    }
+    if on {
+        list[kept] = first
+        kept += 1
+        if second != 0 {
+            list[kept] = second
+            kept += 1
+        }
+    }
+    putLongs(x.win, atomOf(Atom.NetWmState), XA_ATOM, &list[0], kept)
+}
+
+/// The desktop the user sees (`_NET_CURRENT_DESKTOP`), 0 when the window manager does not say.
+export fn currentDesktop() -> i64 {
+    local value: [i64; 1] = [0]
+    propLongs(xs().root, atomOf(Atom.NetCurrentDesktop), XA_CARDINAL, &value[0], 1)
+    return value[0]
+}

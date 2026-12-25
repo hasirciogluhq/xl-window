@@ -1,0 +1,33 @@
+// The monitors of the desktop.
+
+from "std" import Vec, Option
+from "../dpi" import PhysicalPosition, PhysicalSize
+#if os == "macos"
+import "macos" as backend
+#elif os == "windows"
+import "windows" as backend
+#elif os == "linux"
+import "linux" as backend
+#endif
+
+/// A monitor as the platform reports it.
+export struct MonitorInfo {
+    /// The top-left corner on the desktop, physical pixels.
+    position: PhysicalPosition
+    size: PhysicalSize
+    /// The part that no menu bar, Dock or task bar covers.
+    workPosition: PhysicalPosition
+    workSize: PhysicalSize
+    scaleFactor: f64
+    /// The refresh rate in millihertz, 0 when unknown.
+    refreshRateMillihertz: u32
+    primary: bool
+    /// A platform id (CGDirectDisplayID, HMONITOR, RandR output); 0 when unknown.
+    native: u64
+}
+
+/// Every monitor, the primary one first where the platform orders them. Call it after `EventLoop()`.
+export fn availableMonitors() -> Vec<MonitorInfo> { return backend.all() }
+
+/// `None` when there is no monitor.
+export fn primaryMonitor() -> Option<MonitorInfo> { return backend.primary() }

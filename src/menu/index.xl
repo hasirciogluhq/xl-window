@@ -1,0 +1,97 @@
+// Menus: the menu bar, context menus, and the menus of the tray icon and the Dock.
+//
+// A `Menu` is plain data. Showing or installing one copies it into native items, so the `Menu` may be dropped afterwards. A
+// chosen item arrives as `AppEvent.MenuItem(id)`; later changes to installed items go by the same id.
+//
+//     local file = Menu("File")
+//     file.add(1, "Open…", "CmdOrCtrl+O")
+//     file.separator()
+//     file.standard(StandardAction.CloseWindow)
+//     local bar = Menu("")
+//     bar.submenu(file)
+//     setAppMenu(&bar)
+
+from "std" import Vec, String, Option, Box, boxOf
+from "../dpi" import Position
+from "../handle" import RawWindowHandle
+from "../input/accelerator" import Accelerator, parseAccelerator
+#if os == "macos"
+import "macos" as backend
+#elif os == "windows"
+import "windows" as backend
+#elif os == "linux"
+import "linux" as backend
+#endif
+
+/// Items the platform carries out itself: they send no event. A platform without the action leaves the item out.
+export enum StandardAction: i32 {
+    About, Services, Hide, HideOthers, ShowAll, Quit,
+    CloseWindow, Minimize, Zoom, ToggleFullscreen, BringAllToFront,
+    Undo, Redo, Cut, Copy, Paste, SelectAll
+}
+
+/// An item that sends `AppEvent.MenuItem`.
+export struct MenuCommand {
+    id: u32
+    title: String
+    shortcut: Option<Accelerator>
+    enabled: bool
+    checked: bool
+}
+
+/// One line of a menu.
+export enum MenuEntry {
+    Command(MenuCommand)
+    Standard(StandardAction)
+    Submenu(Box<Menu>)
+    Separator
+}
+
+/// A menu, built from the top down.
+export class Menu {
+    title: String
+    entries: Vec<MenuEntry>
+
+    /// `title` is shown where the menu is a submenu; "" for a menu bar or a context menu.
+    fn init(self, title: str) {
+        self.title = String(title)
+        self.entries = Vec<MenuEntry>()
+    }
+
+    /// Adds a command. `shortcut` is read by `parseAccelerator`, "" for none; a text it refuses gives no shortcut. Ids are the
+    /// application's own; 0 is not allowed.
+    fn add(self, id: u32, title: str, shortcut: str) { self.command(id, title, parseAccelerator(shortcut), true, false) }
+
+    /// Adds a command with its whole state.
+    fn command(self, id: u32, title: str, shortcut: Option<Accelerator>, enabled: bool, checked: bool) {
+        self.entries.push(MenuEntry.Command(MenuCommand {
+            id: id, title: String(title), shortcut: shortcut, enabled: enabled, checked: checked
+        }))
+    }
+
+    fn standard(self, action: StandardAction) { self.entries.push(MenuEntry.Standard(action)) }
+
+    fn separator(self) { self.entries.push(MenuEntry.Separator) }
+
+    /// Adds `menu`, which this menu then owns, under its own title.
+    fn submenu(self, menu: Menu) { self.entries.push(MenuEntry.Submenu(boxOf(menu))) }
+}
+
+/// Replaces the menu bar of the application (macOS). Each entry of `menu` is a submenu; the first is the application menu.
+/// False where menu bars belong to windows: use `setWindowMenu` there.
+export fn setAppMenu(menu: *Menu) -> bool { return backend.setAppMenu(menu) }
+
+/// Puts a menu bar into a window (Windows); `nil` removes it. The client area gets smaller by its height.
+export fn setWindowMenu(window: RawWindowHandle, menu: *Menu) -> bool { return backend.setWindowMenu(window, menu) }
+
+/// Shows a context menu at a position in the client area and returns when it is closed.
+export fn showContextMenu(window: RawWindowHandle, menu: *Menu, position: Position) -> bool {
+    return backend.showContextMenu(window, menu, position)
+}
+
+/// Changes every installed item with this id. False when there is none.
+export fn setMenuItemEnabled(id: u32, enabled: bool) -> bool { return backend.setItemEnabled(id, enabled) }
+
+export fn setMenuItemChecked(id: u32, checked: bool) -> bool { return backend.setItemChecked(id, checked) }
+
+export fn setMenuItemTitle(id: u32, title: str) -> bool { return backend.setItemTitle(id, title) }

@@ -1,0 +1,300 @@
+// X11 cursor: the shapes of the cursor font (which follow the cursor theme of the user), an image through libXcursor,
+// the invisible cursor, the position, the pointer grab, and the raw motion of the pointer through XInput2.
+//
+// A locked cursor is a confined grab whose pointer is put back after each motion; the motion itself comes from XInput2.
+
+from "../core" import deviceEvent
+from "../dpi" import Position, positionToPhysical
+from "../event" import DeviceEvent
+from "../image" import Image
+from "../platform/linux/dl" import openLibrary, symbolOf
+from "../platform/linux/state" import X11State, XWin, xs, clearXError, hadXError
+from "../platform/linux/xlib" import XDefineCursor, XCreateFontCursor, XFreeCursor, XCreateBitmapFromData,
+    XCreatePixmapCursor, XFreePixmap, XWarpPointer, XGrabPointer, XUngrabPointer, XQueryPointer, XQueryExtension,
+    XFlush, XGetEventData, XFreeEventData, evI32, evU64, evPutI32, X_GRAB_MODE_ASYNC, X_GRAB_SUCCESS, X_CURRENT_TIME,
+    MASK_POINTER_MOTION, MASK_BUTTON_PRESS, MASK_BUTTON_RELEASE
+from "../window/linux_hints" import premultipliedPixel
+from "index" import CursorIcon, CursorGrabMode
+
+/// The fields of XcursorImage (LP64): seven 32-bit values, with the hot spot at 16 and 20, then the pixels at 32.
+const XCURSOR_XHOT = 16
+const XCURSOR_YHOT = 20
+const XCURSOR_PIXELS = 32
+
+/// The pointer events of a grab.
+const GRAB_MASK = MASK_POINTER_MOTION | MASK_BUTTON_PRESS | MASK_BUTTON_RELEASE
+
+/// XInput2 (XI2.h): raw motion of the master devices.
+const XI_ALL_MASTER_DEVICES = 1
+const XI_RAW_MOTION = 17
+
+/// XIEventMask (LP64: 16 bytes).
+@repr(c) struct XIEventMask {
+    deviceId: i32
+    maskLen: i32
+    mask: *u8
+}
+
+/// The offsets in XGenericEventCookie and in XIRawEvent, whose valuators are the length of a bit mask, the mask, and
+/// one double per bit that is set.
+const COOKIE_EXTENSION = 32
+const COOKIE_TYPE = 36
+const COOKIE_DATA = 48
+const RAW_MASK_LEN = 64
+const RAW_MASK = 72
+const RAW_VALUES = 88
+
+// ---- shapes ---------------------------------------------------------------------------------------
+
+/// The glyph of the cursor font (cursorfont.h) for an icon.
+export fn cursorGlyph(icon: CursorIcon) -> u32 {
+    switch icon {
+        case CursorIcon.Default, CursorIcon.ZoomIn, CursorIcon.ZoomOut { return 68 }
+        case CursorIcon.ContextMenu { return 94 }
+        case CursorIcon.Help { return 92 }
+        case CursorIcon.Pointer, CursorIcon.Alias, CursorIcon.Copy { return 60 }
+        case CursorIcon.Progress, CursorIcon.Wait { return 150 }
+        case CursorIcon.Cell { return 90 }
+        case CursorIcon.Crosshair { return 34 }
+        case CursorIcon.Text, CursorIcon.VerticalText { return 152 }
+        case CursorIcon.Move, CursorIcon.AllScroll { return 52 }
+        case CursorIcon.NoDrop, CursorIcon.NotAllowed { return 24 }
+        case CursorIcon.Grab, CursorIcon.Grabbing { return 58 }
+        case CursorIcon.EResize { return 96 }
+        case CursorIcon.NResize { return 138 }
+        case CursorIcon.NeResize, CursorIcon.NeswResize { return 136 }
+        case CursorIcon.NwResize, CursorIcon.NwseResize { return 134 }
+        case CursorIcon.SResize { return 16 }
+        case CursorIcon.SeResize { return 14 }
+        case CursorIcon.SwResize { return 12 }
+        case CursorIcon.WResize { return 70 }
+        case CursorIcon.EwResize, CursorIcon.ColResize { return 108 }
+        case CursorIcon.NsResize, CursorIcon.RowResize { return 116 }
+    }
+}
+
+/// A cursor that draws nothing: a 1 x 1 pixmap of zero bits, which is also its mask.
+fn invisibleCursor(x: *XWin) -> u64 {
+    local d = xs().display
+    local bits: u8 = 0
+    // XColor is 16 bytes; black.
+    local color: [u64; 2] = [0; 2]
+    local pix = XCreateBitmapFromData(d, x.win, &bits, 1, 1)
+    local c = XCreatePixmapCursor(d, pix, pix, &color[0] as *void, &color[0] as *void, 0, 0)
+    XFreePixmap(d, pix)
+    return c
+}
+
+/// Puts the cursor on the window that its settings ask for.
+export fn applyCursor(x: *XWin) {
+    local d = xs().display
+    local cursor = x.imageCursor
+    if !x.cursorVisible {
+        if x.invisCursor == 0 { x.invisCursor = invisibleCursor(x) }
+        cursor = x.invisCursor
+    } else if cursor == 0 {
+        if x.iconCursor == 0 { x.iconCursor = XCreateFontCursor(d, cursorGlyph(x.cursorIcon)) }
+        cursor = x.iconCursor
+    }
+    XDefineCursor(d, x.win, cursor)
+    XFlush(d)
+}
+
+fn freeCursor(cursor: u64) {
+    if cursor != 0 { XFreeCursor(xs().display, cursor) }
+}
+
+/// Frees the cursors of a window that is being destroyed.
+export fn freeCursors(x: *XWin) {
+    freeCursor(x.iconCursor)
+    freeCursor(x.imageCursor)
+    freeCursor(x.invisCursor)
+    x.iconCursor = 0
+    x.imageCursor = 0
+    x.invisCursor = 0
+}
+
+/// Shows the shape of `icon`; it ends an image cursor.
+export fn setIcon(native: *void, icon: CursorIcon) {
+    local x = native as *XWin
+    // The server keeps a cursor that a window still shows, so both can go before the new one is set.
+    freeCursor(x.imageCursor)
+    freeCursor(x.iconCursor)
+    x.imageCursor = 0
+    x.iconCursor = 0
+    x.cursorIcon = icon
+    applyCursor(x)
+}
+
+/// Uses `image` as the cursor. False when libXcursor is not installed or the server refuses the size.
+export fn setImage(native: *void, image: *Image, hotX: u32, hotY: u32) -> bool {
+    local x = native as *XWin
+    local s = xs()
+    local lib = openLibrary("libXcursor.so.1")
+    local create = symbolOf(lib, "XcursorImageCreate")
+    local load = symbolOf(lib, "XcursorImageLoadCursor")
+    local destroy = symbolOf(lib, "XcursorImageDestroy")
+    if create == nil || load == nil || destroy == nil { return false }
+    local native32 = (create as fn(c)(i32, i32) -> *void)(image.width as i32, image.height as i32) as *u8
+    if native32 == nil { return false }
+    evPutI32(native32, XCURSOR_XHOT, hotX as i32)
+    evPutI32(native32, XCURSOR_YHOT, hotY as i32)
+    local pixels = evU64(native32, XCURSOR_PIXELS) as *u32
+    local px = image.pixels.asSlice()
+    for i in 0..(image.width as usize) * (image.height as usize) {
+        local p = i * 4
+        pixels[i] = premultipliedPixel(px[p], px[p + 1], px[p + 2], px[p + 3])
+    }
+    clearXError(s)
+    local cursor = (load as fn(c)(*void, *u8) -> u64)(s.display, native32)
+    (destroy as fn(c)(*u8))(native32)
+    if cursor == 0 || hadXError(s) { return false }
+    freeCursor(x.imageCursor)
+    x.imageCursor = cursor
+    applyCursor(x)
+    return true
+}
+
+export fn setVisible(native: *void, visible: bool) {
+    local x = native as *XWin
+    x.cursorVisible = visible
+    applyCursor(x)
+}
+
+export fn setPosition(native: *void, position: Position) -> bool {
+    local x = native as *XWin
+    local s = xs()
+    local p = positionToPhysical(position, s.scale)
+    // A locked cursor stays at its new place.
+    x.lockX = p.x
+    x.lockY = p.y
+    XWarpPointer(s.display, 0, x.win, 0, 0, 0, 0, p.x, p.y)
+    XFlush(s.display)
+    return true
+}
+
+// ---- grab -----------------------------------------------------------------------------------------
+
+/// Holds the cursor in the window, or lets it go. False, and nothing changes, when the window is not on the screen,
+/// another program holds the pointer, or `Locked` has no XInput2 for the motion. The grab is let go while the window
+/// has no focus.
+export fn setGrab(native: *void, mode: CursorGrabMode) -> bool {
+    local x = native as *XWin
+    if mode == CursorGrabMode.None {
+        x.cursorGrab = mode
+        releaseGrab(x)
+        return true
+    }
+    if mode == CursorGrabMode.Locked && xs().xiOpcode == 0 { return false }
+    if !takeGrab(x) { return false }
+    if mode == CursorGrabMode.Locked { rememberPosition(x) }
+    x.cursorGrab = mode
+    followRawMotion(xs())
+    return true
+}
+
+fn takeGrab(x: *XWin) -> bool {
+    local s = xs()
+    clearXError(s)
+    // With owner events the other windows of this program get their pointer events as usual.
+    local status = XGrabPointer(s.display, x.win, 1, GRAB_MASK, X_GRAB_MODE_ASYNC, X_GRAB_MODE_ASYNC, x.win, 0,
+        X_CURRENT_TIME)
+    // Xlib reports success for a request that failed with an error, as one for a window that is gone.
+    if status != X_GRAB_SUCCESS || hadXError(s) { return false }
+    s.grabWin = x.win
+    return true
+}
+
+/// Where a cursor that is locked now stays: where it is, which the grab has moved into the window.
+fn rememberPosition(x: *XWin) {
+    local root: u64 = 0
+    local child: u64 = 0
+    local rootX: i32 = 0
+    local rootY: i32 = 0
+    local state: u32 = 0
+    XQueryPointer(xs().display, x.win, &root, &child, &rootX, &rootY, &x.lockX, &x.lockY, &state)
+}
+
+/// Lets the pointer go when `x` holds it: another window of the program may hold it instead.
+export fn releaseGrab(x: *XWin) {
+    local s = xs()
+    if s.grabWin != x.win { return }
+    s.grabWin = 0
+    XUngrabPointer(s.display, X_CURRENT_TIME)
+    XFlush(s.display)
+    followRawMotion(s)
+}
+
+/// The window lost the focus: the user must be able to use the pointer elsewhere.
+export fn suspendGrab(x: *XWin) { releaseGrab(x) }
+
+/// The window got the focus: it takes the pointer again when the application asked for that.
+export fn resumeGrab(x: *XWin) {
+    if x.cursorGrab == CursorGrabMode.None || xs().grabWin == x.win || !takeGrab(x) { return }
+    if x.cursorGrab == CursorGrabMode.Locked { rememberPosition(x) }
+    followRawMotion(xs())
+}
+
+/// For a locked cursor that is at (`px`, `py`) of the client area: puts it back and gives true.
+export fn holdLocked(x: *XWin, px: i32, py: i32) -> bool {
+    local s = xs()
+    if x.cursorGrab != CursorGrabMode.Locked || s.grabWin != x.win { return false }
+    if px != x.lockX || py != x.lockY {
+        XWarpPointer(s.display, 0, x.win, 0, 0, 0, 0, x.lockX, x.lockY)
+        XFlush(s.display)
+    }
+    return true
+}
+
+// ---- raw motion -------------------------------------------------------------------------------------
+
+/// Looks for XInput2, which has raw events from 2.0 on. Without libXi there is no `MouseMotion` and no locked cursor.
+export fn startRawMotion(s: *X11State) {
+    local queryVersion = symbolOf(openLibrary("libXi.so.6"), "XIQueryVersion")
+    local opcode: i32 = 0
+    local event: i32 = 0
+    local err: i32 = 0
+    if queryVersion == nil || XQueryExtension(s.display, "XInputExtension", &opcode, &event, &err) == 0 { return }
+    // Not a later version: a client that asks for 2.1 gets each raw event twice while it holds the pointer.
+    local major: i32 = 2
+    local minor: i32 = 0
+    if (queryVersion as fn(c)(*void, *i32, *i32) -> i32)(s.display, &major, &minor) == 0 { s.xiOpcode = opcode }
+}
+
+/// Asks for the raw motion while the program has the focus or holds the pointer. Otherwise every motion on the desktop
+/// would wake the loop.
+export fn followRawMotion(s: *X11State) {
+    local wanted = s.xiOpcode != 0 && (s.appActive || s.grabWin != 0)
+    if wanted == s.rawMotion { return }
+    s.rawMotion = wanted
+    local select = symbolOf(openLibrary("libXi.so.6"), "XISelectEvents")
+    if select == nil { return }
+    // One bit for each event type; no bit ends the selection.
+    local bits: [u8; 4] = [0; 4]
+    if wanted { bits[XI_RAW_MOTION / 8] = 1 << (XI_RAW_MOTION % 8) }
+    local mask = XIEventMask { deviceId: XI_ALL_MASTER_DEVICES, maskLen: 4, mask: &bits[0] }
+    (select as fn(c)(*void, u64, *XIEventMask, i32) -> i32)(s.display, s.root, &mask, 1)
+    XFlush(s.display)
+}
+
+/// GenericEvent: the raw motion of XInput2. Its data is fetched apart and must be given back.
+export fn onGenericEvent(ev: *u8) {
+    local s = xs()
+    if s.xiOpcode == 0 || evI32(ev, COOKIE_EXTENSION) != s.xiOpcode { return }
+    if evI32(ev, COOKIE_TYPE) != XI_RAW_MOTION || XGetEventData(s.display, ev) == 0 { return }
+    local (dx, dy) = rawDelta(evU64(ev, COOKIE_DATA) as *u8)
+    XFreeEventData(s.display, ev)
+    if dx != 0.0 || dy != 0.0 { deviceEvent(0, DeviceEvent.MouseMotion(dx, dy)) }
+}
+
+/// The unaccelerated motion in an XIRawEvent: the values of the axes 0 and 1. An axis without its bit did not move.
+fn rawDelta(raw: *u8) -> (f64, f64) {
+    local mask = evU64(raw, RAW_MASK) as *u8
+    local values = evU64(raw, RAW_VALUES) as *f64
+    if evI32(raw, RAW_MASK_LEN) < 1 { return (0.0, 0.0) }
+    local hasX = (mask[0] & 1) != 0
+    local hasY = (mask[0] & 2) != 0
+    local dx = hasX ? values[0] : 0.0
+    local dy = hasY ? values[hasX ? 1 : 0] : 0.0
+    return (dx, dy)
+}

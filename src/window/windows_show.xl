@@ -1,0 +1,84 @@
+// Shown, hidden, minimized and maximized: Windows keeps one show state, and ShowWindow makes a hidden window visible
+// with most of its commands. So the record remembers whether a hidden window is maximized (`pendingMaximized`), a
+// minimized one keeps it in its placement, and a fullscreen one in the placement it returns to.
+
+from "windows_geometry" import Extent, clampExtent
+from "../platform/windows/state" import WinState, scaleOf, dpiOf, zeroRect
+from "../platform/windows/frame" import isFullscreen, hasNormalSize, setClientSize, outerSizeFor, extentOf
+import * from "../platform/windows/win32"
+
+/// Shows a hidden window in the state it has. Windows can only maximize a window and activate it, so a maximized one
+/// becomes active whatever `active` says.
+export fn showWindow(st: *WinState, active: bool) {
+    local maximized = st.pendingMaximized
+    st.pendingMaximized = false
+    local plain = isFullscreen(st) || IsIconic(st.hwnd) != 0
+    if maximized && !plain {
+        ShowWindow(st.hwnd, SW_SHOWMAXIMIZED)
+    } else if IsZoomed(st.hwnd) != 0 && !plain {
+        // It was maximized when it was hidden, and that was undone meanwhile.
+        ShowWindow(st.hwnd, SW_RESTORE)
+    } else {
+        ShowWindow(st.hwnd, active ? SW_SHOW : SW_SHOWNOACTIVATE)
+    }
+}
+
+/// Hides a visible window.
+export fn hideWindow(st: *WinState) {
+    st.pendingMaximized = !isFullscreen(st) && IsIconic(st.hwnd) == 0 && IsZoomed(st.hwnd) != 0
+    ShowWindow(st.hwnd, SW_HIDE)
+}
+
+/// Maximizes or restores the window. A hidden, minimized or fullscreen one takes it when it leaves that state.
+export fn setMaximized(st: *WinState, maximized: bool) {
+    if isFullscreen(st) {
+        st.savedPlacement.showCmd = maximized ? SW_SHOWMAXIMIZED : SW_SHOWNORMAL
+    } else if IsIconic(st.hwnd) != 0 {
+        local p = placementOf(st)
+        p.flags = maximized ? p.flags | WPF_RESTORETOMAXIMIZED : p.flags & ~WPF_RESTORETOMAXIMIZED
+        SetWindowPlacement(st.hwnd, &p)
+    } else if IsWindowVisible(st.hwnd) == 0 {
+        st.pendingMaximized = maximized
+    } else if maximized != (IsZoomed(st.hwnd) != 0) {
+        ShowWindow(st.hwnd, maximized ? SW_SHOWMAXIMIZED : SW_RESTORE)
+    }
+}
+
+/// Whether the window is maximized, or will be when it is shown, restored or leaves fullscreen.
+export fn isMaximized(st: *WinState) -> bool {
+    if isFullscreen(st) { return st.savedPlacement.showCmd == SW_SHOWMAXIMIZED }
+    if IsIconic(st.hwnd) != 0 { return (placementOf(st).flags & WPF_RESTORETOMAXIMIZED) != 0 }
+    if IsWindowVisible(st.hwnd) == 0 { return st.pendingMaximized }
+    return IsZoomed(st.hwnd) != 0
+}
+
+/// Gives the client area the size `client` inside the limits of the window. Not for a fullscreen window.
+export fn resize(st: *WinState, client: Extent) {
+    local scale = scaleOf(st.hwnd)
+    client = clampExtent(client, extentOf(st.minInner, scale), extentOf(st.maxInner, scale))
+    if IsWindowVisible(st.hwnd) != 0 && IsZoomed(st.hwnd) != 0 { ShowWindow(st.hwnd, SW_RESTORE) }
+    if hasNormalSize(st) {
+        setClientSize(st, client, false)
+        return
+    }
+    local p = placementOf(st)
+    local outer = outerSizeFor(st, client, dpiOf(st.hwnd))
+    p.normalPosition.right = p.normalPosition.left + outer.w
+    p.normalPosition.bottom = p.normalPosition.top + outer.h
+    SetWindowPlacement(st.hwnd, &p)
+}
+
+/// The placement of the window, ready to be changed and set again: its command does not show a hidden window.
+fn placementOf(st: *WinState) -> WindowPlacementW {
+    local p = WindowPlacementW {
+        length: 44,
+        flags: 0,
+        showCmd: 0,
+        minPosition: WinPoint { x: 0, y: 0 },
+        maxPosition: WinPoint { x: 0, y: 0 },
+        normalPosition: zeroRect()
+    }
+    GetWindowPlacement(st.hwnd, &p)
+    if IsWindowVisible(st.hwnd) == 0 { p.showCmd = SW_HIDE }
+    return p
+}

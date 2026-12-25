@@ -1,0 +1,286 @@
+// Native dialogs of the Windows backend: MessageBoxW, and the common item dialogs for files and folders
+// (IFileOpenDialog and IFileSaveDialog through COM). They run on the thread of the event loop, and Windows runs its own
+// message loop until the user closes them.
+//
+// A dialog setting that Windows refuses is left at its default; only a dialog that cannot be made or shown is an error.
+
+from "std" import Vec, String, Option, Result, split
+from "../error" import OsError
+from "../platform/windows/com" import Guid, guid, createObject, comSlot, comRelease, CoTaskMemFree, S_OK
+from "../platform/windows/messages" import hwndOf
+from "../platform/windows/wide" import toWide, fromWideZ, fullPath
+import * from "../platform/windows/win32"
+from "index" import MessageDialog, MessageChoice, MessageButtons, MessageLevel, FileDialog, FileFilter
+
+@library("user32") declare fn MessageBoxW(hwnd: *void, text: *u16, caption: *u16, kind: u32) -> i32
+@library("shell32") declare fn SHCreateItemFromParsingName(path: *u16, ctx: *void, iid: *Guid, item: *void) -> i32
+
+// MessageBoxW (winuser.h).
+const MB_OK: u32 = 0x0
+const MB_OKCANCEL: u32 = 0x1
+const MB_YESNOCANCEL: u32 = 0x3
+const MB_YESNO: u32 = 0x4
+const MB_ICONERROR: u32 = 0x10
+const MB_ICONWARNING: u32 = 0x30
+const MB_ICONINFORMATION: u32 = 0x40
+const MB_SETFOREGROUND: u32 = 0x10000
+const IDOK: i32 = 1
+const IDYES: i32 = 6
+const IDNO: i32 = 7
+
+// Slots of IFileDialog, which the open and the save dialog share, and GetResults of IFileOpenDialog (shobjidl_core.h).
+const SLOT_SHOW: usize = 3
+const SLOT_SET_FILE_TYPES: usize = 4
+const SLOT_SET_OPTIONS: usize = 9
+const SLOT_GET_OPTIONS: usize = 10
+const SLOT_SET_FOLDER: usize = 12
+const SLOT_SET_FILE_NAME: usize = 15
+const SLOT_SET_TITLE: usize = 17
+const SLOT_GET_RESULT: usize = 20
+const SLOT_SET_DEFAULT_EXTENSION: usize = 22
+const SLOT_GET_RESULTS: usize = 27
+// Slots of IShellItemArray and IShellItem.
+const SLOT_ARRAY_GET_COUNT: usize = 7
+const SLOT_ARRAY_GET_ITEM_AT: usize = 8
+const SLOT_ITEM_GET_DISPLAY_NAME: usize = 5
+
+// FILEOPENDIALOGOPTIONS and SIGDN.
+const FOS_OVERWRITEPROMPT: u32 = 0x2
+const FOS_NOCHANGEDIR: u32 = 0x8
+const FOS_PICKFOLDERS: u32 = 0x20
+const FOS_FORCEFILESYSTEM: u32 = 0x40
+const FOS_ALLOWMULTISELECT: u32 = 0x200
+const FOS_PATHMUSTEXIST: u32 = 0x800
+const FOS_FILEMUSTEXIST: u32 = 0x1000
+const FOS_NOREADONLYRETURN: u32 = 0x8000
+const SIGDN_FILESYSPATH: u32 = 0x80058000
+/// 0x800704C7, HRESULT_FROM_WIN32(ERROR_CANCELLED): the user closed the dialog.
+const HRESULT_CANCELLED: i32 = -2147023673
+
+/// COMDLG_FILTERSPEC (shtypes.h).
+@repr(c)
+struct ComdlgFilterSpec { pszName: *u16, pszSpec: *u16 }
+
+/// What a file dialog asks for.
+export enum Ask: i32 { File, Files, Folder, SaveAs }
+
+/// Shows a message box. Closing it counts as Cancel, or as Ok when that is the only button. Windows has no way to close
+/// a box with only Yes and No.
+export fn showMessage(dialog: *MessageDialog) -> Result<MessageChoice, OsError> {
+    local text = toWide(dialog.text)
+    local title = toWide(dialog.title)
+    local kind = levelFlag(dialog.level) | buttonsFlag(dialog.buttons) | MB_SETFOREGROUND
+    switch MessageBoxW(hwndOf(dialog.parent), text.get(0), title.get(0), kind) {
+        case 0 { return Result.Err(OsError { code: GetLastError() as i64, message: "MessageBoxW failed" }) }
+        case IDOK { return Result.Ok(MessageChoice.Ok) }
+        case IDYES { return Result.Ok(MessageChoice.Yes) }
+        case IDNO { return Result.Ok(MessageChoice.No) }
+        default { return Result.Ok(MessageChoice.Cancel) }
+    }
+}
+
+fn levelFlag(level: MessageLevel) -> u32 {
+    switch level {
+        case MessageLevel.Info { return MB_ICONINFORMATION }
+        case MessageLevel.Warning { return MB_ICONWARNING }
+        case MessageLevel.Error { return MB_ICONERROR }
+    }
+}
+
+fn buttonsFlag(buttons: MessageButtons) -> u32 {
+    switch buttons {
+        case MessageButtons.Ok { return MB_OK }
+        case MessageButtons.OkCancel { return MB_OKCANCEL }
+        case MessageButtons.YesNo { return MB_YESNO }
+        case MessageButtons.YesNoCancel { return MB_YESNOCANCEL }
+    }
+}
+
+/// The paths of the files to open, one at most unless `multiple`; empty when the user cancelled.
+export fn openFiles(dialog: *FileDialog, multiple: bool) -> Result<Vec<String>, OsError> {
+    return run(dialog, multiple ? Ask.Files : Ask.File)
+}
+
+export fn openFolder(dialog: *FileDialog) -> Result<Option<String>, OsError> { return first(run(dialog, Ask.Folder)) }
+
+/// Windows asks before it returns the path of an existing file.
+export fn saveFile(dialog: *FileDialog) -> Result<Option<String>, OsError> { return first(run(dialog, Ask.SaveAs)) }
+
+fn first(paths: Result<Vec<String>, OsError>) -> Result<Option<String>, OsError> {
+    switch paths {
+        case Result.Ok(list) {
+            if list.isEmpty() { return Result.Ok(Option.None) }
+            return Result.Ok(Option.Some(list.get(0).clone()))
+        }
+        case Result.Err(e) { return Result.Err(e) }
+    }
+}
+
+fn failed(hr: i32, message: str) -> OsError { return OsError { code: hr as i64, message: message } }
+
+/// CLSID_FileSaveDialog and IID_IFileSaveDialog.
+fn newSaveDialog() -> Result<*void, i32> {
+    local clsid = guid(0xC0B4E2F3, 0xBA21, 0x4773, 0x8DBA335EC946EB8B)
+    local iid = guid(0x84BCCD23, 0x5FDE, 0x4CDB, 0xAEA4AF64B83D78AB)
+    return createObject(&clsid, &iid)
+}
+
+/// CLSID_FileOpenDialog and IID_IFileOpenDialog.
+fn newOpenDialog() -> Result<*void, i32> {
+    local clsid = guid(0xDC1C5A9C, 0xE88A, 0x4DDE, 0xA5A160F82A20AEF7)
+    local iid = guid(0xD57C7288, 0xD4AD, 0x4768, 0xBE029D969532D960)
+    return createObject(&clsid, &iid)
+}
+
+/// The new dialog for `ask`, set up and not shown yet. The caller gives it back with `comRelease`. Exported so that a
+/// test can do all of this without a dialog on the screen.
+export fn prepare(dialog: *FileDialog, ask: Ask) -> Result<*void, OsError> {
+    switch ask == Ask.SaveAs ? newSaveDialog() : newOpenDialog() {
+        case Result.Ok(obj) {
+            setOptions(obj, ask)
+            setText(obj, SLOT_SET_TITLE, dialog.title)
+            setText(obj, SLOT_SET_FILE_NAME, dialog.fileName)
+            setFolder(obj, dialog.folder)
+            if ask != Ask.Folder { setFilters(obj, dialog.filters, ask == Ask.SaveAs) }
+            return Result.Ok(obj)
+        }
+        case Result.Err(hr) { return Result.Err(failed(hr, "the file dialog cannot be made")) }
+    }
+}
+
+/// Shows a dialog and returns the chosen paths; empty when the user cancelled.
+fn run(dialog: *FileDialog, ask: Ask) -> Result<Vec<String>, OsError> {
+    local obj = prepare(dialog, ask)?
+    defer comRelease(obj)
+    local show = comSlot(obj, SLOT_SHOW) as fn(c)(*void, *void) -> i32
+    local hr = show(obj, hwndOf(dialog.parent))
+    if hr == HRESULT_CANCELLED { return Result.Ok(Vec<String>()) }
+    if hr != S_OK { return Result.Err(failed(hr, "the file dialog failed")) }
+
+    local paths = Vec<String>()
+    if ask == Ask.Files {
+        hr = appendResults(obj, &paths)
+    } else {
+        hr = appendResult(obj, &paths)
+    }
+    // Without this an unreadable choice would look like a cancelled dialog.
+    if paths.isEmpty() { return Result.Err(failed(hr, "the choice has no path in the file system")) }
+    return Result.Ok(paths)
+}
+
+/// Adds the options of `ask` to the ones the dialog begins with.
+fn setOptions(obj: *void, ask: Ask) {
+    local options: u32 = 0
+    local get = comSlot(obj, SLOT_GET_OPTIONS) as fn(c)(*void, *u32) -> i32
+    if get(obj, &options) != S_OK { options = 0 }
+    options |= FOS_FORCEFILESYSTEM | FOS_NOCHANGEDIR | FOS_PATHMUSTEXIST
+    switch ask {
+        case Ask.File { options |= FOS_FILEMUSTEXIST }
+        case Ask.Files { options |= FOS_FILEMUSTEXIST | FOS_ALLOWMULTISELECT }
+        case Ask.Folder { options |= FOS_PICKFOLDERS }
+        case Ask.SaveAs { options |= FOS_OVERWRITEPROMPT | FOS_NOREADONLYRETURN }
+    }
+    local set = comSlot(obj, SLOT_SET_OPTIONS) as fn(c)(*void, u32) -> i32
+    set(obj, options)
+}
+
+/// Calls a method that takes one string; "" leaves the default.
+fn setText(obj: *void, slot: usize, text: str) {
+    if text.len == 0 { return }
+    local wide = toWide(text)
+    local set = comSlot(obj, slot) as fn(c)(*void, *u16) -> i32
+    set(obj, wide.get(0))
+}
+
+/// Sets the folder the dialog starts in. A folder that does not exist is skipped.
+fn setFolder(obj: *void, path: str) {
+    if path.len == 0 { return }
+    local full = fullPath(path)
+    // IID_IShellItem.
+    local iid = guid(0x43826D1E, 0xE718, 0x42EE, 0xBC55A1E261C37BFE)
+    local item: *void = nil
+    if SHCreateItemFromParsingName(full.get(0), nil, &iid, &item as *void) != S_OK || item == nil { return }
+    defer comRelease(item)
+    local set = comSlot(obj, SLOT_SET_FOLDER) as fn(c)(*void, *void) -> i32
+    set(obj, item)
+}
+
+/// The pattern Windows takes for the extensions "png,jpg": "*.png;*.jpg". Every file when there is none.
+export fn filterPattern(extensions: str) -> String {
+    local pattern = String()
+    for ext in split(extensions, ",") {
+        if ext.length() == 0 { continue }
+        if pattern.length() != 0 { pattern.append(";") }
+        pattern.append("*.")
+        pattern.append(ext.asStr())
+    }
+    if pattern.length() == 0 { pattern.append("*.*") }
+    return pattern
+}
+
+/// Sets the file types. In a save dialog the first extension goes to a name typed without one; when the user picks
+/// another type, the dialog takes the extension of that type.
+fn setFilters(obj: *void, filters: []FileFilter, save: bool) {
+    if filters.len == 0 { return }
+    // The dialog copies the strings, so they live until the call returns.
+    local texts = Vec<Vec<u16>>()
+    for f in filters {
+        texts.push(toWide(f.name))
+        texts.push(toWide(filterPattern(f.extensions).asStr()))
+    }
+    // The buffers of the inner vectors stay where they are now that `texts` does not grow any more.
+    local specs = Vec<ComdlgFilterSpec>()
+    for i in 0..filters.len {
+        specs.push(ComdlgFilterSpec { pszName: texts.get(i * 2).get(0), pszSpec: texts.get(i * 2 + 1).get(0) })
+    }
+    local set = comSlot(obj, SLOT_SET_FILE_TYPES) as fn(c)(*void, u32, *ComdlgFilterSpec) -> i32
+    set(obj, specs.length() as u32, specs.get(0))
+    if !save { return }
+    local extensions = split(filters[0].extensions, ",")
+    if extensions.isEmpty() || extensions.get(0).equals("*") { return }
+    setText(obj, SLOT_SET_DEFAULT_EXTENSION, extensions.get(0).asStr())
+}
+
+/// Appends the path of the single result; the HRESULT says why there is none.
+fn appendResult(obj: *void, paths: *Vec<String>) -> i32 {
+    local item: *void = nil
+    local get = comSlot(obj, SLOT_GET_RESULT) as fn(c)(*void, *void) -> i32
+    local hr = get(obj, &item as *void)
+    if hr != S_OK || item == nil { return hr }
+    defer comRelease(item)
+    return appendPath(item, paths)
+}
+
+/// Appends the paths of the results of an open dialog that allows several; the HRESULT is the last failure.
+fn appendResults(obj: *void, paths: *Vec<String>) -> i32 {
+    local array: *void = nil
+    local get = comSlot(obj, SLOT_GET_RESULTS) as fn(c)(*void, *void) -> i32
+    local hr = get(obj, &array as *void)
+    if hr != S_OK || array == nil { return hr }
+    defer comRelease(array)
+    local count: u32 = 0
+    local getCount = comSlot(array, SLOT_ARRAY_GET_COUNT) as fn(c)(*void, *u32) -> i32
+    hr = getCount(array, &count)
+    if hr != S_OK { return hr }
+    local getAt = comSlot(array, SLOT_ARRAY_GET_ITEM_AT) as fn(c)(*void, u32, *void) -> i32
+    for i in 0..count {
+        local item: *void = nil
+        local got = getAt(array, i, &item as *void)
+        if got == S_OK && item != nil {
+            got = appendPath(item, paths)
+            comRelease(item)
+        }
+        if got != S_OK { hr = got }
+    }
+    return hr
+}
+
+fn appendPath(item: *void, paths: *Vec<String>) -> i32 {
+    local name: *u16 = nil
+    local getName = comSlot(item, SLOT_ITEM_GET_DISPLAY_NAME) as fn(c)(*void, u32, *void) -> i32
+    local hr = getName(item, SIGDN_FILESYSPATH, &name as *void)
+    if hr != S_OK || name == nil { return hr }
+    paths.push(fromWideZ(name))
+    CoTaskMemFree(name as *void)
+    return hr
+}

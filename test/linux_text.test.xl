@@ -1,0 +1,101 @@
+// Unit tests of the text conversions of the X11 backend and of the text/uri-list format. No OS call: they run on every
+// host.
+
+from "std" import assert, Option, String
+from "../src/platform/linux/text" import appendCodePoint, latin1ToUtf8, utf8ToLatin1, keysymCodePoint, isTypedText,
+    parseXftDpi, languageTag, namesDarkTheme
+from "../src/clipboard/linux_codec" import percentDecode, uriToPath, parseUriList
+
+@test fn codePointsOfOneToFourBytes() {
+    local out = String()
+    appendCodePoint(&out, 0x41)
+    appendCodePoint(&out, 0xE9)
+    appendCodePoint(&out, 0x20AC)
+    appendCodePoint(&out, 0x1F600)
+    assert!(out.equals("A\xC3\xA9\xE2\x82\xAC\xF0\x9F\x98\x80"))
+}
+
+@test fn latin1BothWays() {
+    assert!(latin1ToUtf8("").length() == 0)
+    assert!(latin1ToUtf8("a\xE9\xFF").equals("a\xC3\xA9\xC3\xBF"))
+    assert!(utf8ToLatin1("a\xC3\xA9\xC3\xBF").equals("a\xE9\xFF"))
+    // The euro sign and an emoji have no Latin-1 form.
+    assert!(utf8ToLatin1("\xE2\x82\xAC\xF0\x9F\x98\x80z").equals("??z"))
+    // A lead byte at the end of the text.
+    assert!(utf8ToLatin1("\xC3").equals("?"))
+}
+
+@test fn keysymsOfCharacters() {
+    assert!(keysymCodePoint(0x61) == 0x61)
+    assert!(keysymCodePoint(0xE9) == 0xE9)
+    assert!(keysymCodePoint(0x010020AC) == 0x20AC)
+    // Return, and a keysym past the end of Unicode.
+    assert!(keysymCodePoint(0xFF0D) == 0)
+    assert!(keysymCodePoint(0x01110000) == 0)
+}
+
+@test fn controlCharactersAreNotTyped() {
+    assert!(isTypedText("a") && isTypedText("\xC3\xA9") && isTypedText(" "))
+    assert!(!isTypedText("\t") && !isTypedText("\r"))
+    assert!(!isTypedText("") && !isTypedText("\x01") && !isTypedText("\x1B") && !isTypedText("\x7F"))
+}
+
+@test fn dpiOfTheResourceDatabase() {
+    assert!(parseXftDpi("Xft.dpi:\t192\n") == 2.0)
+    assert!(parseXftDpi("Xft.antialias:\t1\nXft.dpi:\t144\nXcursor.size:\t24\n") == 1.5)
+    assert!(parseXftDpi("Xft.dpi: 100.5") > 1.046 && parseXftDpi("Xft.dpi: 100.5") < 1.047)
+    assert!(parseXftDpi("") == 0.0)
+    assert!(parseXftDpi("Xft.dpi:\tabc\n") == 0.0)
+    assert!(parseXftDpi("NotXft.dpi:\t192\n") == 0.0)
+}
+
+@test fn localeNames() {
+    assert!(languageTag("tr_TR.UTF-8").equals("tr-TR"))
+    assert!(languageTag("de").equals("de"))
+    assert!(languageTag("ca_ES@valencia").equals("ca-ES"))
+    assert!(languageTag("C.UTF-8").length() == 0)
+    assert!(languageTag("POSIX").length() == 0)
+    assert!(languageTag("").length() == 0)
+}
+
+@test fn darkThemeNames() {
+    assert!(namesDarkTheme("Adwaita:dark") && namesDarkTheme("Yaru-Dark"))
+    assert!(!namesDarkTheme("Adwaita") && !namesDarkTheme(""))
+}
+
+@test fn percentEscapes() {
+    assert!(percentDecode("").length() == 0)
+    assert!(percentDecode("/a%20b%C3%a9").equals("/a b\xC3\xA9"))
+    // Not an escape: too short, or not hexadecimal.
+    assert!(percentDecode("100%").equals("100%"))
+    assert!(percentDecode("%2").equals("%2"))
+    assert!(percentDecode("%zz").equals("%zz"))
+}
+
+/// True when the URI gives the path `expected`.
+fn givesPath(uri: str, expected: str) -> bool {
+    switch uriToPath(uri) {
+        case Option.Some(path) { return path.equals(expected) }
+        case Option.None { return false }
+    }
+}
+
+@test fn pathsOfUris() {
+    assert!(givesPath("file:///tmp/a%20b", "/tmp/a b"))
+    assert!(givesPath("file://host/tmp/x", "/tmp/x"))
+    assert!(givesPath("file:/tmp/x", "/tmp/x"))
+    assert!(uriToPath("https://example.com/x").isNone())
+    assert!(uriToPath("file://host").isNone())
+    assert!(uriToPath("file:").isNone())
+    assert!(uriToPath("").isNone())
+}
+
+@test fn uriLists() {
+    local paths = parseUriList("# a comment\r\nfile:///one\r\nhttps://example.com\r\nfile:///two%21\r\n")
+    assert!(paths.length() == 2)
+    assert!(paths.get(0).equals("/one") && paths.get(1).equals("/two!"))
+    assert!(parseUriList("").isEmpty())
+    // Without a line end, with a bare LF, and with a zero byte at the end.
+    assert!(parseUriList("file:///a\nfile:///b").length() == 2)
+    assert!(parseUriList("file:///a\0").get(0).equals("/a"))
+}

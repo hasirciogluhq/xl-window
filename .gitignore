@@ -1,2 +1,4 @@
 # the package cache of xl
 .xlang/
+.xlc-cache/
+.DS_Store

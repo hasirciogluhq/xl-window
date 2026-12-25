@@ -1,0 +1,18 @@
+// Run-time loading of the optional X libraries (XRandR, XShape, Xcursor, XInput2, XScreenSaver). libX11 is the only
+// library the backend links; a feature whose library is missing gives `nil` here and the caller answers false or None.
+//
+// A library is never unloaded: Xlib keeps the close hooks of its extension until the display is closed.
+
+/// In the C library itself in glibc 2.34 and later and in musl.
+@library("c") declare fn dlopen(name: *u8, flags: i32) -> *void
+@library("c") declare fn dlsym(handle: *void, name: *u8) -> *void
+
+/// RTLD_NOW; RTLD_LOCAL is 0.
+const RTLD_NOW = 2
+
+/// Loads the shared library `soname` (for example "libXrandr.so.2"); nil when it is not installed.
+export fn openLibrary(soname: *u8) -> *void { return dlopen(soname, RTLD_NOW) }
+
+/// The address of the symbol `name` in `lib`; nil when `lib` is nil or does not have it. The caller casts it to a
+/// function type with the C convention, `fn(c)(...)`.
+export fn symbolOf(lib: *void, name: *u8) -> *void { return lib == nil ? nil : dlsym(lib, name) }

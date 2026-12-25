@@ -1,0 +1,38 @@
+// Colors and pixel images: window icons, tray icons, the Dock icon, custom cursors, the clipboard.
+
+from "std" import Vec, Result
+from "error" import OsError, osError
+
+/// A color with straight (not premultiplied) alpha.
+export struct Color { r: u8, g: u8, b: u8, a: u8 }
+
+/// An opaque color.
+export fn rgb(r: u8, g: u8, b: u8) -> Color { return Color { r: r, g: g, b: b, a: 255 } }
+
+export fn rgba(r: u8, g: u8, b: u8, a: u8) -> Color { return Color { r: r, g: g, b: b, a: a } }
+
+/// The largest width and height of an `Image`: the byte count of any image then fits an i32.
+export const MAX_IMAGE_SIDE = 16384
+
+/// An image in memory: 8-bit RGBA with straight alpha, rows from the top, no padding. Build it with `imageFromRgba`, which
+/// checks the size, so `pixels` always holds `width * height * 4` bytes.
+export struct Image {
+    width: u32
+    height: u32
+    pixels: Vec<u8>
+}
+
+/// Copies `pixels`, a view of raw bytes. Fails when a side is 0 or above `MAX_IMAGE_SIDE`, or when the byte count is not
+/// `width * height * 4`.
+export fn imageFromRgba(width: u32, height: u32, pixels: str) -> Result<Image, OsError> {
+    if width == 0 || height == 0 || width > MAX_IMAGE_SIDE || height > MAX_IMAGE_SIDE {
+        return Result.Err(osError("the image size is out of range"))
+    }
+    if pixels.len != (width as usize) * (height as usize) * 4 {
+        return Result.Err(osError("the image needs width * height * 4 bytes"))
+    }
+    local copy = Vec<u8>()
+    copy.reserve(pixels.len)
+    for p in pixels { copy.push(p) }
+    return Result.Ok(Image { width: width, height: height, pixels: copy })
+}

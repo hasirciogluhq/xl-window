@@ -5,8 +5,8 @@
 // Handles are `*void`, LRESULT and WPARAM are `isize` and `usize`, BOOL is `i32`. Every
 // function is W (UTF-16); titles and paths are converted in text.xl.
 //
-// Minimum system: Windows 10 1607 (AdjustWindowRectExForDpi, GetDpiForWindow). The imports are
-// resolved when the program is loaded, so an older system does not start the program.
+// Minimum system: Windows 10 1607 (AdjustWindowRectExForDpi, GetDpiForWindow). The backdrop of
+// BackgroundMaterial needs Windows 11 and is refused by its call, not by the loader.
 
 // ---- structs ------------------------------------------------------------------------------
 
@@ -104,164 +104,315 @@ export struct FlashWinInfoW {
     timeout: u32
 }
 
+// BITMAPINFOHEADER (wingdi.h), the header of a BITMAPINFO without a colour table.
+@repr(c)
+export struct BitmapInfoHeader {
+    biSize: u32
+    biWidth: i32
+    biHeight: i32
+    biPlanes: u16
+    biBitCount: u16
+    biCompression: u32
+    biSizeImage: u32
+    biXPelsPerMeter: i32
+    biYPelsPerMeter: i32
+    biClrUsed: u32
+    biClrImportant: u32
+}
+
+// ICONINFO (winuser.h): an icon from two bitmaps, or a cursor when fIcon is false.
+@repr(c)
+export struct IconInfoW {
+    fIcon: i32
+    xHotspot: u32
+    yHotspot: u32
+    hbmMask: *void
+    hbmColor: *void
+}
+
+// MARGINS (uxtheme.h), the DwmExtendFrameIntoClientArea argument.
+@repr(c)
+export struct MarginsW {
+    cxLeftWidth: i32
+    cxRightWidth: i32
+    cyTopHeight: i32
+    cyBottomHeight: i32
+}
+
+// COMPOSITIONFORM (imm.h): where the composition text is.
+@repr(c)
+export struct CompositionFormW {
+    dwStyle: u32
+    ptCurrentPos: WinPoint
+    rcArea: WinRect
+}
+
+// CANDIDATEFORM (imm.h): where the candidate list is.
+@repr(c)
+export struct CandidateFormW {
+    dwIndex: u32
+    dwStyle: u32
+    ptCurrentPos: WinPoint
+    rcArea: WinRect
+}
+
+// WINDOWPOS (winuser.h), the WM_WINDOWPOSCHANGING payload.
+@repr(c)
+export struct WindowPosW {
+    hwnd: *void
+    after: isize
+    x: i32
+    y: i32
+    cx: i32
+    cy: i32
+    flags: u32
+}
+
+// TOUCHINPUT (winuser.h): one contact point, in hundredths of a pixel in screen coordinates.
+@repr(c)
+export struct TouchInputW {
+    x: i32
+    y: i32
+    hSource: *void
+    dwID: u32
+    dwFlags: u32
+    dwMask: u32
+    dwTime: u32
+    dwExtraInfo: usize
+    cxContact: u32
+    cyContact: u32
+}
+
 // ---- constants ----------------------------------------------------------------------------
 
-export define WM_NULL = 0x0000
-export define WM_CREATE = 0x0001
-export define WM_DESTROY = 0x0002
-export define WM_MOVE = 0x0003
-export define WM_SIZE = 0x0005
-export define WM_ACTIVATE = 0x0006
-export define WM_SETFOCUS = 0x0007
-export define WM_KILLFOCUS = 0x0008
-export define WM_SETTINGCHANGE = 0x001A
-export define WM_PAINT = 0x000F
-export define WM_CLOSE = 0x0010
-export define WM_ERASEBKGND = 0x0014
-export define WM_SETCURSOR = 0x0020
-export define WM_GETMINMAXINFO = 0x0024
-export define WM_NCCREATE = 0x0081
-export define WM_NCDESTROY = 0x0082
-export define WM_NCLBUTTONDOWN = 0x00A1
-export define WM_INPUT = 0x00FF
-export define WM_KEYDOWN = 0x0100
-export define WM_KEYUP = 0x0101
-export define WM_SYSKEYDOWN = 0x0104
-export define WM_SYSKEYUP = 0x0105
-export define WM_SYSCHAR = 0x0106
-export define WM_MOUSEMOVE = 0x0200
-export define WM_LBUTTONDOWN = 0x0201
-export define WM_LBUTTONUP = 0x0202
-export define WM_RBUTTONDOWN = 0x0204
-export define WM_RBUTTONUP = 0x0205
-export define WM_MBUTTONDOWN = 0x0207
-export define WM_MBUTTONUP = 0x0208
-export define WM_MOUSEWHEEL = 0x020A
-export define WM_XBUTTONDOWN = 0x020B
-export define WM_XBUTTONUP = 0x020C
-export define WM_MOUSEHWHEEL = 0x020E
-export define WM_MOUSELEAVE = 0x02A3
-export define WM_DROPFILES = 0x0233
-export define WM_DPICHANGED = 0x02E0
-export define WM_APP = 0x8000
+export const WM_NULL = 0x0000
+export const WM_DESTROY = 0x0002
+export const WM_MOVE = 0x0003
+export const WM_SIZE = 0x0005
+export const WM_SETFOCUS = 0x0007
+export const WM_KILLFOCUS = 0x0008
+export const WM_SETTINGCHANGE = 0x001A
+export const WM_PAINT = 0x000F
+export const WM_CLOSE = 0x0010
+export const WM_ERASEBKGND = 0x0014
+export const WM_SETCURSOR = 0x0020
+export const WM_GETMINMAXINFO = 0x0024
+export const WM_WINDOWPOSCHANGING = 0x0046
+export const WM_NCCREATE = 0x0081
+export const WM_NCDESTROY = 0x0082
+export const WM_NCCALCSIZE = 0x0083
+export const WM_NCHITTEST = 0x0084
+export const WM_NCACTIVATE = 0x0086
+export const WM_NCLBUTTONDOWN = 0x00A1
+export const WM_INPUT = 0x00FF
+export const WM_KEYDOWN = 0x0100
+export const WM_KEYUP = 0x0101
+export const WM_CHAR = 0x0102
+export const WM_DEADCHAR = 0x0103
+export const WM_SYSKEYDOWN = 0x0104
+export const WM_SYSKEYUP = 0x0105
+export const WM_TIMER = 0x0113
+export const WM_MENUCHAR = 0x0120
+export const WM_MOUSEMOVE = 0x0200
+export const WM_LBUTTONDOWN = 0x0201
+export const WM_LBUTTONUP = 0x0202
+export const WM_RBUTTONDOWN = 0x0204
+export const WM_RBUTTONUP = 0x0205
+export const WM_MBUTTONDOWN = 0x0207
+export const WM_MBUTTONUP = 0x0208
+export const WM_MOUSEWHEEL = 0x020A
+export const WM_XBUTTONDOWN = 0x020B
+export const WM_XBUTTONUP = 0x020C
+export const WM_MOUSEHWHEEL = 0x020E
+export const WM_ENTERMENULOOP = 0x0211
+export const WM_EXITMENULOOP = 0x0212
+export const WM_CAPTURECHANGED = 0x0215
+export const WM_ENTERSIZEMOVE = 0x0231
+export const WM_EXITSIZEMOVE = 0x0232
+export const WM_MOUSELEAVE = 0x02A3
+export const WM_DROPFILES = 0x0233
+export const WM_DPICHANGED = 0x02E0
 
-export define CS_VREDRAW = 0x0001
-export define CS_HREDRAW = 0x0002
-export define CS_OWNDC = 0x0020
+export const CS_VREDRAW = 0x0001
+export const CS_HREDRAW = 0x0002
+export const CS_OWNDC = 0x0020
 
-export define WS_OVERLAPPED = 0x00000000
-export define WS_POPUP = 0x80000000
-export define WS_VISIBLE = 0x10000000
-export define WS_CAPTION = 0x00C00000
-export define WS_SYSMENU = 0x00080000
-export define WS_THICKFRAME = 0x00040000
-export define WS_MINIMIZEBOX = 0x00020000
-export define WS_MAXIMIZEBOX = 0x00010000
-export define WS_OVERLAPPEDWINDOW = 0x00CF0000
+export const WS_POPUP = 0x80000000
+export const WS_VISIBLE = 0x10000000
+export const WS_THICKFRAME = 0x00040000
+export const WS_MINIMIZEBOX = 0x00020000
+export const WS_MAXIMIZEBOX = 0x00010000
+export const WS_MAXIMIZE = 0x01000000
+export const WS_MINIMIZE = 0x20000000
+export const WS_CLIPCHILDREN = 0x02000000
+export const WS_OVERLAPPEDWINDOW = 0x00CF0000
 // CW_USEDEFAULT is 0x80000000, the bit pattern of i32 minimum.
-export define CW_USEDEFAULT = -2147483648
+export const CW_USEDEFAULT = -2147483648
 
-export define GWL_EXSTYLE = -20
-export define GWL_STYLE = -16
-export define GWLP_USERDATA = -21
+export const GWL_EXSTYLE = -20
+export const GWL_STYLE = -16
+export const GWLP_USERDATA = -21
 
-export define HWND_TOP = 0
-export define HWND_BOTTOM = 1
-export define HWND_TOPMOST = -1
-export define HWND_NOTOPMOST = -2
+export const HWND_TOP = 0
+export const HWND_BOTTOM = 1
+export const HWND_TOPMOST = -1
+export const HWND_NOTOPMOST = -2
 
-export define SW_HIDE = 0
-export define SW_SHOWMAXIMIZED = 3
-export define SW_SHOWNOACTIVATE = 4
-export define SW_SHOW = 5
-export define SW_MINIMIZE = 6
-export define SW_RESTORE = 9
+export const SW_HIDE = 0
+export const SW_SHOWMAXIMIZED = 3
+export const SW_SHOWNOACTIVATE = 4
+export const SW_SHOW = 5
+export const SW_MINIMIZE = 6
+export const SW_RESTORE = 9
 
-export define SWP_NOSIZE = 0x0001
-export define SWP_NOMOVE = 0x0002
-export define SWP_NOZORDER = 0x0004
-export define SWP_NOACTIVATE = 0x0010
-export define SWP_FRAMECHANGED = 0x0020
+export const SWP_NOSIZE = 0x0001
+export const SWP_NOMOVE = 0x0002
+export const SWP_NOZORDER = 0x0004
+export const SWP_NOACTIVATE = 0x0010
+export const SWP_FRAMECHANGED = 0x0020
 
-export define SIZE_MINIMIZED = 1
-export define PM_REMOVE = 0x0001
-export define QS_ALLINPUT = 0x04FF
-export define MWMO_INPUTAVAILABLE = 0x0004
-export define INFINITE_WAIT = 0xFFFFFFFF
+export const SIZE_MINIMIZED = 1
+export const PM_REMOVE = 0x0001
+// With the touch and pointer bits of Windows 8 and later.
+export const QS_ALLINPUT = 0x1CFF
+export const MWMO_INPUTAVAILABLE = 0x0004
+export const INFINITE_WAIT = 0xFFFFFFFF
 
-export define HTCLIENT = 1
-export define HTCAPTION = 2
-export define TME_LEAVE = 0x00000002
-export define MONITOR_DEFAULTTONEAREST = 2
-export define MONITOR_DEFAULTTOPRIMARY = 1
-export define MONITORINFOF_PRIMARY = 1
-export define MDT_EFFECTIVE_DPI = 0
-export define ENUM_CURRENT_SETTINGS = 0xFFFFFFFF
-export define DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = -4
-export define DEFAULT_DPI = 96
+export const HTCLIENT = 1
+export const HTCAPTION = 2
+export const TME_LEAVE = 0x00000002
+export const MONITOR_DEFAULTTONEAREST = 2
+export const MONITORINFOF_PRIMARY = 1
+export const MDT_EFFECTIVE_DPI = 0
+export const ENUM_CURRENT_SETTINGS = 0xFFFFFFFF
+export const DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = -4
+export const DEFAULT_DPI = 96
 
-export define RID_INPUT = 0x10000003
-export define RIM_TYPEMOUSE = 0
-export define MOUSE_MOVE_ABSOLUTE = 1
-export define RAW_HEADER_SIZE = 24
+export const RID_INPUT = 0x10000003
+export const RIM_TYPEMOUSE = 0
+export const MOUSE_MOVE_ABSOLUTE = 1
+export const RAW_HEADER_SIZE = 24
 
-export define SC_CLOSE = 0xF060
-export define MF_ENABLED = 0x0000
-export define MF_GRAYED = 0x0001
-export define MF_BYCOMMAND = 0x0000
+export const SC_CLOSE = 0xF060
+export const MF_ENABLED = 0x0000
+export const MF_GRAYED = 0x0001
+export const MF_BYCOMMAND = 0x0000
 
-export define FLASHW_STOP = 0
-export define FLASHW_CAPTION = 1
-export define FLASHW_ALL = 3
-export define FLASHW_TIMERNOFG = 0x0000000C
+export const FLASHW_STOP = 0
+export const FLASHW_ALL = 3
+export const FLASHW_TIMERNOFG = 0x0000000C
 
-export define XBUTTON1 = 1
-export define XBUTTON2 = 2
-export define WHEEL_DELTA = 120
+export const XBUTTON2 = 2
+export const WHEEL_DELTA = 120
 
-export define VK_SHIFT = 0x10
-export define VK_CONTROL = 0x11
-export define VK_MENU = 0x12
-export define VK_PAUSE = 0x13
-export define VK_LWIN = 0x5B
-export define VK_RWIN = 0x5C
-export define VK_LSHIFT = 0xA0
-export define VK_RSHIFT = 0xA1
-export define VK_LCONTROL = 0xA2
-export define VK_RCONTROL = 0xA3
-export define VK_LMENU = 0xA4
-export define VK_RMENU = 0xA5
+export const VK_SHIFT = 0x10
+export const VK_CONTROL = 0x11
+export const VK_MENU = 0x12
+export const VK_PAUSE = 0x13
+export const VK_LWIN = 0x5B
+export const VK_RWIN = 0x5C
+export const VK_LSHIFT = 0xA0
+export const VK_RSHIFT = 0xA1
+export const VK_LCONTROL = 0xA2
+export const VK_RCONTROL = 0xA3
+export const VK_LMENU = 0xA4
+export const VK_RMENU = 0xA5
 
 // LoadCursorW takes the predefined cursors as MAKEINTRESOURCE values (winuser.h).
-export define IDC_ARROW = 32512
-export define IDC_IBEAM = 32513
-export define IDC_WAIT = 32514
-export define IDC_CROSS = 32515
-export define IDC_SIZENWSE = 32642
-export define IDC_SIZENESW = 32643
-export define IDC_SIZEWE = 32644
-export define IDC_SIZENS = 32645
-export define IDC_SIZEALL = 32646
-export define IDC_NO = 32648
-export define IDC_HAND = 32649
-export define IDC_APPSTARTING = 32650
-export define IDC_HELP = 32651
+export const IDC_ARROW = 32512
+export const IDC_IBEAM = 32513
+export const IDC_WAIT = 32514
+export const IDC_CROSS = 32515
+export const IDC_SIZENWSE = 32642
+export const IDC_SIZENESW = 32643
+export const IDC_SIZEWE = 32644
+export const IDC_SIZENS = 32645
+export const IDC_SIZEALL = 32646
+export const IDC_NO = 32648
+export const IDC_HAND = 32649
+export const IDC_APPSTARTING = 32650
+export const IDC_HELP = 32651
 
-export define DWMWA_USE_IMMERSIVE_DARK_MODE = 20
-export define HKEY_CURRENT_USER = 0x80000001
-export define RRF_RT_REG_DWORD = 0x00000010
+export const DWMWA_USE_IMMERSIVE_DARK_MODE = 20
+export const HKEY_CURRENT_USER = 0x80000001
+export const RRF_RT_REG_DWORD = 0x00000010
+export const BI_RGB = 0
+export const DIB_RGB_COLORS = 0
+
+export const WM_ACTIVATEAPP = 0x001C
+export const WM_DISPLAYCHANGE = 0x007E
+export const WM_SETICON = 0x0080
+export const WM_SYSCOMMAND = 0x0112
+export const WM_COMMAND = 0x0111
+export const WM_SIZING = 0x0214
+export const WM_IME_SETCONTEXT = 0x0281
+export const WM_IME_STARTCOMPOSITION = 0x010D
+export const WM_IME_ENDCOMPOSITION = 0x010E
+export const WM_IME_COMPOSITION = 0x010F
+export const WM_TOUCH = 0x0240
+
+// The messages of the loop window (loop/windows.xl): `wakeUp`, and a display change to report once.
+export const WM_APP_WAKE = 0x8001
+export const WM_APP_DISPLAY = 0x8002
+
+export const ICON_SMALL = 0
+export const ICON_BIG = 1
+export const IDI_APPLICATION = 32512
+export const WS_EX_LAYERED = 0x00080000
+export const WS_EX_TRANSPARENT = 0x00000020
+export const LWA_ALPHA = 0x00000002
+export const GWLP_HWNDPARENT = -8
+export const HWND_MESSAGE = -3
+export const SC_MOVE = 0xF010
+export const SC_KEYMENU = 0xF100
+/// The low four bits of the WM_SYSCOMMAND wParam are used by the system.
+export const SC_MASK = 0xFFF0
+export const WPF_RESTORETOMAXIMIZED = 0x0002
+export const SW_SHOWNORMAL = 1
+
+// Resize edges of WM_SIZING (winuser.h).
+export const WMSZ_LEFT = 1
+export const WMSZ_RIGHT = 2
+export const WMSZ_TOP = 3
+export const WMSZ_TOPLEFT = 4
+export const WMSZ_TOPRIGHT = 5
+export const WMSZ_BOTTOM = 6
+export const WMSZ_BOTTOMLEFT = 7
+export const WMSZ_BOTTOMRIGHT = 8
+
+export const WDA_NONE = 0x00000000
+export const WDA_MONITOR = 0x00000001
+export const WDA_EXCLUDEFROMCAPTURE = 0x00000011
+export const DWMWA_SYSTEMBACKDROP_TYPE = 38
+export const DWMSBT_NONE = 1
+export const DWMSBT_MAINWINDOW = 2
+export const DWMSBT_TRANSIENTWINDOW = 3
+export const DWMSBT_TABBEDWINDOW = 4
+
+export const GCS_COMPSTR = 0x0008
+export const GCS_CURSORPOS = 0x0080
+export const GCS_RESULTSTR = 0x0800
+export const CFS_POINT = 0x0002
+export const CFS_EXCLUDE = 0x0080
+export const IACE_DEFAULT = 0x0010
+
+export const TOUCHEVENTF_DOWN = 0x0002
+export const TOUCHEVENTF_UP = 0x0004
 
 // ---- user32 -------------------------------------------------------------------------------
 
 @library("user32") export declare fn SetProcessDpiAwarenessContext(value: isize) -> i32
 @library("user32") export declare fn GetDpiForWindow(hwnd: *void) -> u32
-@library("user32") export declare fn AdjustWindowRectExForDpi(rect: *WinRect, style: u32, menu: i32, exStyle: u32, dpi: u32) -> i32
+@library("user32") export declare fn AdjustWindowRectExForDpi(rect: *WinRect, style: u32, menu: i32, exStyle: u32,
+    dpi: u32) -> i32
 @library("user32") export declare fn RegisterClassExW(wc: *WndClassExW) -> u16
 @library("user32") export declare fn UnregisterClassW(name: *u16, inst: *void) -> i32
-@library("user32") export declare fn CreateWindowExW(exStyle: u32, cls: *u16, title: *u16, style: u32, x: i32, y: i32, w: i32, h: i32, parent: *void, menu: *void, inst: *void, param: *void) -> *void
+@library("user32") export declare fn CreateWindowExW(exStyle: u32, cls: *u16, title: *u16, style: u32, x: i32, y: i32,
+    w: i32, h: i32, parent: *void, menu: *void, inst: *void, param: *void) -> *void
 @library("user32") export declare fn DestroyWindow(hwnd: *void) -> i32
 @library("user32") export declare fn ShowWindow(hwnd: *void, cmd: i32) -> i32
-@library("user32") export declare fn SetWindowPos(hwnd: *void, after: isize, x: i32, y: i32, cx: i32, cy: i32, flags: u32) -> i32
+@library("user32") export declare fn SetWindowPos(hwnd: *void, after: isize, x: i32, y: i32, cx: i32, cy: i32,
+    flags: u32) -> i32
 @library("user32") export declare fn GetWindowRect(hwnd: *void, rect: *WinRect) -> i32
 @library("user32") export declare fn GetClientRect(hwnd: *void, rect: *WinRect) -> i32
 @library("user32") export declare fn ClientToScreen(hwnd: *void, pt: *WinPoint) -> i32
@@ -271,11 +422,12 @@ export define RRF_RT_REG_DWORD = 0x00000010
 @library("user32") export declare fn SetWindowLongPtrW(hwnd: *void, index: i32, value: isize) -> isize
 @library("user32") export declare fn DefWindowProcW(hwnd: *void, msg: u32, wp: usize, lp: isize) -> isize
 @library("user32") export declare fn SendMessageW(hwnd: *void, msg: u32, wp: usize, lp: isize) -> isize
-@library("user32") export declare fn PostThreadMessageW(tid: u32, msg: u32, wp: usize, lp: isize) -> i32
 @library("user32") export declare fn PeekMessageW(msg: *WinMsg, hwnd: *void, min: u32, max: u32, remove: u32) -> i32
+@library("user32") export declare fn PostQuitMessage(code: i32)
 @library("user32") export declare fn TranslateMessage(msg: *WinMsg) -> i32
 @library("user32") export declare fn DispatchMessageW(msg: *WinMsg) -> isize
-@library("user32") export declare fn MsgWaitForMultipleObjectsEx(count: u32, handles: *void, ms: u32, mask: u32, flags: u32) -> u32
+@library("user32") export declare fn MsgWaitForMultipleObjectsEx(count: u32, handles: *void, ms: u32, mask: u32,
+    flags: u32) -> u32
 @library("user32") export declare fn LoadCursorW(inst: *void, name: usize) -> *void
 @library("user32") export declare fn SetCursor(cursor: *void) -> *void
 @library("user32") export declare fn SetForegroundWindow(hwnd: *void) -> i32
@@ -304,6 +456,22 @@ export define RRF_RT_REG_DWORD = 0x00000010
 @library("user32") export declare fn ToUnicode(vk: u32, sc: u32, state: *u8, buf: *u16, cap: i32, flags: u32) -> i32
 @library("user32") export declare fn GetKeyboardState(state: *u8) -> i32
 @library("user32") export declare fn GetKeyState(vk: i32) -> i16
+@library("user32") export declare fn PostMessageW(hwnd: *void, msg: u32, wp: usize, lp: isize) -> i32
+@library("user32") export declare fn LoadIconW(inst: *void, name: usize) -> *void
+@library("user32") export declare fn SetLayeredWindowAttributes(hwnd: *void, key: u32, alpha: u8, flags: u32) -> i32
+@library("user32") export declare fn SetWindowDisplayAffinity(hwnd: *void, affinity: u32) -> i32
+@library("user32") export declare fn FillRect(hdc: *void, rc: *WinRect, brush: *void) -> i32
+@library("user32") export declare fn RegisterTouchWindow(hwnd: *void, flags: u32) -> i32
+@library("user32") export declare fn GetTouchInputInfo(touch: *void, count: u32, inputs: *TouchInputW,
+    size: i32) -> i32
+@library("user32") export declare fn CloseTouchInputHandle(touch: *void) -> i32
+@library("gdi32") export declare fn CreateSolidBrush(color: u32) -> *void
+@library("imm32") export declare fn ImmGetContext(hwnd: *void) -> *void
+@library("imm32") export declare fn ImmReleaseContext(hwnd: *void, himc: *void) -> i32
+@library("imm32") export declare fn ImmGetCompositionStringW(himc: *void, index: u32, buf: *void, len: u32) -> i32
+@library("imm32") export declare fn ImmSetCompositionWindow(himc: *void, form: *CompositionFormW) -> i32
+@library("imm32") export declare fn ImmSetCandidateWindow(himc: *void, form: *CandidateFormW) -> i32
+@library("imm32") export declare fn ImmAssociateContextEx(hwnd: *void, himc: *void, flags: u32) -> i32
 
 // ---- shell32, dwmapi, shcore, advapi32, kernel32 ------------------------------------------
 
@@ -311,10 +479,21 @@ export define RRF_RT_REG_DWORD = 0x00000010
 @library("shell32") export declare fn DragQueryFileW(drop: *void, index: u32, buf: *u16, cap: u32) -> u32
 @library("shell32") export declare fn DragFinish(drop: *void)
 @library("dwmapi") export declare fn DwmSetWindowAttribute(hwnd: *void, attr: u32, value: *u32, size: u32) -> i32
+@library("dwmapi") export declare fn DwmExtendFrameIntoClientArea(hwnd: *void, margins: *MarginsW) -> i32
 @library("shcore") export declare fn GetDpiForMonitor(mon: *void, kind: u32, dx: *u32, dy: *u32) -> i32
-@library("advapi32") export declare fn RegGetValueW(key: *void, sub: *u16, value: *u16, flags: u32, typ: *u32, data: *void, size: *u32) -> i32
+@library("advapi32") export declare fn RegGetValueW(key: *void, sub: *u16, value: *u16, flags: u32, typ: *u32,
+    data: *void, size: *u32) -> i32
 @library("kernel32") export declare fn GetModuleHandleW(name: *u16) -> *void
 @library("kernel32") export declare fn GetCurrentThreadId() -> u32
 @library("kernel32") export declare fn GetLastError() -> u32
 @library("kernel32") export declare fn QueryPerformanceCounter(v: *i64) -> i32
 @library("kernel32") export declare fn QueryPerformanceFrequency(v: *i64) -> i32
+
+// ---- gdi32 and icons ----------------------------------------------------------------------
+
+@library("gdi32") export declare fn CreateDIBSection(hdc: *void, bi: *BitmapInfoHeader, usage: u32, bits: **void,
+    section: *void, offset: u32) -> *void
+@library("gdi32") export declare fn CreateBitmap(w: i32, h: i32, planes: u32, bpp: u32, bits: *void) -> *void
+@library("gdi32") export declare fn DeleteObject(obj: *void) -> i32
+@library("user32") export declare fn CreateIconIndirect(info: *IconInfoW) -> *void
+@library("user32") export declare fn DestroyIcon(icon: *void) -> i32

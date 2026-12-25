@@ -1,0 +1,38 @@
+// The macOS hot keys: registration, the event the system would send, and removal. The key combination is one no program
+// uses, so the registration cannot take a shortcut of the user.
+
+#if os == "macos"
+from "std" import assert, Option
+from "../src/input/accelerator" import accelerator
+from "../src/input/keyboard" import KeyCode, MOD_SHIFT, MOD_CONTROL, MOD_ALT, MOD_SUPER
+from "../src/shortcut/macos" import registerKey, unregister, sendHotKeyEvent, carbonModifiers
+
+@test fn anExoticShortcutIsRegisteredDeliveredAndRemoved() {
+    // Control, Option, Shift and Command with F19.
+    local keys = accelerator(MOD_SUPER | MOD_CONTROL | MOD_ALT | MOD_SHIFT, KeyCode.F19)
+    assert!(!registerKey(4242, keys).isSome())
+    // The handler takes the press and the release of its own id, and leaves other ids to the system.
+    assert!(sendHotKeyEvent(4242, true) == 0)
+    assert!(sendHotKeyEvent(4242, false) == 0)
+    assert!(sendHotKeyEvent(4243, true) != 0)
+    assert!(unregister(4242))
+    assert!(!unregister(4242))
+    assert!(sendHotKeyEvent(4242, true) != 0)
+}
+
+@test fn aKeyWithoutMacCodeIsRefused() {
+    switch registerKey(4244, accelerator(0, KeyCode.PrintScreen)) {
+        case Option.Some(e) { assert!(!e.isUnsupported()) }
+        case Option.None { assert!(false) }
+    }
+    assert!(!unregister(4244))
+}
+
+@test fn modifiersMapToCarbonBits() {
+    assert!(carbonModifiers(0) == 0)
+    assert!(carbonModifiers(MOD_SUPER) == 256)
+    assert!(carbonModifiers(MOD_SHIFT) == 512)
+    assert!(carbonModifiers(MOD_ALT) == 2048)
+    assert!(carbonModifiers(MOD_CONTROL) == 4096)
+}
+#endif

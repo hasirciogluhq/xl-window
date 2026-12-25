@@ -1,0 +1,350 @@
+// The other program of test/linux_events.xl: a second connection to the X server that types and clicks (XTest, or sent
+// events when libXtst is not installed), owns and reads the clipboard, and drags files.
+
+from "std" import Vec, String
+from "std/str" import fromParts, view
+from "std/thread" import Thread, threadStart, threadJoin, sleepMs
+from "../src/platform/linux/dl" import openLibrary, symbolOf
+from "../src/platform/linux/xlib" import XOpenDisplay, XCloseDisplay, XDefaultScreen, XRootWindow, XCreateSimpleWindow,
+    XSelectInput, XInternAtom, XPending, XNextEvent, XSendEvent, XFlush, XSync, XFree, XChangeProperty,
+    XGetWindowProperty, XSetSelectionOwner, XConvertSelection, XDestroyWindow, XGrabKey, XUngrabKey, emptyEvent,
+    clientMessage, evI32, evU64, evPutI32, evPutU64, X_KEY_PRESS, X_KEY_RELEASE, X_BUTTON_PRESS, X_BUTTON_RELEASE,
+    X_MOTION_NOTIFY, X_PROPERTY_NOTIFY, X_SELECTION_REQUEST, X_SELECTION_NOTIFY, X_CLIENT_MESSAGE, X_PROPERTY_NEW_VALUE,
+    X_PROPERTY_DELETE, X_PROP_MODE_REPLACE, X_GRAB_MODE_ASYNC, MASK_PROPERTY_CHANGE, XA_ATOM, XA_STRING
+
+/// How the peer answers a request for a selection it owns.
+export enum Answer: i32 {
+    /// UTF8_STRING at once.
+    Text
+    /// Only STRING, in Latin-1.
+    Latin
+    /// UTF8_STRING in parts.
+    Parts
+    /// text/uri-list.
+    Files
+    /// Every target is refused.
+    Refuse
+    /// Nothing is answered.
+    Silent
+}
+
+/// The bytes of one part of a transfer.
+const PART = 65536
+/// SubstructureNotify: the root window then reports the messages sent to the window manager.
+const MASK_SUBSTRUCTURE_NOTIFY = 524288
+
+export class Peer {
+    d: *void
+    root: u64
+    win: u64
+    xtest: *void
+    answer: Answer
+    /// What the peer serves as text, and as a list of files.
+    text: String
+    files: String
+    // An outgoing transfer.
+    toWin: u64
+    toProperty: u64
+    sent: usize
+    // The answer to `request`.
+    received: Vec<u8>
+    receiving: bool
+    done: bool
+    refused: bool
+    inParts: bool
+    // The drag, and the ping.
+    status: i32
+    finished: i32
+    pong: bool
+
+    fn init(self) {
+        self.d = XOpenDisplay(nil)
+        if self.d == nil { return }
+        self.root = XRootWindow(self.d, XDefaultScreen(self.d))
+        self.win = XCreateSimpleWindow(self.d, self.root, 0, 0, 1, 1, 0, 0, 0)
+        XSelectInput(self.d, self.win, MASK_PROPERTY_CHANGE)
+        XSelectInput(self.d, self.root, MASK_SUBSTRUCTURE_NOTIFY)
+        self.xtest = openLibrary("libXtst.so.6")
+        self.files = String("file:///tmp/one%20file\r\nfile:///tmp/two\r\n")
+        XFlush(self.d)
+    }
+
+    fn drop(self) {
+        if self.d != nil { XCloseDisplay(self.d) }
+    }
+
+    fn atom(self, name: *u8) -> u64 { return XInternAtom(self.d, name, 0) }
+
+    fn sync(self) { XSync(self.d, 0) }
+
+    // ---- input ----
+
+    /// A press or release of the key with an X keycode, in the focused window (sent to `target` without XTest).
+    fn key(self, target: u64, keycode: u32, down: bool) {
+        local fake = symbolOf(self.xtest, "XTestFakeKeyEvent")
+        if fake != nil {
+            (fake as fn(c)(*void, u32, i32, u64) -> i32)(self.d, keycode, down ? 1 : 0, 0)
+        } else {
+            self.send(target, down ? X_KEY_PRESS : X_KEY_RELEASE, keycode, 10, 10)
+        }
+        XFlush(self.d)
+    }
+
+    fn tap(self, target: u64, keycode: u32) {
+        self.key(target, keycode, true)
+        self.key(target, keycode, false)
+    }
+
+    /// A click where the pointer is.
+    fn click(self, target: u64, button: u32) {
+        local fake = symbolOf(self.xtest, "XTestFakeButtonEvent")
+        for i in 0..2 {
+            if fake != nil {
+                (fake as fn(c)(*void, u32, i32, u64) -> i32)(self.d, button, i == 0 ? 1 : 0, 0)
+            } else {
+                self.send(target, i == 0 ? X_BUTTON_PRESS : X_BUTTON_RELEASE, button, 50, 50)
+            }
+        }
+        XFlush(self.d)
+    }
+
+    /// Moves the pointer to a point of the desktop; without XTest the window hears of a motion at (50, 50).
+    fn moveTo(self, target: u64, x: i32, y: i32) {
+        local fake = symbolOf(self.xtest, "XTestFakeMotionEvent")
+        if fake != nil {
+            (fake as fn(c)(*void, i32, i32, i32, u64) -> i32)(self.d, -1, x, y, 0)
+        } else {
+            self.send(target, X_MOTION_NOTIFY, 0, 50, 50)
+        }
+        XFlush(self.d)
+    }
+
+    /// Moves the mouse by a distance. False without XTest.
+    fn moveBy(self, dx: i32, dy: i32) -> bool {
+        local fake = symbolOf(self.xtest, "XTestFakeRelativeMotionEvent")
+        if fake == nil { return false }
+        (fake as fn(c)(*void, i32, i32, u64) -> i32)(self.d, dx, dy, 0)
+        XFlush(self.d)
+        return true
+    }
+
+    fn send(self, target: u64, kind: i32, detail: u32, x: i32, y: i32) {
+        local ev = emptyEvent()
+        local p = ev.ptr()
+        evPutI32(p, 0, kind)
+        evPutU64(p, 32, target)
+        evPutU64(p, 40, self.root)
+        evPutI32(p, 64, x)
+        evPutI32(p, 68, y)
+        evPutI32(p, 84, detail as i32)
+        // same_screen
+        evPutI32(p, 88, 1)
+        XSendEvent(self.d, target, 0, 0, p)
+    }
+
+    // ---- messages ----
+
+    fn message(self, target: u64, kind: *u8, longs: [i64; 5]) {
+        local ev = clientMessage(target, self.atom(kind), longs)
+        XSendEvent(self.d, target, 0, 0, ev.ptr())
+        XFlush(self.d)
+    }
+
+    /// Drags the files over `target`; with `drop` it lets them go without waiting for an answer.
+    fn drag(self, target: u64, drop: bool) {
+        self.answer = Answer.Files
+        self.status = -1
+        self.finished = -1
+        XSetSelectionOwner(self.d, self.atom("XdndSelection"), self.win, 0)
+        self.message(target, "XdndEnter", [self.win as i64, 5 << 24, self.atom("text/uri-list") as i64, 0, 0])
+        self.message(target, "XdndPosition", [self.win as i64, 0, 0, 0, self.atom("XdndActionCopy") as i64])
+        if drop { self.letGo(target) }
+    }
+
+    fn leave(self, target: u64) { self.message(target, "XdndLeave", [self.win as i64, 0, 0, 0, 0]) }
+
+    fn letGo(self, target: u64) { self.message(target, "XdndDrop", [self.win as i64, 0, 0, 0, 0]) }
+
+    fn destroyWindow(self, target: u64) {
+        XDestroyWindow(self.d, target)
+        XFlush(self.d)
+    }
+
+    /// Grabs a key on the desktop, as another program with a global shortcut does.
+    fn holdKey(self, keycode: i32, modifiers: u32, on: bool) {
+        if on {
+            XGrabKey(self.d, keycode, modifiers, self.root, 0, X_GRAB_MODE_ASYNC, X_GRAB_MODE_ASYNC)
+        } else {
+            XUngrabKey(self.d, keycode, modifiers, self.root)
+        }
+        self.sync()
+    }
+
+    // ---- selections ----
+
+    fn takeClipboard(self, answer: Answer) {
+        self.answer = answer
+        XSetSelectionOwner(self.d, self.atom("CLIPBOARD"), self.win, 0)
+        self.sync()
+    }
+
+    /// Asks for the clipboard as `target`; `done` is set when the answer is complete.
+    fn request(self, target: *u8) {
+        self.received.clear()
+        self.done = false
+        self.refused = false
+        self.inParts = false
+        self.receiving = false
+        XConvertSelection(self.d, self.atom("CLIPBOARD"), self.atom(target), self.atom("PEER"), self.win, 0)
+        XFlush(self.d)
+    }
+
+    fn receivedText(self) -> str {
+        return self.received.isEmpty() ? "" : fromParts(self.received.get(0), self.received.length())
+    }
+
+    /// Takes the property PEER into `received`; gives its type.
+    fn takeProperty(self) -> u64 {
+        local kind: u64 = 0
+        local format: i32 = 0
+        local n: u64 = 0
+        local after: u64 = 0
+        local data: *u8 = nil
+        XGetWindowProperty(self.d, self.win, self.atom("PEER"), 0, 1 << 24, 1, 0, &kind, &format, &n, &after, &data)
+        if data == nil { return kind }
+        // A 32-bit item takes 8 bytes in memory.
+        local bytes = format == 32 ? n * 8 : n
+        if kind != self.atom("INCR") {
+            for b in fromParts(data, bytes as usize) { self.received.push(b) }
+        }
+        XFree(data as *void)
+        return kind
+    }
+
+    /// Handles the events that are waiting.
+    fn pump(self) {
+        local ev = emptyEvent()
+        local p = ev.ptr()
+        while XPending(self.d) > 0 {
+            XNextEvent(self.d, p)
+            switch evI32(p, 0) {
+                case X_SELECTION_REQUEST { self.serve(p) }
+                case X_SELECTION_NOTIFY { self.onAnswer(p) }
+                case X_PROPERTY_NOTIFY { self.onProperty(p) }
+                case X_CLIENT_MESSAGE { self.onMessage(p) }
+                default { }
+            }
+        }
+        XFlush(self.d)
+    }
+
+    fn onMessage(self, p: *u8) {
+        local kind = evU64(p, 40)
+        if kind == self.atom("XdndStatus") { self.status = (evU64(p, 64) & 1) as i32 }
+        if kind == self.atom("XdndFinished") { self.finished = (evU64(p, 64) & 1) as i32 }
+        if kind == self.atom("WM_PROTOCOLS") && evU64(p, 56) == self.atom("_NET_WM_PING") { self.pong = true }
+    }
+
+    fn onAnswer(self, p: *u8) {
+        if evU64(p, 56) == 0 {
+            self.refused = true
+            self.done = true
+            return
+        }
+        self.receiving = self.takeProperty() == self.atom("INCR")
+        self.inParts = self.receiving
+        self.done = !self.receiving
+    }
+
+    fn onProperty(self, p: *u8) {
+        if evU64(p, 32) == self.win {
+            if !self.receiving || evU64(p, 40) != self.atom("PEER") || evI32(p, 56) != X_PROPERTY_NEW_VALUE { return }
+            local before = self.received.length()
+            self.takeProperty()
+            if self.received.length() == before {
+                self.receiving = false
+                self.done = true
+            }
+            return
+        }
+        // The reader of a transfer took a part.
+        if evU64(p, 32) != self.toWin || evU64(p, 40) != self.toProperty || evI32(p, 56) != X_PROPERTY_DELETE { return }
+        local left = self.text.length() - self.sent
+        local n = left < PART ? left : PART
+        self.put(self.toWin, self.toProperty, self.atom("UTF8_STRING"), view(self.text.asStr(), self.sent, n))
+        self.sent += n
+        if n == 0 { self.toWin = 0 }
+    }
+
+    fn put(self, win: u64, property: u64, kind: u64, bytes: str) {
+        XChangeProperty(self.d, win, property, kind, 8, X_PROP_MODE_REPLACE, bytes.ptr as *void, bytes.len as i32)
+    }
+
+    fn serve(self, p: *u8) {
+        if self.answer == Answer.Silent { return }
+        local requestor = evU64(p, 40)
+        local target = evU64(p, 56)
+        local property = evU64(p, 64)
+        local utf8 = self.atom("UTF8_STRING")
+        local served = false
+        switch self.answer {
+            case Answer.Text {
+                served = target == utf8
+                if served { self.put(requestor, property, utf8, self.text.asStr()) }
+            }
+            case Answer.Latin {
+                served = target == XA_STRING
+                if served { self.put(requestor, property, XA_STRING, "caf\xE9") }
+            }
+            case Answer.Files {
+                served = target == self.atom("text/uri-list")
+                if served { self.put(requestor, property, target, self.files.asStr()) }
+            }
+            case Answer.Parts {
+                served = target == utf8
+                if served {
+                    XSelectInput(self.d, requestor, MASK_PROPERTY_CHANGE)
+                    self.toWin = requestor
+                    self.toProperty = property
+                    self.sent = 0
+                    local size = self.text.length() as i64
+                    XChangeProperty(self.d, requestor, property, self.atom("INCR"), 32, X_PROP_MODE_REPLACE,
+                        &size as *void, 1)
+                }
+            }
+            case Answer.Refuse, Answer.Silent { }
+        }
+        local reply = emptyEvent()
+        local r = reply.ptr()
+        evPutI32(r, 0, X_SELECTION_NOTIFY)
+        evPutU64(r, 32, requestor)
+        evPutU64(r, 40, evU64(p, 48))
+        evPutU64(r, 48, target)
+        evPutU64(r, 56, served ? property : 0)
+        evPutU64(r, 64, evU64(p, 72))
+        XSendEvent(self.d, requestor, 0, 0, r)
+    }
+}
+
+// ---- a peer on its own thread ------------------------------------------------------------------------
+
+global gStop: i32 = 0
+
+fn serveLoop(arg: *void) {
+    local peer = arg as *Peer
+    while __builtin_atomicLoad(&gStop, MemoryOrder.acquire) == 0 {
+        peer.pump()
+        sleepMs(1)
+    }
+}
+
+/// Lets `peer` answer from its own thread until `stopServing`: the program reads the clipboard in a call that waits.
+export fn startServing(peer: *Peer) -> Thread {
+    __builtin_atomicStore(&gStop, 0, MemoryOrder.release)
+    return threadStart(serveLoop, peer as *void)
+}
+
+export fn stopServing(t: Thread) {
+    __builtin_atomicStore(&gStop, 1, MemoryOrder.release)
+    threadJoin(t)
+}

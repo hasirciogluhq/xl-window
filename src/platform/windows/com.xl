@@ -1,0 +1,82 @@
+// COM for the Windows services: the apartment of the event loop thread, object creation, and calls through a vtable.
+// A method is called by reading its slot of the vtable and casting it to a function type with the C convention:
+//
+//     local setValue = comSlot(bar, 9) as fn(c)(*void, *void, u64, u64) -> i32
+//     setValue(bar, hwnd, done, total)
+//
+// The slot is the position of the method in the interface, IUnknown's three methods first.
+
+from "std" import Result
+from "messages" import atRelease, servicesReleased
+
+@library("ole32") declare fn CoInitializeEx(reserved: *void, coinit: u32) -> i32
+@library("ole32") declare fn CoUninitialize()
+@library("ole32") declare fn CoCreateInstance(clsid: *Guid, outer: *void, ctx: u32, iid: *Guid, obj: *void) -> i32
+@library("ole32") export declare fn CoTaskMemFree(p: *void)
+
+/// GUID (guiddef.h).
+@repr(c)
+export struct Guid { data1: u32, data2: u16, data3: u16, data4: [u8; 8] }
+
+/// The GUID {a-b-c-hhhh-hhhhhhhhhhhh}, with the last two groups in `tail` as they are written.
+export fn guid(a: u32, b: u16, c: u16, tail: u64) -> Guid {
+    local g = Guid { data1: a, data2: b, data3: c, data4: [0; 8] }
+    for i in 0..8 { g.data4[i] = (tail >> ((7 - i) * 8)) as u8 }
+    return g
+}
+
+const COINIT_APARTMENTTHREADED: u32 = 2
+const COINIT_DISABLE_OLE1DDE: u32 = 4
+const CLSCTX_INPROC_SERVER: u32 = 1
+const SLOT_RELEASE: usize = 2
+
+export const S_OK: i32 = 0
+const S_FALSE: i32 = 1
+/// 0x80010106: the application made the thread an apartment of the other kind. COM works there too.
+const RPC_E_CHANGED_MODE: i32 = -2147417850
+/// 0x800401F0.
+const CO_E_NOTINITIALIZED: i32 = -2147221008
+
+global gComReady: bool = false
+
+/// Makes the thread an apartment (STA) on the first call; `releaseServices` ends it. False when COM cannot be used.
+export fn comInit() -> bool {
+    if gComReady { return true }
+    if servicesReleased() { return false }
+    local hr = CoInitializeEx(nil, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE)
+    if hr != S_OK && hr != S_FALSE && hr != RPC_E_CHANGED_MODE { return false }
+    // Only a call that succeeded is paired with CoUninitialize.
+    atRelease(hr == RPC_E_CHANGED_MODE ? forgetCom : endCom)
+    gComReady = true
+    return true
+}
+
+fn endCom() {
+    gComReady = false
+    CoUninitialize()
+}
+
+fn forgetCom() { gComReady = false }
+
+/// The address of method `slot` of the interface `obj`, which must not be nil.
+export fn comSlot(obj: *void, slot: usize) -> usize {
+    local table = (obj as **usize)[0]
+    return table[slot]
+}
+
+/// Gives back one reference to `obj`; nil is ignored.
+export fn comRelease(obj: *void) {
+    if obj == nil { return }
+    local release = comSlot(obj, SLOT_RELEASE) as fn(c)(*void) -> u32
+    release(obj)
+}
+
+/// Makes an object of the class `clsid` in this process and returns its interface `iid`, which the caller gives back
+/// with `comRelease`. The error is the HRESULT.
+export fn createObject(clsid: *Guid, iid: *Guid) -> Result<*void, i32> {
+    if !comInit() { return Result.Err(CO_E_NOTINITIALIZED) }
+    local obj: *void = nil
+    local hr = CoCreateInstance(clsid, nil, CLSCTX_INPROC_SERVER, iid, &obj as *void)
+    if hr != S_OK || obj == nil { return Result.Err(hr) }
+    return Result.Ok(obj)
+}

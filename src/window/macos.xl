@@ -1,0 +1,530 @@
+// The macOS window backend: the functions `src/window/index.xl` calls on a window. The state of a window is a
+// `MacWindow` (macos_record.xl). The geometry, the frame, the classes, the view, the delegate and the text
+// input are in the macos_* modules beside this one. `Window` clears its native handle before it calls
+// `destroy`, so no function here sees a closed window.
+
+from "std" import Option, Result, String
+from "../dpi" import Size, Position, PhysicalSize, PhysicalPosition, LogicalPosition
+from "../error" import OsError, osError
+from "../event" import Theme
+from "../handle" import RawWindowHandle
+from "../image" import Image, Color
+from "../input" import InputState
+from "../monitor" import MonitorInfo
+from "../monitor/macos" import monitorOf
+from "../theme/macos" import themeOfAppearance
+from "../cursor/macos" import releaseLock, dropImage
+from "../platform/macos/app" import app, activateApp
+from "../platform/macos/objc" import NSSize, nsRect, cls, sel, send, nsString, msgP, msgB, msgD, msgI, msgU,
+    msgURetI, msgRetB, msgRetU, msgRect, msgRectUPP, msgRetRect, msgRectUUB, msgSize, msgPoint
+from "../platform/macos/screens" import primaryScreenHeight
+from "index" import WindowAttributes, Fullscreen, WindowLevel, UserAttentionType, TitlebarStyle, BackgroundMaterial,
+    TabbingMode, BUTTONS_ALL
+from "macos_record" import MacWindow, registry, addWindow, retireWindow, setCursorHidden, setRecordAt
+from "macos_classes" import registerClasses
+from "macos_geometry" import scaleOf, scaleForNew, innerSizeOf, outerSizeOf, outerPositionOf, innerPositionOf,
+    topLeftPointOf, pointSizeOf
+from "macos_frame" import styleMaskOf, applyStyle, applyTitlebar, applyButtonsPosition, setButtonsPositionOf,
+    applyBackground, setBackgroundOf, applyMaterial, levelOf, appearanceFor, tabbingIndex, releaseSimple,
+    setFullscreenMode, attachParent, showWindow, clearAttention
+from "macos_ime" import setImeAllowedOf, setImeAreaOf
+
+/// `NSBackingStoreBuffered`.
+const BACKING_BUFFERED: u64 = 2
+
+/// `NSTrackingMouseEnteredAndExited | NSTrackingMouseMoved | NSTrackingActiveAlways |
+/// NSTrackingInVisibleRect`: the pointer's entries, moves and exits over the whole view, also while the
+/// window is not key.
+const TRACKING_OPTIONS: u64 = 0x283
+
+/// `NSWindowSharingNone` and `NSWindowSharingReadOnly`.
+const SHARING_NONE: u64 = 0
+const SHARING_READ_ONLY: u64 = 1
+
+/// `NSWindowCollectionBehaviorCanJoinAllSpaces` and `NSWindowCollectionBehaviorMoveToActiveSpace`.
+const JOIN_ALL_SPACES: u64 = 1
+const MOVE_TO_ACTIVE_SPACE: u64 = 2
+
+/// `NSRequestUserAttentionType`: critical until the user looks, and informational for one bounce.
+const CRITICAL_REQUEST: u64 = 0
+const INFORMATIONAL_REQUEST: u64 = 10
+
+/// The client area of a window without a size: 800 x 600 logical.
+const DEFAULT_WIDTH: f64 = 800.0
+const DEFAULT_HEIGHT: f64 = 600.0
+
+/// The largest client area AppKit is asked for when no maximum is set, in points: no screen is that large.
+const NO_LIMIT: f64 = 10000000.0
+
+/// The record a new window starts from: the attributes it is created with and nothing shown yet.
+fn newRecord(attrs: *WindowAttributes, id: u64, scale: f64) -> *MacWindow {
+    return new MacWindow {
+        id: id,
+        ns: nil,
+        view: nil,
+        delegate: nil,
+        effect: nil,
+        input: new InputState(id),
+        closed: false,
+        title: String(attrs.title),
+        scale: scale,
+        lastWidth: 0,
+        lastHeight: 0,
+        lastX: 0,
+        lastY: 0,
+        resizable: attrs.resizable,
+        decorated: attrs.decorations,
+        buttons: attrs.enabledButtons & BUTTONS_ALL,
+        titlebar: attrs.titlebar,
+        material: BackgroundMaterial.None,
+        transparent: attrs.transparent,
+        background: nil,
+        fullscreen: Fullscreen.Windowed,
+        savedFrame: nsRect(0.0, 0.0, 0.0, 0.0),
+        savedLevel: 0,
+        buttonsSet: false,
+        buttonsX: 0.0,
+        buttonsY: 0.0,
+        occluded: false,
+        theme: Theme.Light,
+        cursorIcon: attrs.cursor,
+        cursorImage: nil,
+        cursorVisible: true,
+        cursorInside: false,
+        imeAllowed: false,
+        marked: String(),
+        markedUtf16: 0,
+        inKeyDown: false,
+        keyText: String(),
+        hasKeyText: false,
+        imeX: 0.0,
+        imeY: 0.0,
+        imeW: 0.0,
+        imeH: 0.0,
+        attention: 0,
+        activates: attrs.active,
+        locked: false
+    }
+}
+
+/// The client area of a new window: the size it was asked for, else 800 x 600 logical.
+fn initialContentSize(size: Option<Size>, scale: f64) -> NSSize {
+    switch size {
+        case Option.Some(s) { return pointSizeOf(s, scale) }
+        case Option.None { return NSSize { width: DEFAULT_WIDTH, height: DEFAULT_HEIGHT } }
+    }
+}
+
+/// A size limit in points, or `none` when the limit is `None`.
+fn limitOf(size: Option<Size>, w: *MacWindow, none: NSSize) -> NSSize {
+    switch size {
+        case Option.Some(s) { return pointSizeOf(s, scaleOf(w)) }
+        case Option.None { return none }
+    }
+}
+
+/// The pointer tracking area of the whole view.
+fn addTrackingArea(view: *void) {
+    local area = msgRectUPP(send(cls("NSTrackingArea"), "alloc"), sel("initWithRect:options:owner:userInfo:"),
+        msgRetRect(view, sel("bounds")), TRACKING_OPTIONS, view, nil)
+    msgP(view, sel("addTrackingArea:"), area)
+    send(area, "autorelease")
+}
+
+/// The light or dark theme the window draws in now.
+fn effectiveTheme(w: *MacWindow) -> Theme {
+    return themeOfAppearance(send(w.ns, "effectiveAppearance"))
+}
+
+// ---- creation and destruction ------------------------------------------------------------------
+
+/// Creates the native window for `attrs` and shows it as the attributes say. The window's input opens last, so what the
+/// creation caused (a resize, a focus change) is not sent as an event.
+export fn create(attrs: *WindowAttributes, id: u64) -> Result<*void, OsError> {
+    local r = registry()
+    if !r.running { return Result.Err(osError("the event loop is not running")) }
+    registerClasses(r)
+    if r.windowClass == nil || r.viewClass == nil || r.delegateClass == nil {
+        return Result.Err(osError("the window classes could not be registered"))
+    }
+    local scale = scaleForNew(attrs.position)
+    local w = newRecord(attrs, id, scale)
+    local size = initialContentSize(attrs.innerSize, scale)
+    local rect = nsRect(0.0, 0.0, size.width, size.height)
+    local ns = msgRectUUB(send(r.windowClass, "alloc"), sel("initWithContentRect:styleMask:backing:defer:"), rect,
+        styleMaskOf(w), BACKING_BUFFERED, false)
+    if ns == nil {
+        delete w
+        return Result.Err(osError("the window could not be created"))
+    }
+    msgB(ns, sel("setReleasedWhenClosed:"), false)
+    local view = msgRect(send(r.viewClass, "alloc"), sel("initWithFrame:"), rect)
+    local del = send(send(r.delegateClass, "alloc"), "init")
+    w.ns = ns
+    w.view = view
+    w.delegate = del
+    setRecordAt(view, r.viewIvar, w)
+    setRecordAt(del, r.delegateIvar, w)
+    msgU(view, sel("setAutoresizingMask:"), 18)
+    msgP(ns, sel("setContentView:"), view)
+    msgP(ns, sel("setDelegate:"), del)
+    local fileType = msgP(cls("NSArray"), sel("arrayWithObject:"), nsString("public.file-url"))
+    msgP(view, sel("registerForDraggedTypes:"), fileType)
+    addTrackingArea(view)
+    msgP(ns, sel("setTitle:"), nsString(attrs.title))
+    setMinInnerSize(w as *void, attrs.minInnerSize)
+    setMaxInnerSize(w as *void, attrs.maxInnerSize)
+    setTheme(w as *void, attrs.preferredTheme)
+    msgI(ns, sel("setLevel:"), levelOf(attrs.windowLevel))
+    applyTitlebar(w)
+    applyBackground(w)
+    switch attrs.position {
+        case Option.Some(p) { msgPoint(ns, sel("setFrameTopLeftPoint:"), topLeftPointOf(p)) }
+        case Option.None { send(ns, "center") }
+    }
+    w.scale = scale
+    w.lastWidth = innerSizeOf(w).width
+    w.lastHeight = innerSizeOf(w).height
+    w.lastX = outerPositionOf(w).x
+    w.lastY = outerPositionOf(w).y
+    addWindow(w)
+    if attrs.visible { showWindow(w) }
+    if attrs.maximized && msgRetB(ns, sel("isZoomed")) == 0 { msgP(ns, sel("zoom:"), nil) }
+    if attrs.fullscreen != Fullscreen.Windowed { setFullscreenMode(w, attrs.fullscreen) }
+    w.input.open()
+    return Result.Ok(w as *void)
+}
+
+/// Ends the native window: its input stops, its cursor lock and hidden cursor end, and its record is kept until the next
+/// pump so that a callback still running can finish. The window sends no event; `Window.close` sends `Destroyed`.
+export fn destroy(native: *void) {
+    local w = native as *MacWindow
+    local r = registry()
+    w.closed = true
+    w.input.close()
+    releaseLock(w)
+    releaseSimple(w)
+    // Only the window under the pointer may have hidden the cursor.
+    if w.cursorInside { setCursorHidden(false) }
+    w.cursorInside = false
+    dropImage(w)
+    // Cleared first: a callback that still arrives finds no window and does nothing.
+    setRecordAt(w.view, r.viewIvar, nil)
+    setRecordAt(w.delegate, r.delegateIvar, nil)
+    msgP(w.ns, sel("setDelegate:"), nil)
+    send(w.ns, "close")
+    send(w.ns, "autorelease")
+    send(w.view, "autorelease")
+    send(w.delegate, "autorelease")
+    if w.effect != nil { send(w.effect, "autorelease") }
+    if w.background != nil { send(w.background, "release") }
+    w.background = nil
+    w.effect = nil
+    w.ns = nil
+    w.view = nil
+    w.delegate = nil
+    retireWindow(w)
+}
+
+// ---- scale and handles -------------------------------------------------------------------------
+
+export fn scaleFactor(native: *void) -> f64 { return scaleOf(native as *MacWindow) }
+
+export fn rawHandle(native: *void) -> RawWindowHandle {
+    local w = native as *MacWindow
+    return RawWindowHandle.AppKit(w.view, w.ns)
+}
+
+// ---- title and frame ----------------------------------------------------------------------------
+
+export fn title(native: *void) -> str { return (native as *MacWindow).title.asStr() }
+
+export fn setTitle(native: *void, title: str) {
+    local w = native as *MacWindow
+    w.title = String(title)
+    msgP(w.ns, sel("setTitle:"), nsString(title))
+}
+
+export fn setDecorations(native: *void, decorations: bool) {
+    local w = native as *MacWindow
+    w.decorated = decorations
+    applyTitlebar(w)
+}
+
+export fn isDecorated(native: *void) -> bool { return (native as *MacWindow).decorated }
+
+export fn setTitlebarStyle(native: *void, style: TitlebarStyle) -> bool {
+    local w = native as *MacWindow
+    w.titlebar = style
+    applyTitlebar(w)
+    return true
+}
+
+export fn setButtonsPosition(native: *void, position: LogicalPosition) -> bool {
+    setButtonsPositionOf(native as *MacWindow, position)
+    return true
+}
+
+export fn setEnabledButtons(native: *void, buttons: u32) -> bool {
+    local w = native as *MacWindow
+    w.buttons = buttons & BUTTONS_ALL
+    applyStyle(w)
+    applyButtonsPosition(w)
+    return true
+}
+
+export fn enabledButtons(native: *void) -> u32 { return (native as *MacWindow).buttons }
+
+/// AppKit has no window icon: the Dock icon belongs to the application. False says so.
+export fn setIcon(native: *void, icon: *Image) -> bool { return false }
+
+export fn setDocumentEdited(native: *void, edited: bool) -> bool {
+    msgB((native as *MacWindow).ns, sel("setDocumentEdited:"), edited)
+    return true
+}
+
+export fn setRepresentedFile(native: *void, path: str) -> bool {
+    msgP((native as *MacWindow).ns, sel("setRepresentedFilename:"), nsString(path))
+    return true
+}
+
+export fn setTabbingMode(native: *void, mode: TabbingMode) -> bool {
+    msgI((native as *MacWindow).ns, sel("setTabbingMode:"), tabbingIndex(mode))
+    return true
+}
+
+// ---- look ------------------------------------------------------------------------------------------
+
+/// `None` follows the system; the theme the window draws in is kept for `theme`.
+export fn setTheme(native: *void, theme: Option<Theme>) {
+    local w = native as *MacWindow
+    msgP(w.ns, sel("setAppearance:"), appearanceFor(theme))
+    switch theme {
+        case Option.Some(t) { w.theme = t }
+        case Option.None { w.theme = effectiveTheme(w) }
+    }
+}
+
+export fn theme(native: *void) -> Theme { return (native as *MacWindow).theme }
+
+export fn setTransparent(native: *void, transparent: bool) -> bool {
+    local w = native as *MacWindow
+    w.transparent = transparent
+    applyBackground(w)
+    return true
+}
+
+export fn setOpacity(native: *void, opacity: f64) -> bool {
+    msgD((native as *MacWindow).ns, sel("setAlphaValue:"), opacity)
+    return true
+}
+
+export fn setBackgroundColor(native: *void, color: Color) -> bool {
+    setBackgroundOf(native as *MacWindow, color)
+    return true
+}
+
+export fn setBackgroundMaterial(native: *void, material: BackgroundMaterial) -> bool {
+    local w = native as *MacWindow
+    w.material = material
+    applyMaterial(w)
+    return true
+}
+
+export fn setShadow(native: *void, shadow: bool) -> bool {
+    msgB((native as *MacWindow).ns, sel("setHasShadow:"), shadow)
+    return true
+}
+
+/// A protected window is read by no screenshot and no screen sharing (`NSWindowSharingNone`).
+export fn setContentProtected(native: *void, protected: bool) -> bool {
+    msgU((native as *MacWindow).ns, sel("setSharingType:"), protected ? SHARING_NONE : SHARING_READ_ONLY)
+    return true
+}
+
+// ---- size and position -------------------------------------------------------------------------
+
+export fn innerSize(native: *void) -> PhysicalSize { return innerSizeOf(native as *MacWindow) }
+
+export fn outerSize(native: *void) -> PhysicalSize { return outerSizeOf(native as *MacWindow) }
+
+export fn requestInnerSize(native: *void, size: Size) -> bool {
+    local w = native as *MacWindow
+    local before = innerSizeOf(w)
+    msgSize(w.ns, sel("setContentSize:"), pointSizeOf(size, scaleOf(w)))
+    local after = innerSizeOf(w)
+    return before.width != after.width || before.height != after.height
+}
+
+export fn setMinInnerSize(native: *void, size: Option<Size>) {
+    local w = native as *MacWindow
+    msgSize(w.ns, sel("setContentMinSize:"), limitOf(size, w, NSSize { width: 0.0, height: 0.0 }))
+}
+
+export fn setMaxInnerSize(native: *void, size: Option<Size>) {
+    local w = native as *MacWindow
+    msgSize(w.ns, sel("setContentMaxSize:"), limitOf(size, w, NSSize { width: NO_LIMIT, height: NO_LIMIT }))
+}
+
+export fn setResizeIncrements(native: *void, step: Option<Size>) -> bool {
+    local w = native as *MacWindow
+    msgSize(w.ns, sel("setContentResizeIncrements:"), limitOf(step, w, NSSize { width: 1.0, height: 1.0 }))
+    return true
+}
+
+export fn setAspectRatio(native: *void, ratio: Option<Size>) -> bool {
+    local w = native as *MacWindow
+    msgSize(w.ns, sel("setContentAspectRatio:"), limitOf(ratio, w, NSSize { width: 0.0, height: 0.0 }))
+    return true
+}
+
+export fn innerPosition(native: *void) -> PhysicalPosition { return innerPositionOf(native as *MacWindow) }
+
+export fn outerPosition(native: *void) -> PhysicalPosition { return outerPositionOf(native as *MacWindow) }
+
+export fn setOuterPosition(native: *void, position: Position) {
+    msgPoint((native as *MacWindow).ns, sel("setFrameTopLeftPoint:"), topLeftPointOf(position))
+}
+
+/// The screen the window is mostly on; the main one when it is on none.
+export fn currentMonitor(native: *void) -> Option<MonitorInfo> {
+    local w = native as *MacWindow
+    local screen = send(w.ns, "screen")
+    if screen == nil { screen = send(cls("NSScreen"), "mainScreen") }
+    if screen == nil { return Option.None }
+    local first = msgU(send(cls("NSScreen"), "screens"), sel("objectAtIndex:"), 0)
+    return Option.Some(monitorOf(screen, screen == first, primaryScreenHeight()))
+}
+
+export fn setResizable(native: *void, resizable: bool) {
+    local w = native as *MacWindow
+    w.resizable = resizable
+    applyStyle(w)
+}
+
+export fn isResizable(native: *void) -> bool { return (native as *MacWindow).resizable }
+
+export fn setMovable(native: *void, movable: bool) -> bool {
+    msgB((native as *MacWindow).ns, sel("setMovable:"), movable)
+    return true
+}
+
+/// Moves the window with the event being handled (a mouse press). False when there is none.
+export fn dragWindow(native: *void) -> bool {
+    local w = native as *MacWindow
+    local event = send(app(), "currentEvent")
+    if event == nil { return false }
+    msgP(w.ns, sel("performWindowDragWithEvent:"), event)
+    return true
+}
+
+// ---- state -------------------------------------------------------------------------------------------
+
+/// A window shown without `active` is only ordered front, so showing it takes no focus.
+export fn setVisible(native: *void, visible: bool) {
+    local w = native as *MacWindow
+    if visible {
+        showWindow(w)
+    } else {
+        msgP(w.ns, sel("orderOut:"), nil)
+    }
+}
+
+export fn isVisible(native: *void) -> bool { return msgRetB((native as *MacWindow).ns, sel("isVisible")) != 0 }
+
+export fn setMinimized(native: *void, minimized: bool) {
+    local w = native as *MacWindow
+    if minimized {
+        msgP(w.ns, sel("miniaturize:"), nil)
+    } else {
+        msgP(w.ns, sel("deminiaturize:"), nil)
+    }
+}
+
+export fn isMinimized(native: *void) -> bool { return msgRetB((native as *MacWindow).ns, sel("isMiniaturized")) != 0 }
+
+/// `zoom:` toggles between the standard frame and the user's, so it is called only when the state differs.
+export fn setMaximized(native: *void, maximized: bool) {
+    local w = native as *MacWindow
+    if (msgRetB(w.ns, sel("isZoomed")) != 0) != maximized { msgP(w.ns, sel("zoom:"), nil) }
+}
+
+export fn isMaximized(native: *void) -> bool { return msgRetB((native as *MacWindow).ns, sel("isZoomed")) != 0 }
+
+export fn setFullscreen(native: *void, mode: Fullscreen) {
+    local w = native as *MacWindow
+    setFullscreenMode(w, mode)
+    applyTitlebar(w)
+}
+
+export fn fullscreen(native: *void) -> Fullscreen { return (native as *MacWindow).fullscreen }
+
+/// In `Simple` fullscreen the level is the one above the menu bar; the requested level is kept for when it ends.
+export fn setWindowLevel(native: *void, level: WindowLevel) {
+    local w = native as *MacWindow
+    if w.fullscreen == Fullscreen.Simple {
+        w.savedLevel = levelOf(level)
+        return
+    }
+    msgI(w.ns, sel("setLevel:"), levelOf(level))
+}
+
+export fn setVisibleOnAllWorkspaces(native: *void, everywhere: bool) -> bool {
+    local w = native as *MacWindow
+    local behavior = msgRetU(w.ns, sel("collectionBehavior"))
+    if everywhere {
+        behavior = (behavior & ~MOVE_TO_ACTIVE_SPACE) | JOIN_ALL_SPACES
+    } else {
+        behavior = behavior & ~JOIN_ALL_SPACES
+    }
+    msgU(w.ns, sel("setCollectionBehavior:"), behavior)
+    return true
+}
+
+export fn setParent(native: *void, parent: *void) -> bool {
+    attachParent(native as *MacWindow, parent as *MacWindow)
+    return true
+}
+
+export fn focus(native: *void) {
+    activateApp()
+    msgP((native as *MacWindow).ns, sel("makeKeyAndOrderFront:"), nil)
+}
+
+export fn hasFocus(native: *void) -> bool { return msgRetB((native as *MacWindow).ns, sel("isKeyWindow")) != 0 }
+
+/// The Dock icon bounces until the user looks at the window (`Critical`) or once (`Informational`). `None`
+/// stops the request.
+export fn requestUserAttention(native: *void, kind: Option<UserAttentionType>) {
+    local w = native as *MacWindow
+    clearAttention(w)
+    switch kind {
+        case Option.None { }
+        case Option.Some(k) {
+            switch k {
+                case UserAttentionType.Critical {
+                    w.attention = msgURetI(app(), sel("requestUserAttention:"), CRITICAL_REQUEST)
+                }
+                case UserAttentionType.Informational {
+                    w.attention = msgURetI(app(), sel("requestUserAttention:"), INFORMATIONAL_REQUEST)
+                }
+            }
+        }
+    }
+}
+
+// ---- cursor and input ----------------------------------------------------------------------------
+
+/// Clicks go through the window when `hit` is false.
+export fn setCursorHitTest(native: *void, hit: bool) -> bool {
+    msgB((native as *MacWindow).ns, sel("setIgnoresMouseEvents:"), !hit)
+    return true
+}
+
+export fn setImeAllowed(native: *void, allowed: bool) {
+    setImeAllowedOf(native as *MacWindow, allowed)
+}
+
+export fn setImeCursorArea(native: *void, position: Position, size: Size) {
+    setImeAreaOf(native as *MacWindow, position, size)
+}

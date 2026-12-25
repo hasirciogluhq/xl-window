@@ -1,0 +1,99 @@
+// The delegate of each window (XLWindowDelegate): the close request, the resize, the move, the focus, the
+// scale, the occlusion and the native fullscreen. Each sends its event through the window's InputState, which
+// sends nothing once the window is closed. After an event the window may be closed, so each method checks
+// `closed` before it touches AppKit again.
+
+from "../core" import redrawNow
+from "../event" import WindowEvent
+from "index" import Fullscreen
+from "../platform/macos/objc" import sel, msgRetU, msgRetB
+from "../cursor/macos" import releaseLock
+from "macos_record" import MacWindow, delegateState
+from "macos_geometry" import scaleOf, innerSizeOf, outerPositionOf
+from "macos_frame" import applyButtonsPosition, inNativeFullscreen, clearAttention
+
+/// `NSWindowOcclusionStateVisible`.
+const OCCLUSION_VISIBLE = 2
+
+/// Sends `Resized` when the client area changed size since the last time.
+export fn checkResize(w: *MacWindow) {
+    local s = innerSizeOf(w)
+    if s.width == w.lastWidth && s.height == w.lastHeight { return }
+    w.lastWidth = s.width
+    w.lastHeight = s.height
+    w.input.emit(WindowEvent.Resized(s))
+}
+
+export fn delShouldClose(obj: *void, cmd: *void, sender: *void) -> u8 {
+    local w = delegateState(obj)
+    // The window stays open: the application closes it on this event.
+    if w != nil { w.input.emit(WindowEvent.CloseRequested) }
+    return 0
+}
+
+export fn delDidResize(obj: *void, cmd: *void, n: *void) {
+    local w = delegateState(obj)
+    if w == nil { return }
+    checkResize(w)
+    if w.closed { return }
+    applyButtonsPosition(w)
+    if msgRetB(w.ns, sel("inLiveResize")) != 0 { redrawNow(w.id) }
+}
+
+export fn delDidMove(obj: *void, cmd: *void, n: *void) {
+    local w = delegateState(obj)
+    if w == nil { return }
+    local p = outerPositionOf(w)
+    if p.x == w.lastX && p.y == w.lastY { return }
+    w.lastX = p.x
+    w.lastY = p.y
+    w.input.emit(WindowEvent.Moved(p))
+}
+
+export fn delDidBecomeKey(obj: *void, cmd: *void, n: *void) {
+    local w = delegateState(obj)
+    if w == nil { return }
+    clearAttention(w)
+    w.input.setFocused(true)
+}
+
+/// The focus is lost: a cursor lock ends, since the window no longer owns the pointer. The modifiers are reset
+/// by `setFocused`.
+export fn delDidResignKey(obj: *void, cmd: *void, n: *void) {
+    local w = delegateState(obj)
+    if w == nil { return }
+    releaseLock(w)
+    w.input.setFocused(false)
+}
+
+/// The window moved to a screen with another scale factor: the scale event comes before the `Resized` it causes.
+export fn delBackingChanged(obj: *void, cmd: *void, n: *void) {
+    local w = delegateState(obj)
+    if w == nil { return }
+    local s = scaleOf(w)
+    if s == w.scale { return }
+    w.scale = s
+    w.input.emit(WindowEvent.ScaleFactorChanged(s, innerSizeOf(w)))
+    if w.closed { return }
+    checkResize(w)
+}
+
+export fn delOcclusionChanged(obj: *void, cmd: *void, n: *void) {
+    local w = delegateState(obj)
+    if w == nil { return }
+    local hidden = (msgRetU(w.ns, sel("occlusionState")) & OCCLUSION_VISIBLE) == 0
+    if hidden == w.occluded { return }
+    w.occluded = hidden
+    w.input.emit(WindowEvent.Occluded(hidden))
+}
+
+/// The native fullscreen changed, also when the user leaves it with the title bar: the state follows AppKit, except for
+/// `Simple`, which the backend ends itself. The title bar was laid out again, so the buttons are placed again.
+export fn delFullscreenChanged(obj: *void, cmd: *void, n: *void) {
+    local w = delegateState(obj)
+    if w == nil { return }
+    if w.fullscreen != Fullscreen.Simple {
+        w.fullscreen = inNativeFullscreen(w) ? Fullscreen.Borderless : Fullscreen.Windowed
+    }
+    applyButtonsPosition(w)
+}

@@ -1,0 +1,155 @@
+// The hidden window of the Windows services and the end of their life. The window receives the callbacks of the tray
+// icons, WM_HOTKEY and the TaskbarCreated broadcast, which belong to no window of the application.
+//
+// The window is made on the first use, on the thread of the event loop. A service that holds something of the system
+// says so with `atRelease`; the shutdown of the loop calls `releaseServices` once, and from then on every service
+// refuses to work.
+
+from "std" import Vec
+from "wide" import toWide
+from "../../handle" import RawWindowHandle
+import * from "win32"
+
+/// The callback message of the tray icons (uCallbackMessage of NOTIFYICONDATAW).
+export const WM_TRAY = 0x8010
+
+const WM_HOTKEY = 0x0312
+const WS_EX_TOOLWINDOW = 0x00000080
+const MSGFLT_ALLOW = 1
+
+@library("user32") declare fn RegisterWindowMessageW(name: *u16) -> u32
+@library("user32")
+declare fn ChangeWindowMessageFilterEx(hwnd: *void, msg: u32, action: u32, status: *void) -> i32
+
+/// The window of the services, nil until `messageWindow` made it.
+global gMessageWindow: *void = nil
+/// The atom of its class, 0 while the class is not registered.
+global gClassAtom: u16 = 0
+/// The number of the TaskbarCreated message, 0 while it is not known.
+global gTaskbarCreated: u32 = 0
+global gTrayHandler: fn(u32, u32, u32) = nil
+global gHotkeyHandler: fn(u32) = nil
+global gTaskbarHandler: fn() = nil
+/// What `releaseServices` has to run, in the order it was added; nil while there is nothing.
+global gReleases: *Vec<fn()> = nil
+global gReleased: bool = false
+
+/// Sets the handler of the tray callbacks: the icon id, the event (NIN_SELECT, WM_CONTEXTMENU...) and the anchor,
+/// x in the low and y in the high word.
+export fn setTrayHandler(handler: fn(u32, u32, u32)) { gTrayHandler = handler }
+
+/// Sets the handler of WM_HOTKEY; it gets the hotkey id.
+export fn setHotkeyHandler(handler: fn(u32)) { gHotkeyHandler = handler }
+
+/// Sets the handler of the TaskbarCreated broadcast: the Explorer started again, so every tray icon is added anew.
+export fn setTaskbarHandler(handler: fn()) { gTaskbarHandler = handler }
+
+/// Has `releaseServices` call `release`. The newest is called first, so a service goes before what it was built on.
+export fn atRelease(release: fn()) {
+    if gReleased { return }
+    if gReleases == nil { gReleases = new Vec<fn()>() }
+    gReleases.push(release)
+}
+
+/// True after `releaseServices`: a service must not take anything of the system any more.
+export fn servicesReleased() -> bool { return gReleased }
+
+/// Gives back everything the services hold: the tray icons, the global shortcuts, COM, and the hidden window. The
+/// shutdown of the loop calls it once, on the thread of the loop, after the windows are closed.
+export fn releaseServices() {
+    if gReleased { return }
+    if gReleases != nil {
+        while !gReleases.isEmpty() {
+            local release = gReleases.pop()
+            release()
+        }
+        delete gReleases
+        gReleases = nil
+    }
+    gReleased = true
+    if gMessageWindow != nil { DestroyWindow(gMessageWindow) }
+    if gClassAtom != 0 { UnregisterClassW(gClassAtom as usize as *u16, GetModuleHandleW(nil)) }
+    gClassAtom = 0
+}
+
+/// The window of a handle, nil when it is not a Win32 one.
+export fn hwndOf(window: RawWindowHandle) -> *void {
+    switch window {
+        case RawWindowHandle.Win32(hwnd, inst) { return hwnd }
+        case RawWindowHandle.AppKit, RawWindowHandle.Xlib, RawWindowHandle.Wayland, RawWindowHandle.Unavailable {
+            return nil
+        }
+    }
+}
+
+/// The window of the services, made on the first call. Nil when it cannot be made and after `releaseServices`.
+/// Call it on the thread of the event loop only.
+export fn messageWindow() -> *void {
+    if gMessageWindow != nil || gReleased { return gMessageWindow }
+    local inst = GetModuleHandleW(nil)
+    if gClassAtom == 0 {
+        local name = toWide("xl-window-services")
+        local wc = WndClassExW {
+            cbSize: sizeOf(WndClassExW) as u32,
+            style: 0,
+            lpfnWndProc: serviceProc as usize,
+            cbClsExtra: 0,
+            cbWndExtra: 0,
+            hInstance: inst,
+            hIcon: nil,
+            hCursor: nil,
+            hbrBackground: nil,
+            lpszMenuName: nil,
+            lpszClassName: name.get(0),
+            hIconSm: nil
+        }
+        gClassAtom = RegisterClassExW(&wc)
+        if gClassAtom == 0 { return nil }
+    }
+    // A hidden top-level window: a message-only window receives no broadcast, so TaskbarCreated would never arrive, and
+    // it cannot come to the foreground, which the menu of a tray icon needs to close when the user clicks elsewhere.
+    local hwnd = CreateWindowExW(WS_EX_TOOLWINDOW, gClassAtom as usize as *u16, nil, WS_POPUP, 0, 0, 0, 0, nil, nil,
+        inst, nil)
+    if hwnd == nil { return nil }
+    local broadcast = toWide("TaskbarCreated")
+    gTaskbarCreated = RegisterWindowMessageW(broadcast.get(0))
+    // An elevated process gets the message of the Explorer, which is not elevated, only when it asks for it.
+    if gTaskbarCreated != 0 { ChangeWindowMessageFilterEx(hwnd, gTaskbarCreated, MSGFLT_ALLOW, nil) }
+    gMessageWindow = hwnd
+    return hwnd
+}
+
+/// The window procedure of the services. Windows calls it with the C convention, which only an `export(c)` function
+/// has.
+export(c) fn serviceProc(hwnd: *void, msg: u32, wp: usize, lp: isize) -> isize {
+    switch msg {
+        case WM_TRAY {
+            // Version 4 callbacks: the event is in the low word of lParam, the icon id in the high word.
+            local bits = lp as usize
+            local handler = gTrayHandler
+            if handler != nil {
+                handler(((bits >> 16) & 0xFFFF) as u32, (bits & 0xFFFF) as u32, (wp & 0xFFFFFFFF) as u32)
+            }
+            return 0
+        }
+        case WM_HOTKEY {
+            local handler = gHotkeyHandler
+            if handler != nil { handler((wp & 0xFFFFFFFF) as u32) }
+            return 0
+        }
+        // Tools that end a program politely (taskkill) send WM_CLOSE to every top-level window. The windows of the
+        // application answer it; DefWindowProcW would destroy this one while the services still use it.
+        case WM_CLOSE { return 0 }
+        case WM_DESTROY {
+            gMessageWindow = nil
+            return 0
+        }
+        default { }
+    }
+    if msg == gTaskbarCreated && msg != 0 {
+        local handler = gTaskbarHandler
+        if handler != nil { handler() }
+        return 0
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp)
+}

@@ -1,0 +1,47 @@
+// The icon of the application in the macOS Dock, and the button of a window in the Windows task bar.
+//
+// Every function returns false when the platform cannot do it. To bounce the icon use `Window.requestUserAttention`.
+
+from "../handle" import RawWindowHandle
+from "../image" import Image
+from "../menu" import Menu
+#if os == "macos"
+import "macos" as backend
+#elif os == "windows"
+import "windows" as backend
+#elif os == "linux"
+import "linux" as backend
+#endif
+
+/// The progress shown on the icon.
+export enum Progress {
+    None
+    /// Something runs and its length is not known.
+    Indeterminate
+    /// From 0.0 to 1.0.
+    Normal(f64)
+    /// Stopped by the user, at this value.
+    Paused(f64)
+    /// Failed at this value.
+    Failed(f64)
+}
+
+/// Replaces the Dock icon while the application runs (macOS); `nil` restores it.
+export fn setDockIcon(icon: *Image) -> bool { return backend.setIcon(icon) }
+
+/// A short text on the icon, for example a count; "" removes it (macOS).
+export fn setDockBadge(text: str) -> bool { return backend.setBadge(text) }
+
+/// The small image over the task bar button (Windows); `nil` removes it.
+export fn setTaskbarOverlay(window: RawWindowHandle, icon: *Image, description: str) -> bool {
+    return backend.setOverlay(window, icon, description)
+}
+
+/// Draws a progress bar on the Dock icon (macOS, where `window` is not used) or on the task bar button of `window` (Windows).
+export fn setDockProgress(window: RawWindowHandle, progress: Progress) -> bool { return backend.setProgress(window, progress) }
+
+/// Items above the standard ones in the menu of the Dock icon (macOS); `nil` removes them.
+export fn setDockMenu(menu: *Menu) -> bool { return backend.setMenu(menu) }
+
+/// False takes the application out of the Dock and the application switcher (macOS): a program that lives in the menu bar.
+export fn setDockVisible(visible: bool) -> bool { return backend.setVisible(visible) }

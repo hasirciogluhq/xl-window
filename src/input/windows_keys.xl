@@ -1,0 +1,230 @@
+// Keyboard of a Windows window: the key messages, the text they type and the modifiers. `InputState` keeps the rules.
+//
+// `TranslateMessage` runs before a key message is dispatched and posts the text as WM_CHAR; a dead key and an AltGr
+// combination are resolved there. So the text of a key is taken from the queue, never computed a second time: ToUnicode
+// would change the dead-key state the system keeps. WM_CHAR without a key (Alt and digits on the keypad, text that
+// another program injects) reaches `handleChar`.
+
+from "std" import Option, fromParts
+import "../core" as core
+from "index" import logicalKeyOf
+from "keyboard" import PhysicalKey, KeyCode, Key, MOD_SHIFT, MOD_CONTROL, MOD_ALT, MOD_SUPER, MODKEY_LSHIFT,
+    MODKEY_RSHIFT, MODKEY_LCONTROL, MODKEY_RCONTROL, MODKEY_LALT, MODKEY_RALT, MODKEY_LSUPER, MODKEY_RSUPER
+from "keymap/windows" import windowsScanCodeToKey, windowsVirtualKeyToNamed
+from "../platform/windows/state" import WinState, stillOpen
+from "../platform/windows/text" import utf16ToUtf8
+import * from "../platform/windows/win32"
+
+@library("user32") declare fn GetMessageTime() -> i32
+@library("user32") declare fn MapVirtualKeyW(code: u32, kind: u32) -> u32
+
+const WM_QUIT: u32 = 0x0012
+const PM_NOREMOVE: u32 = 0
+/// MapVirtualKeyW: a virtual key to its scan code, with the E0 or E1 prefix in the second byte.
+const MAPVK_VK_TO_VSC_EX: u32 = 4
+/// ToUnicode leaves the dead-key state of the system alone (Windows 10 1607 and later).
+const KEEP_KEY_STATE: u32 = 4
+/// The key the input method took for itself.
+const VK_PROCESSKEY: u32 = 0xE5
+/// Injected text: the characters come as WM_CHAR.
+const VK_PACKET: u32 = 0xE7
+const VK_SNAPSHOT: u32 = 0x2C
+/// Bit 24 of the lParam of a key message: the key has the E0 prefix.
+const EXTENDED_BIT: isize = 0x1000000
+
+/// Control is down only because the layout sends it before AltGr.
+global gFakeControl: bool = false
+/// The dead key that went down last and its character: the release has the same logical key.
+global gDeadKey: u32 = 0
+global gDeadChar: u16 = 0
+
+/// The characters a key press typed, as the queue held them.
+struct Typed {
+    units: [u16; 16]
+    len: usize
+    /// The character of a dead key, 0 for none.
+    dead: u16
+}
+
+// ---- modifiers --------------------------------------------------------------------------------
+
+/// True while the key `vk` is down, as of the message being handled.
+fn keyDown(vk: i32) -> bool { return ((GetKeyState(vk) as u16) & 0x8000) != 0 }
+
+fn controlDown() -> bool {
+    if !keyDown(VK_RMENU) { gFakeControl = false }
+    return gFakeControl ? keyDown(VK_RCONTROL) : keyDown(VK_CONTROL)
+}
+
+/// Sends `ModifiersChanged` when the modifier keys that are down differ from the last ones.
+export fn syncModifiers(st: *WinState) {
+    local mods: u32 = 0
+    local sides: u32 = 0
+    if controlDown() { mods = mods | MOD_CONTROL }
+    if keyDown(VK_SHIFT) { mods = mods | MOD_SHIFT }
+    if keyDown(VK_MENU) { mods = mods | MOD_ALT }
+    if keyDown(VK_LWIN) || keyDown(VK_RWIN) { mods = mods | MOD_SUPER }
+    if keyDown(VK_LSHIFT) { sides = sides | MODKEY_LSHIFT }
+    if keyDown(VK_RSHIFT) { sides = sides | MODKEY_RSHIFT }
+    if keyDown(VK_LCONTROL) && !gFakeControl { sides = sides | MODKEY_LCONTROL }
+    if keyDown(VK_RCONTROL) { sides = sides | MODKEY_RCONTROL }
+    if keyDown(VK_LMENU) { sides = sides | MODKEY_LALT }
+    if keyDown(VK_RMENU) { sides = sides | MODKEY_RALT }
+    if keyDown(VK_LWIN) { sides = sides | MODKEY_LSUPER }
+    if keyDown(VK_RWIN) { sides = sides | MODKEY_RSUPER }
+    st.input.setModifiers(mods, sides)
+}
+
+/// A layout with AltGr sends a left Control right before the right Alt, with the same time. No key was pressed for it.
+fn isFakeControl(st: *WinState, vk: u32, lp: isize) -> bool {
+    if vk != VK_CONTROL || (lp & EXTENDED_BIT) != 0 { return false }
+    local next = WinMsg { hwnd: nil, message: 0, wParam: 0, lParam: 0, time: 0, pt: WinPoint { x: 0, y: 0 } }
+    if PeekMessageW(&next, st.hwnd, WM_KEYDOWN, WM_SYSKEYUP, PM_NOREMOVE) == 0 { return false }
+    if next.message == WM_QUIT { return false }
+    return next.wParam == VK_MENU && (next.lParam & EXTENDED_BIT) != 0 && next.time == GetMessageTime() as u32
+}
+
+// ---- text -------------------------------------------------------------------------------------
+
+/// Takes the characters of the key press being handled out of the queue.
+fn takeTyped(hwnd: *void) -> Typed {
+    local typed = Typed { units: [0; 16], len: 0, dead: 0 }
+    local m = WinMsg { hwnd: nil, message: 0, wParam: 0, lParam: 0, time: 0, pt: WinPoint { x: 0, y: 0 } }
+    while PeekMessageW(&m, hwnd, WM_CHAR, WM_DEADCHAR, PM_REMOVE) != 0 {
+        if m.message == WM_QUIT {
+            // PeekMessageW gives WM_QUIT whatever the filter says; it belongs to the loop.
+            PostQuitMessage(m.wParam as i32)
+            break
+        }
+        if m.message == WM_DEADCHAR {
+            typed.dead = m.wParam as u16
+        } else if typed.len < 16 {
+            typed.units[typed.len] = m.wParam as u16
+            typed.len += 1
+        }
+    }
+    return typed
+}
+
+/// The event text of `len` units, "" for none and for a control character (Ctrl and a letter, Enter, Tab).
+fn textOf(units: *u16, len: usize) -> str {
+    if len == 0 || units[0] < 0x20 || units[0] == 0x7F { return "" }
+    // Three bytes per unit at most, and the NUL.
+    local utf8: [u8; 49] = [0; 49]
+    local n = utf16ToUtf8(units, len, &utf8[0], 49)
+    return core.intern(fromParts(&utf8[0], n))
+}
+
+/// The units are one character, not what a failed dead key and the next key gave together.
+fn isOneCharacter(typed: *Typed) -> bool {
+    return typed.len == 1 || (typed.len == 2 && (typed.units[0] & 0xFC00) == 0xD800)
+}
+
+/// What ToUnicode gives for the key with the modifiers in `state`, `None` without a character.
+fn characterOf(vk: u32, sc: u32, state: *u8) -> Option<Key> {
+    local units: [u16; 8] = [0; 8]
+    local n = ToUnicode(vk, sc, state, &units[0], 8, KEEP_KEY_STATE)
+    if n < 0 { return Option.Some(Key.Dead(units[0] as u32)) }
+    local text = textOf(&units[0], n as usize)
+    return text.len > 0 ? Option.Some(Key.Character(text)) : Option.None
+}
+
+/// The character the layout has on a key, with Shift and Caps Lock but without Control and Alt: Ctrl+Q is the logical
+/// key "q" of the layout. With Control and Alt together the key may have an AltGr character, which comes first.
+fn layoutKey(vk: u32, sc: u32) -> Key {
+    local state: [u8; 256] = [0; 256]
+    GetKeyboardState(&state[0])
+    if keyDown(VK_CONTROL) && keyDown(VK_MENU) {
+        switch characterOf(vk, sc, &state[0]) {
+            case Option.Some(k) { return k }
+            case Option.None { }
+        }
+    }
+    for held in [VK_CONTROL as usize, VK_LCONTROL, VK_RCONTROL, VK_MENU, VK_LMENU, VK_RMENU] { state[*held] = 0 }
+    switch characterOf(vk, sc, &state[0]) {
+        case Option.Some(k) { return k }
+        case Option.None { }
+    }
+    switch windowsVirtualKeyToNamed(vk) {
+        case Option.Some(name) { return Key.Named(name) }
+        case Option.None { return Key.Unidentified(vk) }
+    }
+}
+
+// ---- messages ---------------------------------------------------------------------------------
+
+/// The physical key of a key message. Pause comes with the scan code of NumLock, so its virtual key decides. A program
+/// that injects keys may leave the scan code out; the layout then tells it.
+fn physicalOf(vk: u32, lp: isize) -> PhysicalKey {
+    if vk == VK_PAUSE { return PhysicalKey.Code(KeyCode.Pause) }
+    local sc = ((lp >> 16) & 0xFF) as u32
+    local extended = (lp & EXTENDED_BIT) != 0
+    if sc == 0 {
+        local mapped = MapVirtualKeyW(vk, MAPVK_VK_TO_VSC_EX)
+        sc = mapped & 0xFF
+        extended = (mapped >> 8) != 0
+    }
+    return windowsScanCodeToKey(sc, extended)
+}
+
+/// The logical key of a press or a release of `vk`; `typed` is what a press typed.
+fn logicalOf(physical: PhysicalKey, vk: u32, sc: u32, typed: *Typed, text: str) -> Key {
+    if typed.dead != 0 {
+        gDeadKey = vk
+        gDeadChar = typed.dead
+        return Key.Dead(typed.dead as u32)
+    }
+    if gDeadKey == vk {
+        gDeadKey = 0
+        return Key.Dead(gDeadChar as u32)
+    }
+    if text.len > 0 && isOneCharacter(typed) { return logicalKeyOf(physical, Key.Character(text)) }
+    return logicalKeyOf(physical, layoutKey(vk, sc))
+}
+
+/// WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN or WM_SYSKEYUP. A key with Alt types no text, as in every Windows text field.
+export fn handleKey(st: *WinState, msg: u32, wp: usize, lp: isize) {
+    local vk = wp as u32
+    if vk == VK_PROCESSKEY || vk == VK_PACKET { return }
+    local down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN
+    if isFakeControl(st, vk, lp) {
+        gFakeControl = down
+        return
+    }
+    local typed = Typed { units: [0; 16], len: 0, dead: 0 }
+    if down { typed = takeTyped(st.hwnd) }
+    // PeekMessageW also runs the messages other threads sent, whose events may have closed the window.
+    if !stillOpen(st) { return }
+    syncModifiers(st)
+
+    local physical = physicalOf(vk, lp)
+    local text = textOf(&typed.units[0], typed.len)
+    local logical = logicalOf(physical, vk, ((lp >> 16) & 0xFF) as u32, &typed, text)
+    // Windows sends only the release of Print Screen.
+    if vk == VK_SNAPSHOT && !down && !st.input.held[KeyCode.PrintScreen as usize] {
+        st.input.key(physical, logical, "", true)
+    }
+    st.input.key(physical, logical, text, down)
+}
+
+/// WM_CHAR without a key message: the text is sent as a press and a release of an unidentified key. A character above
+/// U+FFFF comes in two messages.
+export fn handleChar(st: *WinState, wp: usize) {
+    local unit = wp as u16
+    if (unit & 0xFC00) == 0xD800 {
+        st.highSurrogate = unit
+        return
+    }
+    local units: [u16; 2] = [unit, 0]
+    local len: usize = 1
+    if (unit & 0xFC00) == 0xDC00 && st.highSurrogate != 0 {
+        units = [st.highSurrogate, unit]
+        len = 2
+    }
+    st.highSurrogate = 0
+    local text = textOf(&units[0], len)
+    if text.len == 0 { return }
+    local physical = PhysicalKey.Unidentified(0)
+    st.input.key(physical, Key.Character(text), text, true)
+    st.input.key(physical, Key.Character(text), "", false)
+}

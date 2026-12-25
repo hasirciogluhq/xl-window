@@ -1,0 +1,163 @@
+// The macOS menus: the NSMenu objects a `Menu` becomes, and the events their items send. No menu is opened: the actions
+// run through `performActionForItemAtIndex:`, and the events are recorded by a handler of the loop core.
+
+#if os == "macos"
+from "std" import assert, Option
+import "../src/core" as core
+from "../src/event" import AppEvent, StartCause
+from "../src/menu" import Menu, StandardAction
+import "../src/menu" as api
+import "../src/menu/macos" as backend
+from "../src/platform/macos/app" import app, initApp
+from "../src/platform/macos/objc" import send, sel, msgI, msgRetI, msgRetU, msgRetB, strOf, objc_autoreleasePoolPush,
+    objc_autoreleasePoolPop
+
+global gMenuId: u32 = 0
+
+fn record(m: *core.Message) {
+    switch *m {
+        case core.Message.App(ev) {
+            switch ev {
+                case AppEvent.MenuItem(id) { gMenuId = id }
+                default { }
+            }
+        }
+        default { }
+    }
+}
+
+fn startCause() -> StartCause { return StartCause.Init }
+
+/// Starts the recording: the events of the menus arrive in `gMenuId`.
+fn startRecording() {
+    gMenuId = 0
+    core.start(record, startCause)
+}
+
+/// The item at `index` of `ns`.
+fn itemAt(ns: *void, index: i64) -> *void { return msgI(ns, sel("itemAtIndex:"), index) }
+
+/// The key equivalent of an item, valid in its autorelease pool.
+fn keyOf(item: *void) -> str { return strOf(send(item, "keyEquivalent")) }
+
+@test fn aCommandKeepsItsIdShortcutAndTitle() {
+    local pool = objc_autoreleasePoolPush()
+    defer objc_autoreleasePoolPop(pool)
+    initApp()
+    local file = Menu("File")
+    file.add(7, "Open", "CmdOrCtrl+O")
+    local ns = backend.buildMenu(&file)
+    local item = itemAt(ns, 0)
+    assert!(msgRetI(item, sel("tag")) == 7)
+    assert!(keyOf(item) == "o")
+    // NSEventModifierFlagCommand
+    assert!(msgRetU(item, sel("keyEquivalentModifierMask")) == 1048576)
+    assert!(strOf(send(item, "title")) == "Open")
+    backend.unregisterMenu(ns)
+    send(ns, "release")
+}
+
+@test fn aPerformedCommandSendsItsId() {
+    local pool = objc_autoreleasePoolPush()
+    defer objc_autoreleasePoolPop(pool)
+    initApp()
+    startRecording()
+    local file = Menu("File")
+    file.add(7, "Open", "")
+    local ns = backend.buildMenu(&file)
+    msgI(ns, sel("performActionForItemAtIndex:"), 0)
+    assert!(gMenuId == 7)
+    core.stop()
+    backend.unregisterMenu(ns)
+    send(ns, "release")
+}
+
+@test fn aDisabledCommandStaysDisabledWhenTheMenuValidates() {
+    local pool = objc_autoreleasePoolPush()
+    defer objc_autoreleasePoolPop(pool)
+    initApp()
+    local file = Menu("File")
+    file.add(8, "Save", "")
+    local ns = backend.buildMenu(&file)
+    assert!(api.setMenuItemEnabled(8, false))
+    // Autoenabling runs here; it must keep the state the command holds.
+    send(ns, "update")
+    assert!(msgRetB(itemAt(ns, 0), sel("isEnabled")) == 0)
+    assert!(api.setMenuItemEnabled(8, true))
+    send(ns, "update")
+    assert!(msgRetB(itemAt(ns, 0), sel("isEnabled")) != 0)
+    backend.unregisterMenu(ns)
+    send(ns, "release")
+}
+
+@test fn aChangeReachesEveryInstalledItemWithTheId() {
+    local pool = objc_autoreleasePoolPush()
+    defer objc_autoreleasePoolPop(pool)
+    initApp()
+    local first = Menu("First")
+    first.add(9, "Save", "")
+    local second = Menu("Second")
+    second.add(9, "Save", "")
+    local nsFirst = backend.buildMenu(&first)
+    local nsSecond = backend.buildMenu(&second)
+    assert!(api.setMenuItemChecked(9, true))
+    assert!(msgRetI(itemAt(nsFirst, 0), sel("state")) == 1)
+    assert!(msgRetI(itemAt(nsSecond, 0), sel("state")) == 1)
+    assert!(api.setMenuItemTitle(9, "Keep"))
+    assert!(strOf(send(itemAt(nsSecond, 0), "title")) == "Keep")
+    // A menu that is no longer installed is not reached.
+    backend.unregisterMenu(nsSecond)
+    assert!(api.setMenuItemTitle(9, "Only first"))
+    assert!(strOf(send(itemAt(nsSecond, 0), "title")) == "Keep")
+    backend.unregisterMenu(nsFirst)
+    assert!(!api.setMenuItemTitle(9, "Gone"))
+    assert!(!api.setMenuItemEnabled(0, true))
+    send(nsFirst, "release")
+    send(nsSecond, "release")
+}
+
+@test fn aStandardItemHasItsSelectorAndNoTarget() {
+    local pool = objc_autoreleasePoolPush()
+    defer objc_autoreleasePoolPop(pool)
+    initApp()
+    local quit = Menu("")
+    quit.standard(StandardAction.Quit)
+    local ns = backend.buildMenu(&quit)
+    local item = itemAt(ns, 0)
+    assert!(send(item, "action") == sel("terminate:"))
+    assert!(send(item, "target") == nil)
+    assert!(keyOf(item) == "q")
+    backend.unregisterMenu(ns)
+    send(ns, "release")
+}
+
+@test fn aFunctionKeyHasItsAppKitCode() {
+    local pool = objc_autoreleasePoolPush()
+    defer objc_autoreleasePoolPop(pool)
+    initApp()
+    local menu = Menu("")
+    menu.add(3, "Refresh", "F5")
+    local ns = backend.buildMenu(&menu)
+    // F5 is 0xF708, as UTF-8.
+    local code: [u8; 3] = [0xEF, 0x9C, 0x88]
+    assert!(keyOf(itemAt(ns, 0)) == code[..])
+    backend.unregisterMenu(ns)
+    send(ns, "release")
+}
+
+@test fn theDefaultMenuBarHasTheStandardMenus() {
+    local pool = objc_autoreleasePoolPush()
+    defer objc_autoreleasePoolPop(pool)
+    initApp()
+    initApp()
+    assert!(app() != nil)
+    backend.installDefaultMenu()
+    local bar = send(app(), "mainMenu")
+    assert!(msgRetI(bar, sel("numberOfItems")) == 3)
+    local appMenu = send(itemAt(bar, 0), "submenu")
+    local last = itemAt(appMenu, msgRetI(appMenu, sel("numberOfItems")) - 1)
+    assert!(send(last, "action") == sel("terminate:"))
+    assert!(send(app(), "windowsMenu") == send(itemAt(bar, 2), "submenu"))
+    assert!(api.setAppMenu(nil))
+}
+#endif

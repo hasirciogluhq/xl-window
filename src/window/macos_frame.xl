@@ -1,0 +1,303 @@
+// The frame of a macOS window: its style mask, title bar and standard buttons, background, material, level,
+// appearance and parent, and the two fullscreen modes. The style is not changed while the window is
+// fullscreen: AppKit owns the frame then, and `Simple` restores it when it ends.
+
+from "std" import Option
+from "../dpi" import LogicalPosition
+from "../event" import Theme
+from "../image" import Color
+from "index" import TitlebarStyle, BackgroundMaterial, Fullscreen, WindowLevel, TabbingMode, BUTTON_CLOSE,
+    BUTTON_MINIMIZE, BUTTON_MAXIMIZE
+from "../platform/macos/objc" import NSPoint, cls, sel, send, nsString, msgB, msgP, msgI, msgU, msgRect, msgRectB,
+    msgRetRect, msgRectRetRect, msgRetU, msgRetI, msgPoint, msgPI, msgRGBA, msgPointPRetPoint
+from "../platform/macos/app" import app
+from "macos_record" import MacWindow, registry
+
+// NSWindowStyleMask.
+const STYLE_TITLED = 1
+const STYLE_CLOSABLE = 2
+const STYLE_MINIATURIZABLE = 4
+const STYLE_RESIZABLE = 8
+const STYLE_FULLSCREEN = 16384
+const STYLE_FULL_SIZE_CONTENT = 32768
+
+// NSWindowTitleVisibility.
+const TITLE_VISIBLE = 0
+const TITLE_HIDDEN = 1
+
+// NSWindowButton: the indexes of the standard buttons.
+const BUTTON_INDEX_CLOSE = 0
+const BUTTON_INDEX_MINIATURIZE = 1
+const BUTTON_INDEX_ZOOM = 2
+
+// The distance of two standard buttons in points.
+const BUTTON_SPACING = 20.0
+
+// NSApplicationPresentationOptions of the simple fullscreen.
+const PRESENTATION_HIDE_DOCK = 2
+const PRESENTATION_HIDE_MENU_BAR = 8
+
+// NSMainMenuWindowLevel + 1: above the menu bar.
+const LEVEL_ABOVE_MENU_BAR = 25
+
+// NSWindowAbove: the ordering of a child window.
+const ORDER_ABOVE = 1
+
+// NSVisualEffectView: behind the window, always active, sized with the window.
+const EFFECT_BEHIND_WINDOW = 0
+const EFFECT_STATE_ACTIVE = 1
+const AUTORESIZE_WIDTH_HEIGHT = 18
+
+/// The style mask for the state of `w`: a title bar and its buttons only when the window is decorated.
+export fn styleMaskOf(w: *MacWindow) -> u64 {
+    local style: u64 = 0
+    if w.decorated {
+        style = STYLE_TITLED
+        if (w.buttons & BUTTON_CLOSE) != 0 { style |= STYLE_CLOSABLE }
+        if (w.buttons & BUTTON_MINIMIZE) != 0 { style |= STYLE_MINIATURIZABLE }
+        switch w.titlebar {
+            case TitlebarStyle.Standard { }
+            case TitlebarStyle.Overlay { style |= STYLE_FULL_SIZE_CONTENT }
+            case TitlebarStyle.Hidden { style |= STYLE_FULL_SIZE_CONTENT }
+        }
+    }
+    if w.resizable { style |= STYLE_RESIZABLE }
+    return style
+}
+
+/// Enables the standard buttons the window allows: close and minimize follow the style, zoom needs a resizable window.
+fn applyEnabled(w: *MacWindow) {
+    local close = msgU(w.ns, sel("standardWindowButton:"), BUTTON_INDEX_CLOSE)
+    if close != nil { msgB(close, sel("setEnabled:"), (w.buttons & BUTTON_CLOSE) != 0) }
+    local mini = msgU(w.ns, sel("standardWindowButton:"), BUTTON_INDEX_MINIATURIZE)
+    if mini != nil { msgB(mini, sel("setEnabled:"), (w.buttons & BUTTON_MINIMIZE) != 0) }
+    local zoom = msgU(w.ns, sel("standardWindowButton:"), BUTTON_INDEX_ZOOM)
+    if zoom != nil { msgB(zoom, sel("setEnabled:"), w.resizable && (w.buttons & BUTTON_MAXIMIZE) != 0) }
+}
+
+/// Applies the style mask and the enabled buttons, unless the window is fullscreen.
+export fn applyStyle(w: *MacWindow) {
+    if w.fullscreen != Fullscreen.Windowed { return }
+    msgU(w.ns, sel("setStyleMask:"), styleMaskOf(w))
+    applyEnabled(w)
+    msgP(w.ns, sel("makeFirstResponder:"), w.view)
+}
+
+/// Applies the title bar style: `Overlay` and `Hidden` put the content under a transparent title bar, and
+/// `Hidden` also hides the title and the standard buttons.
+export fn applyTitlebar(w: *MacWindow) {
+    local hidden = w.titlebar == TitlebarStyle.Hidden
+    msgB(w.ns, sel("setTitlebarAppearsTransparent:"), w.titlebar != TitlebarStyle.Standard)
+    msgI(w.ns, sel("setTitleVisibility:"), hidden ? TITLE_HIDDEN : TITLE_VISIBLE)
+    for k in 0..3 {
+        local b = msgU(w.ns, sel("standardWindowButton:"), k as u64)
+        if b != nil { msgB(b, sel("setHidden:"), hidden) }
+    }
+    applyStyle(w)
+    applyButtonsPosition(w)
+}
+
+/// Places the standard buttons where `setButtonsPosition` put them: the close button at that point of the
+/// client area, the others to its right. AppKit lays the title bar out again on resize and fullscreen, so this
+/// runs after those too.
+export fn applyButtonsPosition(w: *MacWindow) {
+    if !w.buttonsSet || w.fullscreen == Fullscreen.Simple { return }
+    local content = msgRectRetRect(w.ns, sel("contentRectForFrameRect:"), msgRetRect(w.ns, sel("frame")))
+    for k in 0..3 {
+        local b = msgU(w.ns, sel("standardWindowButton:"), k as u64)
+        if b == nil { continue }
+        local superview = send(b, "superview")
+        if superview == nil { continue }
+        local height = msgRetRect(b, sel("frame")).height
+        // Window coordinates, y up: the client area's top-left corner, the offset and the button's height.
+        local inWindow = NSPoint {
+            x: content.x + w.buttonsX + (k as f64) * BUTTON_SPACING,
+            y: content.y + content.height - w.buttonsY - height
+        }
+        msgPoint(b, sel("setFrameOrigin:"), msgPointPRetPoint(superview, sel("convertPoint:fromView:"), inWindow, nil))
+    }
+}
+
+/// Sets where the close button is, in logical units from the top-left of the client area.
+export fn setButtonsPositionOf(w: *MacWindow, position: LogicalPosition) {
+    w.buttonsSet = true
+    w.buttonsX = position.x
+    w.buttonsY = position.y
+    applyButtonsPosition(w)
+}
+
+/// The window background: transparent, the color the application gave, or the system window color.
+export fn applyBackground(w: *MacWindow) {
+    msgB(w.ns, sel("setOpaque:"), !w.transparent)
+    local color = w.background
+    if w.transparent {
+        color = send(cls("NSColor"), "clearColor")
+    } else if color == nil {
+        color = send(cls("NSColor"), "windowBackgroundColor")
+    }
+    msgP(w.ns, sel("setBackgroundColor:"), color)
+}
+
+/// Keeps `color` as the background of `w`; the NSColor is retained until the window closes or the color changes.
+export fn setBackgroundOf(w: *MacWindow, color: Color) {
+    local c = msgRGBA(cls("NSColor"), sel("colorWithSRGBRed:green:blue:alpha:"), (color.r as f64) / 255.0,
+        (color.g as f64) / 255.0, (color.b as f64) / 255.0, (color.a as f64) / 255.0)
+    local owned = send(c, "retain")
+    if w.background != nil { send(w.background, "release") }
+    w.background = owned
+    applyBackground(w)
+}
+
+/// The NSVisualEffectMaterial of a background material, 0 for none.
+fn materialIndex(m: BackgroundMaterial) -> i64 {
+    switch m {
+        case BackgroundMaterial.None { return 0 }
+        case BackgroundMaterial.Window { return 21 }
+        case BackgroundMaterial.Sidebar { return 7 }
+        case BackgroundMaterial.Popover { return 6 }
+        case BackgroundMaterial.Hud { return 13 }
+    }
+}
+
+/// Puts the content view into an NSVisualEffectView behind the window, so the material shows where the drawing view is
+/// transparent. The drawing view stays the window's raw handle, inside the effect view.
+export fn applyMaterial(w: *MacWindow) {
+    if w.material == BackgroundMaterial.None {
+        if w.effect == nil { return }
+        msgP(w.ns, sel("setContentView:"), w.view)
+        send(w.effect, "autorelease")
+        w.effect = nil
+        return
+    }
+    if w.effect == nil {
+        local bounds = msgRetRect(w.view, sel("bounds"))
+        local effect = msgRect(send(cls("NSVisualEffectView"), "alloc"), sel("initWithFrame:"), bounds)
+        if effect == nil { return }
+        w.effect = effect
+        msgU(effect, sel("setAutoresizingMask:"), AUTORESIZE_WIDTH_HEIGHT)
+        msgI(effect, sel("setBlendingMode:"), EFFECT_BEHIND_WINDOW)
+        msgI(effect, sel("setState:"), EFFECT_STATE_ACTIVE)
+        msgP(w.ns, sel("setContentView:"), effect)
+        msgP(effect, sel("addSubview:"), w.view)
+        msgU(w.view, sel("setAutoresizingMask:"), AUTORESIZE_WIDTH_HEIGHT)
+        msgRect(w.view, sel("setFrame:"), bounds)
+    }
+    msgI(w.effect, sel("setMaterial:"), materialIndex(w.material))
+}
+
+/// The NSWindowLevel of a window level.
+export fn levelOf(l: WindowLevel) -> i64 {
+    switch l {
+        case WindowLevel.AlwaysOnBottom { return -1 }
+        case WindowLevel.Normal { return 0 }
+        case WindowLevel.AlwaysOnTop { return 3 }
+    }
+}
+
+/// The NSAppearance of a theme, nil for the system's.
+export fn appearanceFor(t: Option<Theme>) -> *void {
+    switch t {
+        case Option.Some(th) {
+            local name = th == Theme.Dark ? "NSAppearanceNameDarkAqua" : "NSAppearanceNameAqua"
+            return msgP(cls("NSAppearance"), sel("appearanceNamed:"), nsString(name))
+        }
+        case Option.None { return nil }
+    }
+}
+
+/// The NSWindowTabbingMode of a `TabbingMode`.
+export fn tabbingIndex(mode: TabbingMode) -> i64 {
+    switch mode {
+        case TabbingMode.Automatic { return 0 }
+        case TabbingMode.Preferred { return 1 }
+        case TabbingMode.Disallowed { return 2 }
+    }
+}
+
+/// Whether the window is in the native fullscreen space (`Borderless`).
+export fn inNativeFullscreen(w: *MacWindow) -> bool {
+    return (msgRetU(w.ns, sel("styleMask")) & STYLE_FULLSCREEN) != 0
+}
+
+/// Ends `Simple` fullscreen of the window if it is in it: the application's presentation options come back.
+export fn releaseSimple(w: *MacWindow) {
+    local r = registry()
+    if r.simple != w { return }
+    msgU(app(), sel("setPresentationOptions:"), r.presentation)
+    r.simple = nil
+}
+
+/// Covers the screen of the window with it, without a frame and above the menu bar, and hides the Dock and
+/// the menu bar. The frame, the style and the level come back when it ends.
+fn enterSimple(w: *MacWindow) {
+    local r = registry()
+    if r.simple != nil && r.simple != w { exitSimple(r.simple) }
+    local screen = send(w.ns, "screen")
+    if screen == nil { screen = send(cls("NSScreen"), "mainScreen") }
+    if screen == nil { return }
+    local a = app()
+    w.savedFrame = msgRetRect(w.ns, sel("frame"))
+    w.savedLevel = msgRetI(w.ns, sel("level"))
+    r.presentation = msgRetU(a, sel("presentationOptions"))
+    r.simple = w
+    w.fullscreen = Fullscreen.Simple
+    msgU(a, sel("setPresentationOptions:"), r.presentation | PRESENTATION_HIDE_DOCK | PRESENTATION_HIDE_MENU_BAR)
+    msgU(w.ns, sel("setStyleMask:"), 0)
+    msgI(w.ns, sel("setLevel:"), LEVEL_ABOVE_MENU_BAR)
+    msgRectB(w.ns, sel("setFrame:display:"), msgRetRect(screen, sel("frame")), true)
+}
+
+/// Ends `Simple` fullscreen: the presentation options, the style, the level and the frame are those from before.
+fn exitSimple(w: *MacWindow) {
+    releaseSimple(w)
+    w.fullscreen = Fullscreen.Windowed
+    msgU(w.ns, sel("setStyleMask:"), styleMaskOf(w))
+    msgI(w.ns, sel("setLevel:"), w.savedLevel)
+    msgRectB(w.ns, sel("setFrame:display:"), w.savedFrame, true)
+    applyTitlebar(w)
+}
+
+/// Turns the native fullscreen space on or off, when it is not already in that state.
+fn setNativeFullscreen(w: *MacWindow, on: bool) {
+    if inNativeFullscreen(w) != on { msgP(w.ns, sel("toggleFullScreen:"), nil) }
+}
+
+/// Changes the fullscreen mode. `Borderless` moves the window into its own space; `Simple` covers the screen
+/// in this space.
+export fn setFullscreenMode(w: *MacWindow, mode: Fullscreen) {
+    if w.fullscreen == mode { return }
+    if w.fullscreen == Fullscreen.Simple { exitSimple(w) }
+    if w.fullscreen == Fullscreen.Borderless { setNativeFullscreen(w, false) }
+    switch mode {
+        case Fullscreen.Windowed { w.fullscreen = Fullscreen.Windowed }
+        case Fullscreen.Borderless {
+            setNativeFullscreen(w, true)
+            w.fullscreen = Fullscreen.Borderless
+        }
+        case Fullscreen.Simple { enterSimple(w) }
+    }
+}
+
+/// Makes `child` a child window of `parent` (nil ends it): it stays above the parent and moves with it.
+export fn attachParent(child: *MacWindow, parent: *MacWindow) {
+    local old = send(child.ns, "parentWindow")
+    if old != nil { msgP(old, sel("removeChildWindow:"), child.ns) }
+    if parent != nil { msgPI(parent.ns, sel("addChildWindow:ordered:"), child.ns, ORDER_ABOVE) }
+}
+
+/// Ends the Dock bounce a `requestUserAttention` started, if one is running.
+export fn clearAttention(w: *MacWindow) {
+    if w.attention == 0 { return }
+    msgI(app(), sel("cancelAttentionRequest:"), w.attention)
+    w.attention = 0
+}
+
+/// Shows the window: key and in front when it was created active, else only in front, so that showing it
+/// takes no focus.
+export fn showWindow(w: *MacWindow) {
+    if w.activates {
+        msgP(w.ns, sel("makeKeyAndOrderFront:"), nil)
+    } else {
+        msgP(w.ns, sel("orderFront:"), nil)
+    }
+}

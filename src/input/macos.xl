@@ -1,0 +1,242 @@
+// macOS input: reads the NSEvents a window receives and calls one `InputState` method for each. The order of
+// the events, the modifiers, the held keys and the focus are rules of `InputState`; this file only translates.
+// Raw device input (the mouse motion of a locked cursor) is sent to the application without a window.
+
+from "../core" import deviceEvent, intern
+from "../dpi" import PhysicalPositionF64
+from "../event" import DeviceEvent, ElementState, MouseButton, MouseScrollDelta, TouchPhase
+from "keyboard" import Key, MOD_SHIFT, MOD_CONTROL, MOD_ALT, MOD_SUPER, MODKEY_LSHIFT, MODKEY_RSHIFT, MODKEY_LCONTROL,
+    MODKEY_RCONTROL, MODKEY_LALT, MODKEY_RALT, MODKEY_LSUPER, MODKEY_RSUPER
+from "index" import InputState, logicalKeyOf
+from "keymap/macos" import macosKeyCodeToKey
+from "../platform/macos/objc" import send, sel, strOf, msgRetU, msgRetU16, msgRetI, msgRetD, msgRetF, msgRetB,
+    msgRetPoint, msgPointPRetPoint
+
+// NSEventType values.
+const EV_LEFT_DOWN = 1
+const EV_LEFT_UP = 2
+const EV_RIGHT_DOWN = 3
+const EV_RIGHT_UP = 4
+const EV_MOUSE_MOVED = 5
+const EV_LEFT_DRAGGED = 6
+const EV_RIGHT_DRAGGED = 7
+const EV_SCROLL = 22
+const EV_OTHER_DOWN = 25
+const EV_OTHER_UP = 26
+const EV_OTHER_DRAGGED = 27
+
+// NSEventModifierFlags.
+const FLAG_SHIFT = 0x20000
+const FLAG_CONTROL = 0x40000
+const FLAG_OPTION = 0x80000
+const FLAG_COMMAND = 0x100000
+const FLAG_FUNCTION = 0x800000
+
+// Device-dependent modifier bits (IOKit NX_DEVICE*KEYMASK).
+const DEV_LCTL = 0x1
+const DEV_LSHIFT = 0x2
+const DEV_RSHIFT = 0x4
+const DEV_LCMD = 0x8
+const DEV_RCMD = 0x10
+const DEV_LALT = 0x20
+const DEV_RALT = 0x40
+const DEV_RCTL = 0x2000
+
+// NSEventPhase values.
+const PHASE_BEGAN = 1
+const PHASE_ENDED = 8
+const PHASE_CANCELLED = 16
+const PHASE_MAY_BEGIN = 32
+
+// The virtual key codes of the modifier keys (kVK_*).
+const KEY_CAPS_LOCK = 0x39
+const KEY_FUNCTION = 0x3F
+
+fn modsOfFlags(flags: u64) -> u32 {
+    local m: u32 = 0
+    if (flags & FLAG_SHIFT) != 0 { m |= MOD_SHIFT }
+    if (flags & FLAG_CONTROL) != 0 { m |= MOD_CONTROL }
+    if (flags & FLAG_OPTION) != 0 { m |= MOD_ALT }
+    if (flags & FLAG_COMMAND) != 0 { m |= MOD_SUPER }
+    return m
+}
+
+fn sidesOfFlags(flags: u64) -> u32 {
+    local m: u32 = 0
+    if (flags & DEV_LSHIFT) != 0 { m |= MODKEY_LSHIFT }
+    if (flags & DEV_RSHIFT) != 0 { m |= MODKEY_RSHIFT }
+    if (flags & DEV_LCTL) != 0 { m |= MODKEY_LCONTROL }
+    if (flags & DEV_RCTL) != 0 { m |= MODKEY_RCONTROL }
+    if (flags & DEV_LALT) != 0 { m |= MODKEY_LALT }
+    if (flags & DEV_RALT) != 0 { m |= MODKEY_RALT }
+    if (flags & DEV_LCMD) != 0 { m |= MODKEY_LSUPER }
+    if (flags & DEV_RCMD) != 0 { m |= MODKEY_RSUPER }
+    return m
+}
+
+/// True when `t` is text a key types: not empty, not a control character and not one of the private-use code
+/// points AppKit gives the function keys (U+F700..U+F8FF).
+fn isTypedText(t: str) -> bool {
+    if t.len == 0 { return false }
+    local c = t[0]
+    if c < 0x20 || c == 0x7F { return false }
+    if t.len >= 3 && c == 0xEF && t[1] >= 0x9C && t[1] <= 0xA3 { return false }
+    return true
+}
+
+/// The cursor position of `event` in `view`, physical pixels from the top-left of the client area.
+fn cursorPoint(event: *void, view: *void, scale: f64) -> PhysicalPositionF64 {
+    local loc = msgRetPoint(event, sel("locationInWindow"))
+    local p = msgPointPRetPoint(view, sel("convertPoint:fromView:"), loc, nil)
+    return PhysicalPositionF64 { x: p.x * scale, y: p.y * scale }
+}
+
+fn phaseOf(event: *void) -> TouchPhase {
+    local ph = msgRetU(event, sel("phase"))
+    if ph == 0 { ph = msgRetU(event, sel("momentumPhase")) }
+    if (ph & (PHASE_BEGAN | PHASE_MAY_BEGIN)) != 0 { return TouchPhase.Started }
+    if (ph & PHASE_ENDED) != 0 { return TouchPhase.Ended }
+    if (ph & PHASE_CANCELLED) != 0 { return TouchPhase.Cancelled }
+    return TouchPhase.Moved
+}
+
+fn scrollDelta(event: *void, scale: f64) -> MouseScrollDelta {
+    local dx = msgRetD(event, sel("scrollingDeltaX"))
+    local dy = msgRetD(event, sel("scrollingDeltaY"))
+    if msgRetB(event, sel("hasPreciseScrollingDeltas")) != 0 {
+        return MouseScrollDelta.PixelDelta(PhysicalPositionF64 { x: dx * scale, y: dy * scale })
+    }
+    return MouseScrollDelta.LineDelta(dx as f32, dy as f32)
+}
+
+/// Sends `ModifiersChanged` when the modifier flags of `event` differ from the last ones.
+export fn modifiers(input: *InputState, event: *void) {
+    local flags = msgRetU(event, sel("modifierFlags"))
+    input.setModifiers(modsOfFlags(flags), sidesOfFlags(flags))
+}
+
+/// A key went down (`pressed`) or up. `imeText` is the text the input method made of the key when `hasImeText`
+/// is true, which replaces the text the key types; a key that is still composing sends nothing and is not
+/// passed here.
+export fn keyEvent(input: *InputState, event: *void, pressed: bool, imeText: str, hasImeText: bool) {
+    modifiers(input, event)
+    local code = msgRetU16(event, sel("keyCode"))
+    local physical = macosKeyCodeToKey(code)
+    local typed = strOf(send(event, "characters"))
+    local text: str = ""
+    if hasImeText {
+        if isTypedText(imeText) { text = intern(imeText) }
+    } else if pressed && isTypedText(typed) {
+        text = intern(typed)
+    }
+    local plain = typed
+    if (msgRetU(event, sel("modifierFlags")) & (FLAG_CONTROL | FLAG_COMMAND)) != 0 || !isTypedText(plain) {
+        plain = strOf(send(event, "charactersIgnoringModifiers"))
+    }
+    local other = Key.Unidentified(code as u32)
+    if isTypedText(plain) {
+        other = Key.Character(intern(plain))
+    } else if plain.len == 0 && pressed {
+        other = Key.Dead(0)
+    }
+    input.key(physical, logicalKeyOf(physical, other), text, pressed)
+}
+
+/// A modifier key went down or up (`flagsChanged`). The modifiers are sent first, as `InputState` requires.
+export fn flagsChanged(input: *InputState, event: *void) {
+    modifiers(input, event)
+    local code = msgRetU16(event, sel("keyCode"))
+    local flags = msgRetU(event, sel("modifierFlags"))
+    local down = false
+    local known = true
+    switch code as i32 {
+        case 0x38 { down = (flags & DEV_LSHIFT) != 0 }
+        case 0x3C { down = (flags & DEV_RSHIFT) != 0 }
+        case 0x3B { down = (flags & DEV_LCTL) != 0 }
+        case 0x3E { down = (flags & DEV_RCTL) != 0 }
+        case 0x3A { down = (flags & DEV_LALT) != 0 }
+        case 0x3D { down = (flags & DEV_RALT) != 0 }
+        case 0x37 { down = (flags & DEV_LCMD) != 0 }
+        case 0x36 { down = (flags & DEV_RCMD) != 0 }
+        case KEY_FUNCTION { down = (flags & FLAG_FUNCTION) != 0 }
+        case KEY_CAPS_LOCK { down = true }
+        default { known = false }
+    }
+    if !known { return }
+    local physical = macosKeyCodeToKey(code)
+    local logical = logicalKeyOf(physical, Key.Unidentified(code as u32))
+    input.key(physical, logical, "", down)
+    // Caps Lock reports one flagsChanged per press: the release is sent at once.
+    if code as i32 == KEY_CAPS_LOCK { input.key(physical, logical, "", false) }
+}
+
+/// A mouse button went down or up. `which` is 0 for the left button, 1 for the right and 2 for the other buttons.
+export fn mouseButton(input: *InputState, event: *void, pressed: bool, which: i32) {
+    modifiers(input, event)
+    local b = MouseButton.Left
+    if which == 1 {
+        b = MouseButton.Right
+    } else if which == 2 {
+        local n = msgRetI(event, sel("buttonNumber"))
+        if n == 2 {
+            b = MouseButton.Middle
+        } else if n == 3 {
+            b = MouseButton.Back
+        } else if n == 4 {
+            b = MouseButton.Forward
+        } else {
+            b = MouseButton.Other(n as u16)
+        }
+    }
+    input.button(b, pressed)
+}
+
+/// The pointer moved, or was dragged, inside `view`.
+export fn pointerMoved(input: *InputState, event: *void, view: *void, scale: f64) {
+    local p = cursorPoint(event, view, scale)
+    input.cursorMoved(p.x, p.y)
+}
+
+/// The pointer entered `view`: the entry comes before the position. The position is read first, because the
+/// entry may close the window, and then the view must not be used.
+export fn pointerEntered(input: *InputState, event: *void, view: *void, scale: f64) {
+    local p = cursorPoint(event, view, scale)
+    input.setCursorInside(true)
+    input.cursorMoved(p.x, p.y)
+}
+
+export fn pointerExited(input: *InputState) { input.setCursorInside(false) }
+
+/// A wheel notch or a touchpad scroll.
+export fn scroll(input: *InputState, event: *void, scale: f64) {
+    modifiers(input, event)
+    input.wheel(scrollDelta(event, scale), phaseOf(event))
+}
+
+/// A touchpad pinch.
+export fn pinch(input: *InputState, event: *void) {
+    input.pinch(msgRetD(event, sel("magnification")), phaseOf(event))
+}
+
+/// A touchpad rotation.
+export fn rotate(input: *InputState, event: *void) {
+    input.rotation(msgRetF(event, sel("rotation")), phaseOf(event))
+}
+
+/// Raw device input of an NSEvent that reached the application: relative mouse motion, scrolls and buttons,
+/// with no window.
+export fn deviceInput(event: *void) {
+    local t = msgRetU(event, sel("type"))
+    if t == EV_MOUSE_MOVED || t == EV_LEFT_DRAGGED || t == EV_RIGHT_DRAGGED || t == EV_OTHER_DRAGGED {
+        local dx = msgRetD(event, sel("deltaX"))
+        local dy = msgRetD(event, sel("deltaY"))
+        if dx != 0.0 || dy != 0.0 { deviceEvent(0, DeviceEvent.MouseMotion(dx, dy)) }
+    } else if t == EV_SCROLL {
+        deviceEvent(0, DeviceEvent.MouseWheel(scrollDelta(event, 1.0)))
+    } else if t == EV_LEFT_DOWN || t == EV_LEFT_UP || t == EV_RIGHT_DOWN || t == EV_RIGHT_UP
+        || t == EV_OTHER_DOWN || t == EV_OTHER_UP {
+        local n = msgRetI(event, sel("buttonNumber"))
+        local down = t == EV_LEFT_DOWN || t == EV_RIGHT_DOWN || t == EV_OTHER_DOWN
+        deviceEvent(0, DeviceEvent.Button(n as u32, down ? ElementState.Pressed : ElementState.Released))
+    }
+}

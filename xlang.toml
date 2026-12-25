@@ -4,4 +4,4 @@ name = "xl-window"
 root = "src"
 
 [dependencies]
-"github.com/hasirciogluhq/xl-std" = "v1.6.6"
+"github.com/hasirciogluhq/xl-std" = "v1.11.0"

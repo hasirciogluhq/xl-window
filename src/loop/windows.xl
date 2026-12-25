@@ -1,0 +1,196 @@
+// The Windows loop backend: starts the process for per-monitor DPI, waits for messages and dispatches them to the
+// window procedures. A message-only window of its own receives the wake from other threads and the display changes, so
+// both also arrive while Windows runs a loop itself.
+
+from "std" import Option
+import "../core" as core
+from "../error" import OsError
+from "../event" import AppEvent
+from "../handle" import RawDisplayHandle
+from "../menu/windows" import translateShortcut
+from "../platform/windows/messages" import releaseServices
+from "../platform/windows/state" import freeDead, loopWindow, setLoopWindow
+from "../platform/windows/text" import utf8ToUtf16
+import * from "../platform/windows/win32"
+import "../window/windows_proc" as proc
+
+const WM_QUIT: u32 = 0x0012
+const NANOS_PER_SECOND: i64 = 1000000000
+const NANOS_PER_MS: i64 = 1000000
+/// The longest wait that is not INFINITE; the loop asks again after it.
+const LONGEST_WAIT_MS: i64 = 0xFFFFFFFE
+/// RegisterRawInputDevices: ends the input of the device (winuser.h).
+const RIDEV_REMOVE: u32 = 0x00000001
+/// The generic desktop page and its mouse (hidusage.h).
+const HID_PAGE_GENERIC: u16 = 0x01
+const HID_USAGE_MOUSE: u16 = 0x02
+
+/// A virtual key without a meaning (winuser.h).
+const VK_NONAME: usize = 0xFC
+
+/// The virtual key of the menu shortcut that is held down, 0 for none.
+global gShortcutKey: u32 = 0
+/// Ticks of the performance counter in a second; fixed while the system runs.
+global gFrequency: i64 = 0
+global gStarted: bool = false
+/// The class name of the loop window, UTF-16 with a NUL.
+global gLoopClass: [u16; 32]
+
+/// Starts the platform: DPI awareness, the window classes, the loop window and raw mouse input. `Some` when it fails.
+export fn init() -> Option<OsError> {
+    if gStarted { return Option.None }
+    // Per-monitor DPI v2 makes every size a window reports physical pixels of its own monitor. It is refused when the
+    // manifest of the program has set the awareness, which then stands.
+    SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)
+    QueryPerformanceFrequency(&gFrequency)
+    if !proc.ensureClass() { return failed("RegisterClassExW failed") }
+    if !createLoopWindow() {
+        local failure = failed("the loop window could not be created")
+        proc.releaseClass()
+        return failure
+    }
+    registerRawMouse(0)
+    gStarted = true
+    return Option.None
+}
+
+fn failed(what: str) -> Option<OsError> { return Option.Some(OsError { code: GetLastError() as i64, message: what }) }
+
+/// Starts the raw input of the mouse, or ends it with RIDEV_REMOVE. The input goes to the window with the focus.
+fn registerRawMouse(flags: u32) {
+    local mouse = RawInputDeviceW {
+        usUsagePage: HID_PAGE_GENERIC, usUsage: HID_USAGE_MOUSE, dwFlags: flags, hwndTarget: nil
+    }
+    RegisterRawInputDevices(&mouse, 1, sizeOf(RawInputDeviceW) as u32)
+}
+
+fn createLoopWindow() -> bool {
+    local name = "xl-window-loop"
+    utf8ToUtf16(name.ptr, name.len, &gLoopClass[0], 32)
+    local wc = WndClassExW {
+        cbSize: 80,
+        style: 0,
+        lpfnWndProc: loopWindowProc as usize,
+        cbClsExtra: 0,
+        cbWndExtra: 0,
+        hInstance: proc.instance(),
+        hIcon: nil,
+        hCursor: nil,
+        hbrBackground: nil,
+        lpszMenuName: nil,
+        lpszClassName: &gLoopClass[0],
+        hIconSm: nil
+    }
+    if RegisterClassExW(&wc) == 0 { return false }
+    local hwnd = CreateWindowExW(0, &gLoopClass[0], nil, 0, 0, 0, 0, 0, HWND_MESSAGE as isize as usize as *void, nil,
+        proc.instance(), nil)
+    if hwnd == nil {
+        UnregisterClassW(&gLoopClass[0], proc.instance())
+        return false
+    }
+    setLoopWindow(hwnd)
+    return true
+}
+
+/// The procedure of the loop window. WM_APP_WAKE only has to end the wait: the loop asks the core for the wake.
+export(c) fn loopWindowProc(hwnd: *void, msg: u32, wp: usize, lp: isize) -> isize {
+    if msg != WM_APP_DISPLAY { return DefWindowProcW(hwnd, msg, wp, lp) }
+    // Each window posted one for the same change.
+    local more = zeroMsg()
+    while PeekMessageW(&more, hwnd, WM_APP_DISPLAY, WM_APP_DISPLAY, PM_REMOVE) != 0 {
+        if more.message == WM_QUIT {
+            PostQuitMessage(more.wParam as i32)
+            break
+        }
+    }
+    core.appEvent(AppEvent.MonitorsChanged)
+    return 0
+}
+
+/// A monotonic clock in nanoseconds. It splits the division so that the product cannot overflow.
+export fn nowNanos() -> i64 {
+    if gFrequency == 0 { return 0 }
+    local counter: i64 = 0
+    QueryPerformanceCounter(&counter)
+    return (counter / gFrequency) * NANOS_PER_SECOND + (counter % gFrequency) * NANOS_PER_SECOND / gFrequency
+}
+
+/// The wait as MsgWaitForMultipleObjectsEx takes it: rounded up, so that less than a millisecond does not spin.
+fn waitMs(nanos: i64) -> u32 {
+    if nanos < 0 { return INFINITE_WAIT }
+    local ms = nanos / NANOS_PER_MS + (nanos % NANOS_PER_MS > 0 ? 1 : 0)
+    return (ms > LONGEST_WAIT_MS ? LONGEST_WAIT_MS : ms) as u32
+}
+
+/// Waits up to `waitNanos` (-1 for as long as it takes), then dispatches every message in the queue. It returns early
+/// when the application asks to exit, and does nothing once the platform is shut down.
+export fn pump(waitNanos: i64) {
+    if !gStarted { return }
+    freeDead()
+    if waitNanos != 0 { MsgWaitForMultipleObjectsEx(0, nil, waitMs(waitNanos), QS_ALLINPUT, MWMO_INPUTAVAILABLE) }
+    local msg = zeroMsg()
+    while !core.exitRequested() && PeekMessageW(&msg, nil, 0, 0, PM_REMOVE) != 0 {
+        if msg.message == WM_QUIT {
+            // Another library in the process ended the message loop of the thread.
+            core.requestExit()
+            break
+        }
+        if takenByMenu(&msg) { continue }
+        TranslateMessage(&msg)
+        DispatchMessageW(&msg)
+    }
+    freeDead()
+}
+
+/// The key of a menu shortcut belongs to the menu alone, as on macOS: neither its press nor its release reaches the
+/// window. The modifiers do.
+fn takenByMenu(msg: *WinMsg) -> bool {
+    switch msg.message {
+        case WM_KEYDOWN, WM_SYSKEYDOWN {
+            if translateShortcut(msg) {
+                gShortcutKey = msg.wParam as u32
+                // DefWindowProcW opens the menu bar when Alt is released and it saw no other key, so it is told of one.
+                if msg.message == WM_SYSKEYDOWN { DefWindowProcW(msg.hwnd, WM_SYSKEYDOWN, VK_NONAME, msg.lParam) }
+                return true
+            }
+            // The release went to another window.
+            if msg.wParam as u32 == gShortcutKey { gShortcutKey = 0 }
+            return false
+        }
+        case WM_KEYUP, WM_SYSKEYUP {
+            if gShortcutKey == 0 || msg.wParam as u32 != gShortcutKey { return false }
+            gShortcutKey = 0
+            return true
+        }
+        default { return false }
+    }
+}
+
+fn zeroMsg() -> WinMsg {
+    return WinMsg { hwnd: nil, message: 0, wParam: 0, lParam: 0, time: 0, pt: WinPoint { x: 0, y: 0 } }
+}
+
+/// Wakes the loop from any thread; without a loop it does nothing.
+export fn wakeUp() {
+    local hwnd = loopWindow()
+    // A nil window would post to the calling thread.
+    if hwnd != nil { PostMessageW(hwnd, WM_APP_WAKE, 0, 0) }
+}
+
+/// Stops the platform: frees the records of the destroyed windows, ends the services, and removes the loop window and
+/// the classes. After this the window and loop functions do nothing, and the services refuse for good.
+export fn shutdown() {
+    if !gStarted { return }
+    gStarted = false
+    freeDead()
+    releaseServices()
+    registerRawMouse(RIDEV_REMOVE)
+    local hwnd = loopWindow()
+    setLoopWindow(nil)
+    DestroyWindow(hwnd)
+    UnregisterClassW(&gLoopClass[0], proc.instance())
+    proc.releaseClass()
+}
+
+/// The display connection of Windows is the process itself.
+export fn rawDisplayHandle() -> RawDisplayHandle { return RawDisplayHandle.Windows }

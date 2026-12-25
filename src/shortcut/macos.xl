@@ -1,0 +1,172 @@
+// macOS global shortcuts: Carbon hot keys. RegisterEventHotKey needs no accessibility permission, and the hot key event
+// reaches the application event target, which the event loop's pump already dispatches.
+//
+// The handler sends `AppEvent.Shortcut(id, state)` for a key press (`kEventHotKeyPressed`) and a release. It answers
+// `eventNotHandledErr` for a hot key that this module did not register.
+
+from "std" import Vec, Option
+from "../error" import OsError, osError
+from "../event" import AppEvent, ElementState
+from "../core" import appEvent
+from "../input/accelerator" import Accelerator
+from "../input/keyboard" import MOD_SHIFT, MOD_CONTROL, MOD_ALT, MOD_SUPER
+from "../input/keymap/macos" import macosKeyCodeOf
+
+/// `macosKeyCodeOf` gives this for a key with no macOS key code.
+const NO_KEY_CODE: u16 = 0xFFFF
+
+/// `cmdKey`, `shiftKey`, `optionKey`, `controlKey` of Carbon's Events.h.
+const CARBON_COMMAND: u32 = 256
+const CARBON_SHIFT: u32 = 512
+const CARBON_OPTION: u32 = 2048
+const CARBON_CONTROL: u32 = 4096
+
+/// `kEventClassKeyboard` ('keyb'), `kEventHotKeyPressed` and `kEventHotKeyReleased`.
+const CLASS_KEYBOARD: u32 = 0x6B657962
+const KIND_HOT_KEY_PRESSED: u32 = 5
+const KIND_HOT_KEY_RELEASED: u32 = 6
+/// `kEventParamDirectObject` ('----') and `typeEventHotKeyID` ('hkid').
+const PARAM_DIRECT_OBJECT: u32 = 0x2D2D2D2D
+const TYPE_HOT_KEY_ID: u32 = 0x686B6964
+/// `eventNotHandledErr`.
+const EVENT_NOT_HANDLED: i32 = -9874
+
+/// The signature of the hot keys of this program ('xlhk'): other hot keys of the process have another one.
+const SIGNATURE: u32 = 0x786C686B
+
+/// `EventHotKeyID`: a signature and an id.
+@repr(c) struct HotKeyId {
+    signature: u32
+    id: u32
+}
+
+@library("Carbon") declare fn RegisterEventHotKey(code: u32, modifiers: u32, id: HotKeyId, target: *void, options: u32,
+    out: **void) -> i32
+@library("Carbon") declare fn UnregisterEventHotKey(hotKey: *void) -> i32
+@library("Carbon") declare fn GetApplicationEventTarget() -> *void
+@library("Carbon") declare fn InstallEventHandler(target: *void, handler: *void, count: u64, types: *EventTypeSpec,
+    data: *void, out: **void) -> i32
+@library("Carbon") declare fn GetEventParameter(event: *void, name: u32, wanted: u32, actual: *u32, size: u64,
+    actualSize: *u64, data: *void) -> i32
+@library("Carbon") declare fn GetEventKind(event: *void) -> u32
+/// The library exports this function as `CreateEvent`; `MacCreateEvent` is the name the header gives it.
+@library("Carbon") @mangle("CreateEvent") declare fn MacCreateEvent(allocator: *void, eventClass: u32, kind: u32, when: f64,
+    attributes: u32, out: **void) -> i32
+@library("Carbon") declare fn SetEventParameter(event: *void, name: u32, paramType: u32, size: u64, data: *void) -> i32
+@library("Carbon") declare fn SendEventToEventTarget(event: *void, target: *void) -> i32
+@library("Carbon") declare fn ReleaseEvent(event: *void)
+
+/// `EventTypeSpec`: an event class and kind.
+@repr(c) struct EventTypeSpec {
+    eventClass: u32
+    eventKind: u32
+}
+
+/// One registered hot key.
+struct HotKey {
+    id: u32
+    /// The `EventHotKeyRef`.
+    ref: *void
+}
+
+class ShortcutState {
+    keys: Vec<HotKey>
+    handlerInstalled: bool
+}
+
+global gShortcuts: *ShortcutState = nil
+
+fn state() -> *ShortcutState {
+    if gShortcuts == nil { gShortcuts = new ShortcutState() }
+    return gShortcuts
+}
+
+/// The Carbon modifiers of the `MOD_*` bits of `modifiers`.
+export fn carbonModifiers(modifiers: u32) -> u32 {
+    local out: u32 = 0
+    if (modifiers & MOD_SUPER) != 0 { out |= CARBON_COMMAND }
+    if (modifiers & MOD_SHIFT) != 0 { out |= CARBON_SHIFT }
+    if (modifiers & MOD_ALT) != 0 { out |= CARBON_OPTION }
+    if (modifiers & MOD_CONTROL) != 0 { out |= CARBON_CONTROL }
+    return out
+}
+
+/// The hot key event: sends the press or the release of the shortcut the event names.
+fn hotKeyPressed(next: *void, event: *void, data: *void) -> i32 {
+    local hotKey = HotKeyId { signature: 0, id: 0 }
+    local status = GetEventParameter(event, PARAM_DIRECT_OBJECT, TYPE_HOT_KEY_ID, nil, sizeOf(HotKeyId) as u64, nil,
+        &hotKey as *void)
+    if status != 0 || hotKey.signature != SIGNATURE { return EVENT_NOT_HANDLED }
+    if !isRegistered(hotKey.id) { return EVENT_NOT_HANDLED }
+    local kind = GetEventKind(event)
+    local pressed = kind == KIND_HOT_KEY_PRESSED
+    appEvent(AppEvent.Shortcut(hotKey.id, pressed ? ElementState.Pressed : ElementState.Released))
+    return 0
+}
+
+fn isRegistered(id: u32) -> bool {
+    for k in state().keys {
+        if k.id == id { return true }
+    }
+    return false
+}
+
+/// Installs the handler on the application target, once.
+fn installHandler(s: *ShortcutState) -> bool {
+    if s.handlerInstalled { return true }
+    local types: [EventTypeSpec; 2] = [
+        EventTypeSpec { eventClass: CLASS_KEYBOARD, eventKind: KIND_HOT_KEY_PRESSED },
+        EventTypeSpec { eventClass: CLASS_KEYBOARD, eventKind: KIND_HOT_KEY_RELEASED },
+    ]
+    local status = InstallEventHandler(GetApplicationEventTarget(), hotKeyPressed as usize as *void, 2, &types[0],
+        nil, nil)
+    s.handlerInstalled = status == 0
+    return s.handlerInstalled
+}
+
+/// Registers `keys` under `id`. An error when the key has no macOS code, or when the system refuses the combination
+/// (it is taken, or not allowed). `id` must not be registered already: `registerShortcut` removes it first.
+export fn registerKey(id: u32, keys: Accelerator) -> Option<OsError> {
+    local code = macosKeyCodeOf(keys.key)
+    if code == NO_KEY_CODE { return Option.Some(osError("this key has no macOS key code")) }
+    local s = state()
+    if !installHandler(s) { return Option.Some(osError("the shortcut handler could not be installed")) }
+    local ref: *void = nil
+    local status = RegisterEventHotKey(code as u32, carbonModifiers(keys.modifiers),
+        HotKeyId { signature: SIGNATURE, id: id }, GetApplicationEventTarget(), 0, &ref)
+    if status != 0 {
+        return Option.Some(OsError {
+            code: status as i64,
+            message: "the system refused the shortcut: it is taken or not allowed",
+        })
+    }
+    s.keys.push(HotKey { id: id, ref: ref })
+    return Option.None
+}
+
+/// Removes the hot key `id`. False when it is not registered.
+export fn unregister(id: u32) -> bool {
+    local s = state()
+    for k, i in s.keys {
+        if k.id == id {
+            UnregisterEventHotKey(k.ref)
+            s.keys.remove(i)
+            return true
+        }
+    }
+    return false
+}
+
+/// Sends a hot key event for `id` to the application target, as the system does for a press (`pressed`) or a
+/// release. Gives the status of the handler: `noErr` (0) when it handled the event.
+export fn sendHotKeyEvent(id: u32, pressed: bool) -> i32 {
+    local event: *void = nil
+    local kind = pressed ? KIND_HOT_KEY_PRESSED : KIND_HOT_KEY_RELEASED
+    local created = MacCreateEvent(nil, CLASS_KEYBOARD, kind, 0.0, 0, &event)
+    if created != 0 || event == nil { return created }
+    local hotKey = HotKeyId { signature: SIGNATURE, id: id }
+    SetEventParameter(event, PARAM_DIRECT_OBJECT, TYPE_HOT_KEY_ID, sizeOf(HotKeyId) as u64, &hotKey as *void)
+    local status = SendEventToEventTarget(event, GetApplicationEventTarget())
+    ReleaseEvent(event)
+    return status
+}

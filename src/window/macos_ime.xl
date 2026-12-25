@@ -1,0 +1,159 @@
+// Text input of a window (NSTextInputClient). The input method composes text in the view: `Ime.Preedit`
+// shows the composition and `Ime.Commit` the finished text. A key the input method turns into text sends no
+// key event of its own; that text comes with the key event (see macos_view.xl).
+//
+// Methods that take or return NSRange, NSPoint or NSRect by value are `export(c)`, so they follow the C
+// calling convention. Each is added to the class through a `@mangle` declaration of its symbol, which gives
+// its address (the same way as the other methods of the backend).
+
+from "std" import String
+from "../core" import intern
+from "../dpi" import Position, Size, positionToLogical, sizeToLogical
+from "../event" import Ime
+from "../platform/macos/objc" import NSRange, NSPoint, NSRect, nsRect, cls, sel, send, msgP, msgPRetB, msgRetU,
+    msgRetRect, msgRectRetRect, strOf, objc_getProtocol, class_addProtocol
+from "../platform/macos/app" import addMethod
+from "macos_record" import MacWindow, viewState
+from "macos_geometry" import scaleOf
+
+/// `NSNotFound`: no range, no character index.
+const NS_NOT_FOUND: u64 = 0x7FFFFFFFFFFFFFFF
+
+/// The plain NSString of an NSString or of an NSAttributedString.
+fn plainString(s: *void) -> *void {
+    if s == nil { return nil }
+    if msgPRetB(s, sel("isKindOfClass:"), cls("NSAttributedString")) != 0 { return send(s, "string") }
+    return s
+}
+
+export(c) fn imeInsertText(obj: *void, cmd: *void, s: *void, repl: NSRange) {
+    local w = viewState(obj)
+    if w == nil { return }
+    local text = strOf(plainString(s))
+    local composing = w.marked.length() > 0
+    w.marked = String()
+    w.markedUtf16 = 0
+    if w.inKeyDown && !composing {
+        w.keyText = String(text)
+        w.hasKeyText = true
+        return
+    }
+    w.input.ime(Ime.Preedit("", -1, -1))
+    if w.closed { return }
+    w.input.ime(Ime.Commit(intern(text)))
+}
+@mangle("imeInsertText") declare fn imeInsertTextImp()
+
+export(c) fn imeSetMarkedText(obj: *void, cmd: *void, s: *void, selected: NSRange, repl: NSRange) {
+    local w = viewState(obj)
+    if w == nil { return }
+    local ns = plainString(s)
+    local text = strOf(ns)
+    w.marked = String(text)
+    w.markedUtf16 = ns == nil ? 0 : msgRetU(ns, sel("length"))
+    // The cursor is at the end of the composed text; the range is in bytes.
+    local at = text.len as i64
+    w.input.ime(Ime.Preedit(intern(text), at, at))
+}
+@mangle("imeSetMarkedText") declare fn imeSetMarkedTextImp()
+
+fn imeUnmark(obj: *void, cmd: *void) {
+    local w = viewState(obj)
+    if w == nil || w.marked.length() == 0 { return }
+    w.marked = String()
+    w.markedUtf16 = 0
+    w.input.ime(Ime.Preedit("", -1, -1))
+}
+
+fn imeHasMarked(obj: *void, cmd: *void) -> u8 {
+    local w = viewState(obj)
+    if w == nil { return 0 }
+    return w.marked.length() > 0 ? 1 : 0
+}
+
+export(c) fn imeMarkedRange(obj: *void, cmd: *void) -> NSRange {
+    local w = viewState(obj)
+    if w == nil || w.marked.length() == 0 { return NSRange { location: NS_NOT_FOUND, length: 0 } }
+    return NSRange { location: 0, length: w.markedUtf16 }
+}
+@mangle("imeMarkedRange") declare fn imeMarkedRangeImp()
+
+export(c) fn imeSelectedRange(obj: *void, cmd: *void) -> NSRange {
+    local w = viewState(obj)
+    if w == nil || w.marked.length() == 0 { return NSRange { location: NS_NOT_FOUND, length: 0 } }
+    return NSRange { location: w.markedUtf16, length: 0 }
+}
+@mangle("imeSelectedRange") declare fn imeSelectedRangeImp()
+
+fn imeValidAttributes(obj: *void, cmd: *void) -> *void { return send(cls("NSArray"), "array") }
+
+export(c) fn imeSubstring(obj: *void, cmd: *void, r: NSRange, actual: *NSRange) -> *void { return nil }
+@mangle("imeSubstring") declare fn imeSubstringImp()
+
+export(c) fn imeCharacterIndex(obj: *void, cmd: *void, p: NSPoint) -> u64 { return NS_NOT_FOUND }
+@mangle("imeCharacterIndex") declare fn imeCharacterIndexImp()
+
+/// Where the input method puts its candidate window: the area of `setImeCursorArea`, in screen coordinates
+/// (points, y up).
+export(c) fn imeFirstRect(obj: *void, cmd: *void, r: NSRange, actual: *NSRange) -> NSRect {
+    local w = viewState(obj)
+    if w == nil { return nsRect(0.0, 0.0, 0.0, 0.0) }
+    local c = msgRectRetRect(w.ns, sel("contentRectForFrameRect:"), msgRetRect(w.ns, sel("frame")))
+    local top = c.y + c.height
+    local inWindow = nsRect(c.x + w.imeX, top - w.imeY - w.imeH, w.imeW, w.imeH)
+    return msgRectRetRect(w.ns, sel("convertRectToScreen:"), inWindow)
+}
+@mangle("imeFirstRect") declare fn imeFirstRectImp()
+
+fn imeDoCommand(obj: *void, cmd: *void, selector: *void) { }
+
+/// Adds the NSTextInputClient methods to the XLView class `view`.
+export fn addImeMethods(view: *void) {
+    addMethod(view, "insertText:replacementRange:", imeInsertTextImp as usize, "v@:@{_NSRange=QQ}")
+    addMethod(view, "setMarkedText:selectedRange:replacementRange:", imeSetMarkedTextImp as usize,
+        "v@:@{_NSRange=QQ}{_NSRange=QQ}")
+    addMethod(view, "unmarkText", imeUnmark as usize, "v@:")
+    addMethod(view, "hasMarkedText", imeHasMarked as usize, "c@:")
+    addMethod(view, "markedRange", imeMarkedRangeImp as usize, "{_NSRange=QQ}@:")
+    addMethod(view, "selectedRange", imeSelectedRangeImp as usize, "{_NSRange=QQ}@:")
+    addMethod(view, "validAttributesForMarkedText", imeValidAttributes as usize, "@@:")
+    addMethod(view, "attributedSubstringForProposedRange:actualRange:", imeSubstringImp as usize,
+        "@@:{_NSRange=QQ}^{_NSRange=QQ}")
+    addMethod(view, "characterIndexForPoint:", imeCharacterIndexImp as usize, "Q@:{CGPoint=dd}")
+    addMethod(view, "firstRectForCharacterRange:actualRange:", imeFirstRectImp as usize,
+        "{CGRect={CGPoint=dd}{CGSize=dd}}@:{_NSRange=QQ}^{_NSRange=QQ}")
+    addMethod(view, "doCommandBySelector:", imeDoCommand as usize, "v@::")
+    local proto = objc_getProtocol("NSTextInputClient")
+    if proto != nil { class_addProtocol(view, proto) }
+}
+
+/// Turns the input method on or off for `w`. Turning it off ends a composition that is still running.
+export fn setImeAllowedOf(w: *MacWindow, allowed: bool) {
+    if w.imeAllowed == allowed { return }
+    w.imeAllowed = allowed
+    if allowed {
+        w.input.ime(Ime.Enabled)
+        return
+    }
+    if w.marked.length() > 0 {
+        w.marked = String()
+        w.markedUtf16 = 0
+        local ctx = send(w.view, "inputContext")
+        if ctx != nil { send(ctx, "discardMarkedText") }
+    }
+    w.input.ime(Ime.Disabled)
+}
+
+/// The candidate window goes next to the text being composed: `position` and `size` in logical units of the
+/// client area.
+export fn setImeAreaOf(w: *MacWindow, position: Position, size: Size) {
+    local scale = scaleOf(w)
+    local l = positionToLogical(position, scale)
+    local s = sizeToLogical(size, scale)
+    w.imeX = l.x
+    w.imeY = l.y
+    w.imeW = s.width
+    w.imeH = s.height
+    local ctx = send(w.view, "inputContext")
+    if ctx != nil { send(ctx, "invalidateCharacterCoordinates") }
+}

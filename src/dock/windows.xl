@@ -1,0 +1,118 @@
+// The task bar of the Windows backend: the progress and the overlay image of a window's button, through ITaskbarList3.
+// Everything about the macOS Dock returns false.
+//
+// Windows ignores a call for a window whose button the task bar has not made yet, and reports success for it.
+
+from "std" import Result
+from "../handle" import RawWindowHandle
+from "../image" import Image
+from "../menu" import Menu
+from "../platform/windows/com" import guid, createObject, comSlot, comRelease, S_OK
+from "../platform/windows/icon" import iconOf
+from "../platform/windows/messages" import hwndOf, atRelease
+from "../platform/windows/wide" import toWide
+import * from "../platform/windows/win32"
+from "index" import Progress
+
+// Slots of ITaskbarList3 (shobjidl_core.h).
+const SLOT_HR_INIT: usize = 3
+const SLOT_SET_PROGRESS_VALUE: usize = 9
+const SLOT_SET_PROGRESS_STATE: usize = 10
+const SLOT_SET_OVERLAY_ICON: usize = 18
+
+// TBPFLAG.
+const TBPF_NOPROGRESS: u32 = 0
+const TBPF_INDETERMINATE: u32 = 1
+const TBPF_NORMAL: u32 = 2
+const TBPF_ERROR: u32 = 4
+const TBPF_PAUSED: u32 = 8
+
+/// The full bar in the steps SetProgressValue counts.
+const PROGRESS_STEPS: u64 = 1000
+
+/// The task bar object, nil until the first use and after the services are released.
+global gTaskbar: *void = nil
+
+/// The task bar object; nil when Windows gives none.
+fn taskbar() -> *void {
+    if gTaskbar != nil { return gTaskbar }
+    // CLSID_TaskbarList and IID_ITaskbarList3.
+    local clsid = guid(0x56FDF344, 0xFD6D, 0x11D0, 0x958A006097C9A090)
+    local iid = guid(0xEA1AFB91, 0x9E28, 0x4B86, 0x90E99E9F8A5EEFAF)
+    switch createObject(&clsid, &iid) {
+        case Result.Ok(obj) {
+            local init = comSlot(obj, SLOT_HR_INIT) as fn(c)(*void) -> i32
+            if init(obj) != S_OK {
+                comRelease(obj)
+                return nil
+            }
+            gTaskbar = obj
+            atRelease(releaseTaskbar)
+            return obj
+        }
+        case Result.Err(hr) { return nil }
+    }
+}
+
+fn releaseTaskbar() {
+    comRelease(gTaskbar)
+    gTaskbar = nil
+}
+
+/// `value` from 0.0 to 1.0 in steps of the bar; what lies outside is moved to the nearer end, and NaN is 0.
+export fn progressSteps(value: f64) -> u64 {
+    if !(value > 0.0) { return 0 }
+    if value >= 1.0 { return PROGRESS_STEPS }
+    return (value * (PROGRESS_STEPS as f64) + 0.5) as u64
+}
+
+/// The progress on the button of `window`.
+export fn setProgress(window: RawWindowHandle, progress: Progress) -> bool {
+    local hwnd = hwndOf(window)
+    if hwnd == nil { return false }
+    switch progress {
+        case Progress.None { return setState(hwnd, TBPF_NOPROGRESS) }
+        case Progress.Indeterminate { return setState(hwnd, TBPF_INDETERMINATE) }
+        case Progress.Normal(v) { return setState(hwnd, TBPF_NORMAL) && setValue(hwnd, v) }
+        case Progress.Paused(v) { return setState(hwnd, TBPF_PAUSED) && setValue(hwnd, v) }
+        case Progress.Failed(v) { return setState(hwnd, TBPF_ERROR) && setValue(hwnd, v) }
+    }
+}
+
+fn setState(hwnd: *void, state: u32) -> bool {
+    local bar = taskbar()
+    if bar == nil { return false }
+    local set = comSlot(bar, SLOT_SET_PROGRESS_STATE) as fn(c)(*void, *void, u32) -> i32
+    return set(bar, hwnd, state) == S_OK
+}
+
+fn setValue(hwnd: *void, value: f64) -> bool {
+    local bar = taskbar()
+    if bar == nil { return false }
+    local set = comSlot(bar, SLOT_SET_PROGRESS_VALUE) as fn(c)(*void, *void, u64, u64) -> i32
+    return set(bar, hwnd, progressSteps(value), PROGRESS_STEPS) == S_OK
+}
+
+/// The small image over the button of `window`; nil removes it. Screen readers read `description`.
+export fn setOverlay(window: RawWindowHandle, icon: *Image, description: str) -> bool {
+    local hwnd = hwndOf(window)
+    local bar = taskbar()
+    if hwnd == nil || bar == nil { return false }
+    local set = comSlot(bar, SLOT_SET_OVERLAY_ICON) as fn(c)(*void, *void, *void, *u16) -> i32
+    if icon == nil { return set(bar, hwnd, nil, nil) == S_OK }
+    local handle = iconOf(icon, false, 0, 0)
+    if handle == nil { return false }
+    // The task bar makes its own copy of the icon.
+    defer DestroyIcon(handle)
+    local text = toWide(description)
+    return set(bar, hwnd, handle, text.get(0)) == S_OK
+}
+
+/// The task bar shows no text on a button.
+export fn setBadge(text: str) -> bool { return false }
+
+export fn setIcon(icon: *Image) -> bool { return false }
+
+export fn setMenu(menu: *Menu) -> bool { return false }
+
+export fn setVisible(visible: bool) -> bool { return false }

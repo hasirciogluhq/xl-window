@@ -1,0 +1,409 @@
+// Tray icons of the Windows backend: the notification area, through Shell_NotifyIconW with the version 4 callbacks. The
+// callbacks come to the window of the services (platform/windows/messages), which hands them to `trayEvent`.
+//
+// The notifications are here too, because Windows shows a balloon only for an icon of the notification area: a visible
+// icon of the application, or one this file adds for as long as the balloon is there.
+
+from "std" import Vec, Option, Result
+from "../core" import appEvent
+from "../dpi" import PhysicalPosition, PhysicalSize
+from "../error" import OsError, osError
+from "../event" import AppEvent, MouseButton
+from "../image" import Image
+from "../menu" import Menu
+from "../menu/windows" import menuBuild, menuRelease, menuTrackAt
+from "../platform/windows/icon" import iconOf
+from "../platform/windows/messages" import WM_TRAY, messageWindow, setTrayHandler, setTaskbarHandler, atRelease
+from "../platform/windows/text" import utf8ToUtf16
+import * from "../platform/windows/win32"
+from "index" import TrayRect
+
+/// The sizes of szTip, szInfo and szInfoTitle in units, the NUL included. Longer text is cut between characters.
+const TIP_UNITS = 128
+const INFO_UNITS = 256
+const TITLE_UNITS = 64
+
+/// NOTIFYICONDATAW (shellapi.h), 976 bytes on x64.
+@repr(c)
+export struct NotifyIconDataW {
+    cbSize: u32
+    hWnd: *void
+    uID: u32
+    uFlags: u32
+    uCallbackMessage: u32
+    hIcon: *void
+    szTip: [u16; TIP_UNITS]
+    dwState: u32
+    dwStateMask: u32
+    szInfo: [u16; INFO_UNITS]
+    /// A union with uTimeout, which Windows no longer reads.
+    uVersion: u32
+    szInfoTitle: [u16; TITLE_UNITS]
+    dwInfoFlags: u32
+    guidItem: [u8; 16]
+    hBalloonIcon: *void
+}
+
+/// NOTIFYICONIDENTIFIER (shellapi.h), 40 bytes on x64.
+@repr(c)
+export struct NotifyIconIdentifier { cbSize: u32, hWnd: *void, uID: u32, guidItem: [u8; 16] }
+
+@library("shell32") declare fn Shell_NotifyIconW(message: u32, data: *NotifyIconDataW) -> i32
+@library("shell32") declare fn Shell_NotifyIconGetRect(id: *NotifyIconIdentifier, rect: *WinRect) -> i32
+
+const NIM_ADD: u32 = 0
+const NIM_MODIFY: u32 = 1
+const NIM_DELETE: u32 = 2
+const NIM_SETVERSION: u32 = 4
+const NIF_MESSAGE: u32 = 0x01
+const NIF_ICON: u32 = 0x02
+const NIF_TIP: u32 = 0x04
+const NIF_STATE: u32 = 0x08
+const NIF_INFO: u32 = 0x10
+/// Version 4 shows the tooltip only with this flag.
+const NIF_SHOWTIP: u32 = 0x80
+const NIS_HIDDEN: u32 = 1
+const NIIF_INFO: u32 = 1
+const NIIF_NOSOUND: u32 = 0x10
+const NOTIFYICON_VERSION_4: u32 = 4
+
+// The events of a version 4 icon.
+const WM_CONTEXTMENU: u32 = 0x007B
+const NIN_SELECT: u32 = 0x0400
+const NIN_KEYSELECT: u32 = 0x0401
+const NIN_BALLOONTIMEOUT: u32 = 0x0404
+const NIN_BALLOONUSERCLICK: u32 = 0x0405
+
+/// The id of the icon this file adds for a balloon. The ids of the other icons are below it; an id has 16 bits.
+const BALLOON_UID: u32 = 0xFFFF
+
+/// One icon of the notification area and what it shows.
+struct TrayRec {
+    /// The application's id, and the id Shell_NotifyIconW knows the icon by.
+    appId: u32
+    uid: u32
+    icon: *void
+    tip: [u16; TIP_UNITS]
+    hidden: bool
+    /// The popup menu of the icon, nil for none.
+    menu: *void
+    /// The id of the notification whose balloon the icon shows.
+    balloon: Option<u32>
+}
+
+/// The living icons; nil until the first one is made and after the services are released.
+global gIcons: *Vec<*TrayRec> = nil
+global gNextUid: u32 = 1
+
+/// Connects the icons with the window of the services. False when there is no such window.
+fn prepare() -> bool {
+    if gIcons != nil { return true }
+    if messageWindow() == nil { return false }
+    gIcons = new Vec<*TrayRec>()
+    setTrayHandler(trayEvent)
+    setTaskbarHandler(addAgain)
+    atRelease(releaseAll)
+    return true
+}
+
+/// Takes every icon away. A `TrayIcon` that is still there does nothing from now on.
+fn releaseAll() {
+    while !gIcons.isEmpty() { removeIcon(*gIcons.last()) }
+    delete gIcons
+    gIcons = nil
+}
+
+/// The record behind the `native` pointer of a `TrayIcon`; nil when the icon is gone.
+fn recOf(native: *void) -> *TrayRec {
+    if gIcons == nil { return nil }
+    for rec in *gIcons {
+        if *rec as *void == native { return *rec }
+    }
+    return nil
+}
+
+fn recOfUid(uid: u32) -> *TrayRec {
+    if gIcons == nil { return nil }
+    for rec in *gIcons {
+        if (*rec).uid == uid { return *rec }
+    }
+    return nil
+}
+
+/// An id no living icon has. There are far fewer icons than ids.
+fn newUid() -> u32 {
+    while true {
+        local uid = gNextUid
+        gNextUid = gNextUid == BALLOON_UID - 1 ? 1 : gNextUid + 1
+        if recOfUid(uid) == nil { return uid }
+    }
+}
+
+fn newRec(appId: u32, uid: u32, icon: *void) -> *TrayRec {
+    return new TrayRec {
+        appId: appId, uid: uid, icon: icon, tip: [0; TIP_UNITS], hidden: false, menu: nil, balloon: Option.None
+    }
+}
+
+/// What Windows is told about an icon. `uFlags` covers everything but a balloon.
+fn dataOf(rec: *TrayRec) -> NotifyIconDataW {
+    return NotifyIconDataW {
+        cbSize: sizeOf(NotifyIconDataW) as u32,
+        hWnd: messageWindow(),
+        uID: rec.uid,
+        uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP | NIF_STATE,
+        uCallbackMessage: WM_TRAY,
+        hIcon: rec.icon,
+        szTip: rec.tip,
+        dwState: rec.hidden ? NIS_HIDDEN : 0,
+        dwStateMask: NIS_HIDDEN,
+        szInfo: [0; INFO_UNITS],
+        uVersion: 0,
+        szInfoTitle: [0; TITLE_UNITS],
+        dwInfoFlags: 0,
+        guidItem: [0; 16],
+        hBalloonIcon: nil
+    }
+}
+
+/// Adds the icon to the notification area. False when Windows refuses it.
+fn addIcon(rec: *TrayRec) -> bool {
+    local data = dataOf(rec)
+    if Shell_NotifyIconW(NIM_ADD, &data) == 0 { return false }
+    data.uVersion = NOTIFYICON_VERSION_4
+    if Shell_NotifyIconW(NIM_SETVERSION, &data) != 0 { return true }
+    // Without version 4 the callbacks have another form, which `trayEvent` would misread.
+    Shell_NotifyIconW(NIM_DELETE, &data)
+    return false
+}
+
+/// Tells Windows about a change of the record.
+fn update(rec: *TrayRec) -> bool {
+    local data = dataOf(rec)
+    return Shell_NotifyIconW(NIM_MODIFY, &data) != 0
+}
+
+/// The Explorer started again and knows no icon any more. The icon of a balloon goes, because its balloon is gone.
+fn addAgain() {
+    local balloon = recOfUid(BALLOON_UID)
+    if balloon != nil { removeIcon(balloon) }
+    for rec in *gIcons {
+        (*rec).balloon = Option.None
+        addIcon(*rec)
+    }
+}
+
+/// Takes the icon out of the notification area and frees its record.
+fn removeIcon(rec: *TrayRec) {
+    local data = dataOf(rec)
+    Shell_NotifyIconW(NIM_DELETE, &data)
+    for r, i in *gIcons {
+        if *r == rec {
+            gIcons.remove(i)
+            break
+        }
+    }
+    // The icon of a balloon is a shared one of the system.
+    if rec.uid != BALLOON_UID { DestroyIcon(rec.icon) }
+    menuRelease(rec.menu)
+    delete rec
+}
+
+/// Adds an icon; `id` comes back in its events. Windows shows the image as it is, `template` is for macOS.
+export fn create(id: u32, icon: *Image, template: bool) -> Result<*void, OsError> {
+    if !prepare() { return Result.Err(osError("the window of the services cannot be made")) }
+    local handle = iconOf(icon, false, 0, 0)
+    if handle == nil { return Result.Err(osError("the icon cannot be made")) }
+    local rec = newRec(id, newUid(), handle)
+    if !addIcon(rec) {
+        DestroyIcon(handle)
+        delete rec
+        return Result.Err(osError("the notification area refused the icon"))
+    }
+    gIcons.push(rec)
+    return Result.Ok(rec as *void)
+}
+
+/// Removes the icon. This may run in the handler of its own click.
+export fn destroy(native: *void) {
+    local rec = recOf(native)
+    if rec != nil { removeIcon(rec) }
+}
+
+export fn setTooltip(native: *void, text: str) -> bool {
+    local rec = recOf(native)
+    if rec == nil { return false }
+    utf8ToUtf16(text.ptr, text.len, &rec.tip[0], TIP_UNITS)
+    return update(rec)
+}
+
+export fn setIcon(native: *void, icon: *Image, template: bool) -> bool {
+    local rec = recOf(native)
+    if rec == nil { return false }
+    local handle = iconOf(icon, false, 0, 0)
+    if handle == nil { return false }
+    local old = rec.icon
+    rec.icon = handle
+    local ok = update(rec)
+    // The notification area keeps its own copy, but only of the icon it was told last.
+    DestroyIcon(old)
+    return ok
+}
+
+export fn setVisible(native: *void, visible: bool) -> bool {
+    local rec = recOf(native)
+    if rec == nil { return false }
+    rec.hidden = !visible
+    return update(rec)
+}
+
+/// Windows shows no text beside the icon.
+export fn setTitle(native: *void, title: str) -> bool { return false }
+
+/// Replaces the popup menu of an icon; nil removes it.
+export fn setMenu(native: *void, menu: *Menu) -> bool {
+    local rec = recOf(native)
+    if rec == nil { return false }
+    local root: *void = nil
+    if menu != nil {
+        root = menuBuild(menu, false, nil)
+        if root == nil { return false }
+    }
+    menuRelease(rec.menu)
+    rec.menu = root
+    return true
+}
+
+/// Where the icon is on the desktop; None when Windows does not tell.
+export fn rect(native: *void) -> Option<TrayRect> {
+    local rec = recOf(native)
+    if rec == nil { return Option.None }
+    local id = NotifyIconIdentifier {
+        cbSize: sizeOf(NotifyIconIdentifier) as u32, hWnd: messageWindow(), uID: rec.uid, guidItem: [0; 16]
+    }
+    local r = WinRect { left: 0, top: 0, right: 0, bottom: 0 }
+    if Shell_NotifyIconGetRect(&id, &r) != 0 || r.right < r.left || r.bottom < r.top { return Option.None }
+    return Option.Some(TrayRect {
+        position: PhysicalPosition { x: r.left, y: r.top },
+        size: PhysicalSize { width: (r.right - r.left) as u32, height: (r.bottom - r.top) as u32 }
+    })
+}
+
+/// The mouse button an event of an icon stands for; None for the other events, such as the moves of the mouse.
+/// The keyboard selects an icon like the left button.
+export fn buttonOf(event: u32) -> Option<MouseButton> {
+    switch event {
+        case NIN_SELECT, NIN_KEYSELECT { return Option.Some(MouseButton.Left) }
+        case WM_CONTEXTMENU { return Option.Some(MouseButton.Right) }
+        case WM_MBUTTONUP { return Option.Some(MouseButton.Middle) }
+        default { return Option.None }
+    }
+}
+
+/// The point of the screen in the anchor of a callback: two signed 16-bit words, x in the low one. A monitor to the
+/// left of the primary one or above it has negative coordinates.
+export fn anchorPoint(anchor: u32) -> WinPoint {
+    return WinPoint {
+        x: (anchor & 0xFFFF) as u16 as i16 as i32,
+        y: (anchor >> 16) as u16 as i16 as i32
+    }
+}
+
+/// An event of the icon `uid`.
+fn trayEvent(uid: u32, event: u32, anchor: u32) {
+    local rec = recOfUid(uid)
+    if rec == nil { return }
+    if event == NIN_BALLOONTIMEOUT || event == NIN_BALLOONUSERCLICK {
+        balloonGone(rec, event == NIN_BALLOONUSERCLICK)
+        return
+    }
+    if uid == BALLOON_UID { return }
+    switch buttonOf(event) {
+        case Option.Some(button) {
+            if rec.menu == nil {
+                appEvent(AppEvent.TrayClicked(rec.appId, button))
+                return
+            }
+            local at = anchorPoint(anchor)
+            menuTrackAt(messageWindow(), rec.menu, at.x, at.y)
+        }
+        case Option.None { }
+    }
+}
+
+// ---- notifications ------------------------------------------------------------------------------------------------
+
+/// Shows the notification `id` in a balloon. One icon has one balloon, so an earlier one of this icon goes first.
+export fn showBalloon(id: u32, title: str, body: str, sound: bool) -> Option<OsError> {
+    if title.len == 0 && body.len == 0 { return Option.Some(osError("the notification has no text")) }
+    local rec = balloonIcon()
+    if rec == nil { return Option.Some(osError("the notification area refused the icon of the notification")) }
+    if rec.balloon.isSome() { clearBalloon(rec) }
+    local data = dataOf(rec)
+    data.uFlags = NIF_INFO
+    data.dwInfoFlags = NIIF_INFO | (sound ? 0 : NIIF_NOSOUND)
+    // An empty text would remove the balloon, so a notification with a title only gets a blank.
+    local text = body.len == 0 ? " " : body
+    utf8ToUtf16(title.ptr, title.len, &data.szInfoTitle[0], TITLE_UNITS)
+    utf8ToUtf16(text.ptr, text.len, &data.szInfo[0], INFO_UNITS)
+    if Shell_NotifyIconW(NIM_MODIFY, &data) == 0 {
+        if rec.uid == BALLOON_UID { removeIcon(rec) }
+        return Option.Some(osError("the notification area refused the notification"))
+    }
+    rec.balloon = Option.Some(id)
+    return Option.None
+}
+
+/// Takes the balloon of the notification `id` away. False when it is not shown.
+export fn removeBalloon(id: u32) -> bool {
+    if gIcons == nil { return false }
+    for r in *gIcons {
+        local rec = *r
+        switch rec.balloon {
+            case Option.Some(shown) {
+                if shown == id {
+                    clearBalloon(rec)
+                    if rec.uid == BALLOON_UID { removeIcon(rec) }
+                    return true
+                }
+            }
+            case Option.None { }
+        }
+    }
+    return false
+}
+
+fn clearBalloon(rec: *TrayRec) {
+    local data = dataOf(rec)
+    data.uFlags = NIF_INFO
+    Shell_NotifyIconW(NIM_MODIFY, &data)
+    rec.balloon = Option.None
+}
+
+/// The balloon of an icon went away, because its time was over or because the user clicked it.
+fn balloonGone(rec: *TrayRec, clicked: bool) {
+    local shown = rec.balloon
+    rec.balloon = Option.None
+    if rec.uid == BALLOON_UID { removeIcon(rec) }
+    if !clicked { return }
+    switch shown {
+        case Option.Some(id) { appEvent(AppEvent.NotificationClicked(id)) }
+        case Option.None { }
+    }
+}
+
+/// The icon a balloon goes to: the first visible one (Windows shows no balloon for a hidden icon), or one added for it.
+/// Nil when Windows refuses that one.
+fn balloonIcon() -> *TrayRec {
+    if !prepare() { return nil }
+    for rec in *gIcons {
+        if !(*rec).hidden { return *rec }
+    }
+    local rec = newRec(0, BALLOON_UID, LoadIconW(nil, IDI_APPLICATION))
+    if !addIcon(rec) {
+        delete rec
+        return nil
+    }
+    gIcons.push(rec)
+    return rec
+}

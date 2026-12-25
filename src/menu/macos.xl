@@ -1,0 +1,448 @@
+// The macOS menus: the menu bar, context menus, and the NSMenu objects the tray and the Dock build from a `Menu`.
+//
+// Every command item carries its id in `tag` and sends `AppEvent.MenuItem(id)` to one target object. The state of a
+// command lives in the item: the target answers `validateMenuItem:` with it, so autoenabling keeps that state and still
+// validates the standard items, which have no target.
+//
+// `installed` lists the NSMenu objects on screen or installed, so `setItemEnabled` and its siblings reach each of them.
+// It holds no reference: the owner of a menu keeps it alive and calls `unregisterMenu` before it releases it.
+
+from "std" import Vec, String, Option, format
+import "../core" as core
+from "../dpi" import Position, positionToLogical
+from "../event" import AppEvent
+from "../handle" import RawWindowHandle
+from "../input/accelerator" import Accelerator
+from "../input/keyboard" import KeyCode, usLayoutText, MOD_SHIFT, MOD_CONTROL, MOD_ALT, MOD_SUPER
+from "../platform/macos/app" import app, newClass, addMethod
+from "../platform/macos/objc" import cls, sel, send, msgP, msgPPP, msgI, msgU, msgB, msgRetI, msgRetB, msgRetD,
+    msgRetRect, NSPoint, strOf, nsString, objc_registerClassPair
+from "index" import Menu, MenuEntry, MenuCommand, StandardAction
+
+// NSEventModifierFlag bits, as NSEvent.h defines them.
+const FLAG_SHIFT: u64 = 131072
+const FLAG_CONTROL: u64 = 262144
+const FLAG_OPTION: u64 = 524288
+const FLAG_COMMAND: u64 = 1048576
+
+// NSControlStateValue: a check mark shows for on.
+const STATE_OFF: i64 = 0
+const STATE_ON: i64 = 1
+
+/// `popUpMenuPositioningItem:atLocation:inView:`, which returns BOOL.
+@library("objc") @mangle("objc_msgSend")
+declare fn msgPopUp(r: *void, s: *void, item: *void, at: NSPoint, view: *void) -> u8
+/// `performSelector:withObject:afterDelay:`.
+@library("objc") @mangle("objc_msgSend")
+declare fn msgPerformLater(r: *void, s: *void, action: *void, obj: *void, delay: f64) -> *void
+
+/// The menus that a window bar and the application menu point at. Filled while a bar is built.
+struct Roles {
+    services: *void
+    windows: *void
+}
+
+/// The menu bar that is installed, nil before `installDefaultMenu`. It holds one retain, given up on replacement.
+global gBar: *void = nil
+
+/// The NSMenu objects on screen or installed. Not retained, see the header.
+global gInstalled: *Vec<*void> = nil
+
+/// The one object that answers the items. It lives until the process ends.
+global gTarget: *void = nil
+
+// ---- the target object ------------------------------------------------------------------------
+
+fn target() -> *void {
+    if gTarget == nil { gTarget = send(send(targetClass(), "alloc"), "init") }
+    return gTarget
+}
+
+fn targetClass() -> *void {
+    local c = newClass("NSObject", "XLMenuTarget")
+    if c == nil { return cls("XLMenuTarget") }
+    addMethod(c, "menuItemChosen:", menuItemChosen as usize, "v@:@")
+    addMethod(c, "validateMenuItem:", validateItem as usize, "c@:@")
+    addMethod(c, "releaseLater:", releaseDeferred as usize, "v@:@")
+    objc_registerClassPair(c)
+    return c
+}
+
+/// The action of every command item. The tag is the id; a tag of 0 is not an item of the application.
+fn menuItemChosen(obj: *void, cmd: *void, sender: *void) {
+    local id = msgRetI(sender, sel("tag"))
+    if id <= 0 { return }
+    core.appEvent(AppEvent.MenuItem(id as u32))
+}
+
+/// Keeps the enabled state the item holds: AppKit then sets what the item already has.
+fn validateItem(obj: *void, cmd: *void, item: *void) -> u8 { return msgRetB(item, sel("isEnabled")) }
+
+fn releaseDeferred(obj: *void, cmd: *void, object: *void) { send(object, "release") }
+
+/// Releases `object` after the current callback. A menu or an item may be on the stack of the action that frees it.
+export fn releaseLater(object: *void) {
+    if object == nil { return }
+    msgPerformLater(target(), sel("performSelector:withObject:afterDelay:"), sel("releaseLater:"), object, 0.0)
+}
+
+// ---- registry ---------------------------------------------------------------------------------
+
+fn installed() -> *Vec<*void> {
+    if gInstalled == nil { gInstalled = new Vec<*void>() }
+    return gInstalled
+}
+
+/// Lists `ns` as installed. The owner keeps the reference.
+fn addInstalled(ns: *void) { installed().push(ns) }
+
+/// Forgets `ns`, a menu its owner is about to release. Does nothing for a menu that is not listed.
+export fn unregisterMenu(ns: *void) {
+    local list = installed()
+    for m, i in list {
+        if *m == ns {
+            list.remove(i)
+            return
+        }
+    }
+}
+
+/// Appends the items with `id` of `menu` and of its submenus to `out`.
+fn collectItems(menu: *void, id: i64, out: *Vec<*void>) {
+    local count = msgRetI(menu, sel("numberOfItems"))
+    for i in 0..count {
+        local item = msgI(menu, sel("itemAtIndex:"), i)
+        if msgRetI(item, sel("tag")) == id { out.push(item) }
+        local sub = send(item, "submenu")
+        if sub != nil { collectItems(sub, id, out) }
+    }
+}
+
+/// The items with `id` in every installed menu. Id 0 is no item.
+fn itemsWithId(id: u32) -> Vec<*void> {
+    local found = Vec<*void>()
+    if id == 0 { return found }
+    for m in installed() { collectItems(*m, id as i64, &found) }
+    return found
+}
+
+/// Changes every installed item with this id. False when there is none.
+export fn setItemEnabled(id: u32, enabled: bool) -> bool {
+    local items = itemsWithId(id)
+    for it in items { msgB(*it, sel("setEnabled:"), enabled) }
+    return !items.isEmpty()
+}
+
+export fn setItemChecked(id: u32, checked: bool) -> bool {
+    local items = itemsWithId(id)
+    for it in items { msgI(*it, sel("setState:"), checked ? STATE_ON : STATE_OFF) }
+    return !items.isEmpty()
+}
+
+export fn setItemTitle(id: u32, title: str) -> bool {
+    local items = itemsWithId(id)
+    for it in items { msgP(*it, sel("setTitle:"), nsString(title)) }
+    return !items.isEmpty()
+}
+
+// ---- building ---------------------------------------------------------------------------------
+
+/// A new autoreleased NSMenu.
+fn newMenu(title: str) -> *void {
+    return send(msgP(send(cls("NSMenu"), "alloc"), sel("initWithTitle:"), nsString(title)), "autorelease")
+}
+
+/// A new autoreleased NSMenuItem. Its action is `action` (nil for none), its key equivalent `key` ("" for none).
+fn newItem(title: str, action: *void, key: str) -> *void {
+    local alloc = send(cls("NSMenuItem"), "alloc")
+    local item = msgPPP(alloc, sel("initWithTitle:action:keyEquivalent:"), nsString(title), action, nsString(key))
+    return send(item, "autorelease")
+}
+
+fn addItem(ns: *void, item: *void) { msgP(ns, sel("addItem:"), item) }
+
+/// The NSMenu of `menu` with its entries, registered as installed. The caller owns it (one retain) and calls
+/// `unregisterMenu` before it releases it.
+export fn buildMenu(menu: *Menu) -> *void { return buildTree(menu, nil) }
+
+/// `roles` is nil for a menu that is not a bar: its Services and Window submenus then belong to nobody.
+fn buildTree(menu: *Menu, roles: *Roles) -> *void {
+    local ns = newMenu(menu.title.asStr())
+    fillMenu(ns, menu, roles)
+    addInstalled(ns)
+    return send(ns, "retain")
+}
+
+fn fillMenu(ns: *void, menu: *Menu, roles: *Roles) {
+    for e in menu.entries {
+        switch *e {
+            case MenuEntry.Command(c) { addCommand(ns, &c) }
+            case MenuEntry.Standard(action) { addStandard(ns, action, roles) }
+            case MenuEntry.Submenu(b) { addSubmenu(ns, b.get(), roles) }
+            case MenuEntry.Separator { addItem(ns, send(cls("NSMenuItem"), "separatorItem")) }
+        }
+    }
+}
+
+fn addCommand(ns: *void, c: *MenuCommand) {
+    if c.id == 0 { return }
+    local item = newItem(c.title.asStr(), sel("menuItemChosen:"), "")
+    switch c.shortcut {
+        case Option.Some(a) { setShortcut(item, a) }
+        case Option.None { }
+    }
+    msgI(item, sel("setTag:"), c.id as i64)
+    msgP(item, sel("setTarget:"), target())
+    msgB(item, sel("setEnabled:"), c.enabled)
+    if c.checked { msgI(item, sel("setState:"), STATE_ON) }
+    addItem(ns, item)
+}
+
+fn addSubmenu(ns: *void, child: *Menu, roles: *Roles) {
+    local sub = newMenu(child.title.asStr())
+    fillMenu(sub, child, roles)
+    if roles != nil && (hasStandard(child, StandardAction.Minimize) || hasStandard(child, StandardAction.Zoom)) {
+        roles.windows = sub
+    }
+    local item = newItem(child.title.asStr(), nil, "")
+    msgP(item, sel("setSubmenu:"), sub)
+    addItem(ns, item)
+}
+
+fn hasStandard(menu: *Menu, action: StandardAction) -> bool {
+    for e in menu.entries {
+        switch *e {
+            case MenuEntry.Standard(a) { if a == action { return true } }
+            case MenuEntry.Command { }
+            case MenuEntry.Submenu { }
+            case MenuEntry.Separator { }
+        }
+    }
+    return false
+}
+
+/// The name of the application, as the Dock and the menu bar show it.
+fn appName() -> String {
+    return String(strOf(send(send(cls("NSProcessInfo"), "processInfo"), "processName")))
+}
+
+fn standardItem(ns: *void, title: str, action: *u8, key: str, mask: u64) {
+    local item = newItem(title, sel(action), key)
+    if mask != 0 { msgU(item, sel("setKeyEquivalentModifierMask:"), mask) }
+    addItem(ns, item)
+}
+
+/// The items the platform carries out itself. Their targets are nil, so the responder chain runs and validates them.
+fn addStandard(ns: *void, action: StandardAction, roles: *Roles) {
+    local command: u64 = FLAG_COMMAND
+    switch action {
+        case StandardAction.About {
+            local name = appName()
+            standardItem(ns, format("About {}", &name).asStr(), "orderFrontStandardAboutPanel:", "", 0)
+        }
+        case StandardAction.Services {
+            local sub = newMenu("Services")
+            local item = newItem("Services", nil, "")
+            msgP(item, sel("setSubmenu:"), sub)
+            addItem(ns, item)
+            if roles != nil { roles.services = sub }
+        }
+        case StandardAction.Hide {
+            local name = appName()
+            standardItem(ns, format("Hide {}", &name).asStr(), "hide:", "h", command)
+        }
+        case StandardAction.HideOthers {
+            standardItem(ns, "Hide Others", "hideOtherApplications:", "h", command | FLAG_OPTION)
+        }
+        case StandardAction.ShowAll { standardItem(ns, "Show All", "unhideAllApplications:", "", 0) }
+        case StandardAction.Quit {
+            local name = appName()
+            standardItem(ns, format("Quit {}", &name).asStr(), "terminate:", "q", command)
+        }
+        case StandardAction.CloseWindow { standardItem(ns, "Close", "performClose:", "w", command) }
+        case StandardAction.Minimize { standardItem(ns, "Minimize", "performMiniaturize:", "m", command) }
+        case StandardAction.Zoom { standardItem(ns, "Zoom", "performZoom:", "", 0) }
+        case StandardAction.ToggleFullscreen {
+            standardItem(ns, "Toggle Full Screen", "toggleFullScreen:", "f", command | FLAG_CONTROL)
+        }
+        case StandardAction.BringAllToFront { standardItem(ns, "Bring All to Front", "arrangeInFront:", "", 0) }
+        case StandardAction.Undo { standardItem(ns, "Undo", "undo:", "z", command) }
+        case StandardAction.Redo { standardItem(ns, "Redo", "redo:", "z", command | FLAG_SHIFT) }
+        case StandardAction.Cut { standardItem(ns, "Cut", "cut:", "x", command) }
+        case StandardAction.Copy { standardItem(ns, "Copy", "copy:", "c", command) }
+        case StandardAction.Paste { standardItem(ns, "Paste", "paste:", "v", command) }
+        case StandardAction.SelectAll { standardItem(ns, "Select All", "selectAll:", "a", command) }
+    }
+}
+
+/// The application menu, Edit and Window of a program that gives no menu bar of its own.
+fn defaultMenu() -> Menu {
+    local bar = Menu("")
+    local appMenu = Menu("")
+    appMenu.standard(StandardAction.About)
+    appMenu.separator()
+    appMenu.standard(StandardAction.Services)
+    appMenu.separator()
+    appMenu.standard(StandardAction.Hide)
+    appMenu.standard(StandardAction.HideOthers)
+    appMenu.standard(StandardAction.ShowAll)
+    appMenu.separator()
+    appMenu.standard(StandardAction.Quit)
+    bar.submenu(appMenu)
+
+    local edit = Menu("Edit")
+    edit.standard(StandardAction.Undo)
+    edit.standard(StandardAction.Redo)
+    edit.separator()
+    edit.standard(StandardAction.Cut)
+    edit.standard(StandardAction.Copy)
+    edit.standard(StandardAction.Paste)
+    edit.standard(StandardAction.SelectAll)
+    bar.submenu(edit)
+
+    local window = Menu("Window")
+    window.standard(StandardAction.Minimize)
+    window.standard(StandardAction.Zoom)
+    window.separator()
+    window.standard(StandardAction.BringAllToFront)
+    window.separator()
+    window.standard(StandardAction.CloseWindow)
+    window.standard(StandardAction.ToggleFullscreen)
+    bar.submenu(window)
+    return bar
+}
+
+// ---- shortcuts --------------------------------------------------------------------------------
+
+fn setShortcut(item: *void, a: Accelerator) {
+    local key = keyEquivalent(a.key)
+    if key.length() == 0 { return }
+    msgP(item, sel("setKeyEquivalent:"), nsString(key.asStr()))
+    msgU(item, sel("setKeyEquivalentModifierMask:"), maskOf(a.modifiers))
+}
+
+/// The key equivalent of a key: its character, or the AppKit function-key code of a key without one.
+fn keyEquivalent(key: KeyCode) -> String {
+    local cp = specialKeyCodepoint(key)
+    if cp != 0 { return utf8Of(cp) }
+    return String(usLayoutText(key, false))
+}
+
+/// The AppKit code of a key without a character on a US layout, 0 for the others. The values are those of NSText.h and
+/// NSEvent.h. The documentation of `keyEquivalent` asks for NSBackspaceCharacter for the key above Return and for
+/// NSDeleteCharacter for the forward Delete key, unlike the characters the keys type.
+fn specialKeyCodepoint(key: KeyCode) -> u32 {
+    // F1 to F35 are consecutive, from 0xF704 (NSF1FunctionKey).
+    local f = (key as i32) - (KeyCode.F1 as i32)
+    if f >= 0 && f < 35 { return 0xF704 + (f as u32) }
+    switch key {
+        case KeyCode.Enter { return 0x0D }
+        case KeyCode.NumpadEnter { return 0x03 }
+        case KeyCode.Tab { return 0x09 }
+        case KeyCode.Escape { return 0x1B }
+        case KeyCode.Backspace { return 0x08 }
+        case KeyCode.Delete { return 0x7F }
+        case KeyCode.Insert { return 0xF727 }
+        case KeyCode.Home { return 0xF729 }
+        case KeyCode.End { return 0xF72B }
+        case KeyCode.PageUp { return 0xF72C }
+        case KeyCode.PageDown { return 0xF72D }
+        case KeyCode.ArrowUp { return 0xF700 }
+        case KeyCode.ArrowDown { return 0xF701 }
+        case KeyCode.ArrowLeft { return 0xF702 }
+        case KeyCode.ArrowRight { return 0xF703 }
+        default { return 0 }
+    }
+}
+
+/// The UTF-8 text of one code point below 0x10000.
+fn utf8Of(cp: u32) -> String {
+    local b: [u8; 3] = [0, 0, 0]
+    if cp < 0x80 {
+        b[0] = cp as u8
+        return String(b[..1])
+    }
+    if cp < 0x800 {
+        b[0] = (0xC0 | (cp >> 6)) as u8
+        b[1] = (0x80 | (cp & 0x3F)) as u8
+        return String(b[..2])
+    }
+    b[0] = (0xE0 | (cp >> 12)) as u8
+    b[1] = (0x80 | ((cp >> 6) & 0x3F)) as u8
+    b[2] = (0x80 | (cp & 0x3F)) as u8
+    return String(b[..3])
+}
+
+/// The NSEventModifierFlags of the `MOD_*` bits of a shortcut.
+fn maskOf(modifiers: u32) -> u64 {
+    local m: u64 = 0
+    if (modifiers & MOD_SHIFT) != 0 { m |= FLAG_SHIFT }
+    if (modifiers & MOD_CONTROL) != 0 { m |= FLAG_CONTROL }
+    if (modifiers & MOD_ALT) != 0 { m |= FLAG_OPTION }
+    if (modifiers & MOD_SUPER) != 0 { m |= FLAG_COMMAND }
+    return m
+}
+
+// ---- installing -------------------------------------------------------------------------------
+
+/// Releases a menu that was installed before, once its action has returned.
+fn retire(old: *void) {
+    if old == nil { return }
+    unregisterMenu(old)
+    releaseLater(old)
+}
+
+/// Makes `menu` the menu bar, with its Services and Window menus. False when there is no application.
+fn installBar(menu: *Menu) -> bool {
+    local nsApp = app()
+    if nsApp == nil { return false }
+    local roles = Roles { services: nil, windows: nil }
+    local bar = buildTree(menu, &roles)
+    msgP(nsApp, sel("setMainMenu:"), bar)
+    msgP(nsApp, sel("setServicesMenu:"), roles.services)
+    msgP(nsApp, sel("setWindowsMenu:"), roles.windows)
+    retire(gBar)
+    gBar = bar
+    return true
+}
+
+fn installDefault() -> bool {
+    local bar = defaultMenu()
+    return installBar(&bar)
+}
+
+/// Installs the default menu bar. The loop calls it before the application finishes launching.
+export fn installDefaultMenu() {
+    installDefault()
+}
+
+/// Replaces the menu bar with `menu`; nil restores the default one.
+export fn setAppMenu(menu: *Menu) -> bool {
+    if menu == nil { return installDefault() }
+    return installBar(menu)
+}
+
+/// Menu bars belong to the application on macOS, not to windows.
+export fn setWindowMenu(window: RawWindowHandle, menu: *Menu) -> bool { return false }
+
+/// Shows `menu` at `position` of the window's client area, and returns when it is closed.
+export fn showContextMenu(window: RawWindowHandle, menu: *Menu, position: Position) -> bool {
+    switch window {
+        case RawWindowHandle.AppKit(view, win) { return popUp(view, win, menu, position) }
+        default { return false }
+    }
+}
+
+fn popUp(view: *void, win: *void, menu: *Menu, position: Position) -> bool {
+    if view == nil || win == nil { return false }
+    local ns = buildMenu(menu)
+    // NSView coordinates are points from the bottom unless the view is flipped.
+    local scale = msgRetD(win, sel("backingScaleFactor"))
+    local logical = positionToLogical(position, scale)
+    local y = logical.y
+    if msgRetB(view, sel("isFlipped")) == 0 { y = msgRetRect(view, sel("bounds")).height - logical.y }
+    msgPopUp(ns, sel("popUpMenuPositioningItem:atLocation:inView:"), nil, NSPoint { x: logical.x, y: y }, view)
+    unregisterMenu(ns)
+    send(ns, "release")
+    return true
+}

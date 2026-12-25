@@ -1,0 +1,153 @@
+// The macOS tray icons: status items of the menu bar. Without a menu a click sends `AppEvent.TrayClicked`; with a menu
+// the status item opens the menu and sends nothing. The tag of the status button is the icon id.
+
+from "std" import Option, Result
+import "../core" as core
+from "../dpi" import PhysicalPosition, PhysicalSize, roundToI32, roundToU32
+from "../error" import OsError, osError
+from "../event" import AppEvent, MouseButton
+from "../image" import Image
+from "../menu" import Menu
+from "../menu/macos" import buildMenu, unregisterMenu, releaseLater
+from "../platform/macos/app" import app, newClass, addMethod, nsImageOf
+from "../platform/macos/objc" import cls, sel, send, msgP, msgI, msgU, msgB, msgD, msgRetI, msgRetU, msgRetD,
+    msgRetRect, nsString, objc_registerClassPair
+from "index" import TrayRect
+
+/// `NSEventTypeRightMouseUp`, which tells a right click from a left one (NSEvent.h).
+const EVENT_RIGHT_MOUSE_UP: u64 = 4
+
+/// The mouse-up masks of both buttons: `NSEventMaskLeftMouseUp` (1 << 2) and `NSEventMaskRightMouseUp` (1 << 4).
+const CLICK_MASK: u64 = 20
+
+/// `NSVariableStatusItemLength`: the item takes the width its content needs.
+const VARIABLE_LENGTH: f64 = -1.0
+
+/// The height of an icon in points. The bar is 22 points or higher, and the icons of the system leave a margin in it.
+const ICON_HEIGHT: f64 = 18.0
+
+/// What the backend keeps for one icon. `item` and `menu` are retained by it; `menu` is nil for none.
+struct TrayNative {
+    item: *void
+    menu: *void
+}
+
+global gTrayTarget: *void = nil
+
+// ---- the target of the button -----------------------------------------------------------------
+
+fn trayTarget() -> *void {
+    if gTrayTarget == nil { gTrayTarget = send(send(trayTargetClass(), "alloc"), "init") }
+    return gTrayTarget
+}
+
+fn trayTargetClass() -> *void {
+    local c = newClass("NSObject", "XLTrayTarget")
+    if c == nil { return cls("XLTrayTarget") }
+    addMethod(c, "iconClicked:", iconClicked as usize, "v@:@")
+    objc_registerClassPair(c)
+    return c
+}
+
+/// The action of every icon. The id and the button are read before the event is sent: the handler may destroy the icon.
+fn iconClicked(obj: *void, cmd: *void, button: *void) {
+    local id = msgRetI(button, sel("tag"))
+    core.appEvent(AppEvent.TrayClicked(id as u32, clickedButton()))
+}
+
+fn clickedButton() -> MouseButton {
+    local event = send(app(), "currentEvent")
+    if event != nil && msgRetU(event, sel("type")) == EVENT_RIGHT_MOUSE_UP { return MouseButton.Right }
+    return MouseButton.Left
+}
+
+// ---- icons ------------------------------------------------------------------------------------
+
+fn itemOf(native: *void) -> *void { return (native as *TrayNative).item }
+
+/// The NSStatusBarButton of an icon: the view that receives its clicks. The tests click it.
+export fn buttonOf(native: *void) -> *void { return send(itemOf(native), "button") }
+
+/// Shows an icon in the menu bar. The id comes back in the clicks.
+export fn create(id: u32, icon: *Image, template: bool) -> Result<*void, OsError> {
+    local bar = send(cls("NSStatusBar"), "systemStatusBar")
+    local item = msgD(bar, sel("statusItemWithLength:"), VARIABLE_LENGTH)
+    if item == nil { return Result.Err(osError("the menu bar has no room for another icon")) }
+    local record = new TrayNative { item: send(item, "retain"), menu: nil }
+    local button = send(record.item, "button")
+    msgI(button, sel("setTag:"), id as i64)
+    msgU(button, sel("sendActionOn:"), CLICK_MASK)
+    msgP(button, sel("setTarget:"), trayTarget())
+    msgP(button, sel("setAction:"), sel("iconClicked:"))
+    setIcon(record as *void, icon, template)
+    return Result.Ok(record as *void)
+}
+
+/// `template`: macOS colors the image to fit the bar and uses its alpha only.
+export fn setIcon(native: *void, icon: *Image, template: bool) -> bool {
+    if icon == nil || icon.height == 0 { return false }
+    local width = ICON_HEIGHT * (icon.width as f64) / (icon.height as f64)
+    local image = nsImageOf(icon, width, ICON_HEIGHT)
+    if image == nil { return false }
+    msgB(image, sel("setTemplate:"), template)
+    msgP(buttonOf(native), sel("setImage:"), image)
+    return true
+}
+
+export fn setTitle(native: *void, title: str) -> bool {
+    msgP(buttonOf(native), sel("setTitle:"), nsString(title))
+    return true
+}
+
+export fn setTooltip(native: *void, text: str) -> bool {
+    msgP(buttonOf(native), sel("setToolTip:"), text.len == 0 ? nil : nsString(text))
+    return true
+}
+
+/// Opens `menu` on a click, or with `nil` removes it. The status item and this record each retain the menu.
+export fn setMenu(native: *void, menu: *Menu) -> bool {
+    local record = native as *TrayNative
+    local ns: *void = nil
+    if menu != nil { ns = buildMenu(menu) }
+    msgP(record.item, sel("setMenu:"), ns)
+    if record.menu != nil {
+        unregisterMenu(record.menu)
+        releaseLater(record.menu)
+    }
+    record.menu = ns
+    return true
+}
+
+export fn setVisible(native: *void, visible: bool) -> bool {
+    msgB(itemOf(native), sel("setVisible:"), visible)
+    return true
+}
+
+/// The icon on the desktop, in physical pixels from the top-left of the primary screen; None when it is not known.
+export fn rect(native: *void) -> Option<TrayRect> {
+    local window = send(buttonOf(native), "window")
+    if window == nil { return Option.None }
+    local frame = msgRetRect(window, sel("frame"))
+    local scale = msgRetD(window, sel("backingScaleFactor"))
+    local screens = send(cls("NSScreen"), "screens")
+    if msgRetU(screens, sel("count")) == 0 { return Option.None }
+    local primary = msgRetRect(msgU(screens, sel("objectAtIndex:"), 0), sel("frame"))
+    // The frame is measured from the bottom left of the primary screen, the position from the top left.
+    local top = primary.height - (frame.y + frame.height)
+    return Option.Some(TrayRect {
+        position: PhysicalPosition { x: roundToI32(frame.x * scale), y: roundToI32(top * scale) },
+        size: PhysicalSize { width: roundToU32(frame.width * scale), height: roundToU32(frame.height * scale) }
+    })
+}
+
+/// Removes the icon. Safe inside its own click: the item and the menu are released after the current callback.
+export fn destroy(native: *void) {
+    local record = native as *TrayNative
+    msgP(send(cls("NSStatusBar"), "systemStatusBar"), sel("removeStatusItem:"), record.item)
+    if record.menu != nil {
+        unregisterMenu(record.menu)
+        releaseLater(record.menu)
+    }
+    releaseLater(record.item)
+    delete record
+}

@@ -1,0 +1,110 @@
+// Registers the Objective-C classes of the macOS window backend: XLWindow (a window that may become key and
+// main), XLView (the drawing view, which also receives the input) and XLWindowDelegate (the events of one
+// window). Each XLView and XLWindowDelegate keeps its `MacWindow` in an instance variable, so a callback finds
+// the window from its receiver.
+
+from "../platform/macos/objc" import objc_getClass, objc_allocateClassPair, objc_registerClassPair, class_addIvar,
+    class_getInstanceVariable, ivar_getOffset
+from "../platform/macos/app" import addMethod
+from "macos_record" import Registry
+from "macos_view" import viewYes, viewYesArg, viewKeyDown, viewKeyUp, viewFlagsChanged, viewMouseDown,
+    viewMouseUp, viewRightMouseDown, viewRightMouseUp, viewOtherMouseDown, viewOtherMouseUp, viewMouseMoved,
+    viewMouseEntered, viewMouseExited, viewScrollWheel, viewMagnify, viewRotate, viewDrawRect,
+    viewResetCursorRects, viewAppearanceChanged, viewDraggingEntered, viewDraggingExited, viewPerformDrag
+from "macos_ime" import addImeMethods
+from "macos_delegate" import delShouldClose, delDidResize, delDidMove, delDidBecomeKey, delDidResignKey,
+    delBackingChanged, delOcclusionChanged, delFullscreenChanged
+
+/// A class named `name` that inherits from `superName`, with the record instance variable `xlState`: a
+/// pointer, 8 bytes, 8-byte aligned. The caller adds methods and registers it. Nil when the name is taken.
+fn newClassWithRecord(superName: *u8, name: *u8) -> *void {
+    local c = objc_allocateClassPair(objc_getClass(superName), name, 0)
+    if c == nil { return nil }
+    class_addIvar(c, "xlState", 8, 3, "^v")
+    return c
+}
+
+/// The byte offset of the record instance variable of `c`.
+fn recordOffset(c: *void) -> usize {
+    return ivar_getOffset(class_getInstanceVariable(c, "xlState")) as usize
+}
+
+fn registerWindowClass(r: *Registry) {
+    local win = objc_getClass("XLWindow")
+    if win == nil {
+        win = objc_allocateClassPair(objc_getClass("NSWindow"), "XLWindow", 0)
+        if win == nil { return }
+        addMethod(win, "canBecomeKeyWindow", viewYes as usize, "c@:")
+        addMethod(win, "canBecomeMainWindow", viewYes as usize, "c@:")
+        objc_registerClassPair(win)
+    }
+    r.windowClass = win
+}
+
+fn registerViewClass(r: *Registry) {
+    local view = objc_getClass("XLView")
+    if view == nil {
+        view = newClassWithRecord("NSView", "XLView")
+        if view == nil { return }
+        addMethod(view, "isFlipped", viewYes as usize, "c@:")
+        addMethod(view, "acceptsFirstResponder", viewYes as usize, "c@:")
+        addMethod(view, "acceptsFirstMouse:", viewYesArg as usize, "c@:@")
+        addMethod(view, "keyDown:", viewKeyDown as usize, "v@:@")
+        addMethod(view, "keyUp:", viewKeyUp as usize, "v@:@")
+        addMethod(view, "flagsChanged:", viewFlagsChanged as usize, "v@:@")
+        addMethod(view, "mouseDown:", viewMouseDown as usize, "v@:@")
+        addMethod(view, "mouseUp:", viewMouseUp as usize, "v@:@")
+        addMethod(view, "rightMouseDown:", viewRightMouseDown as usize, "v@:@")
+        addMethod(view, "rightMouseUp:", viewRightMouseUp as usize, "v@:@")
+        addMethod(view, "otherMouseDown:", viewOtherMouseDown as usize, "v@:@")
+        addMethod(view, "otherMouseUp:", viewOtherMouseUp as usize, "v@:@")
+        addMethod(view, "mouseMoved:", viewMouseMoved as usize, "v@:@")
+        addMethod(view, "mouseDragged:", viewMouseMoved as usize, "v@:@")
+        addMethod(view, "rightMouseDragged:", viewMouseMoved as usize, "v@:@")
+        addMethod(view, "otherMouseDragged:", viewMouseMoved as usize, "v@:@")
+        addMethod(view, "mouseEntered:", viewMouseEntered as usize, "v@:@")
+        addMethod(view, "mouseExited:", viewMouseExited as usize, "v@:@")
+        addMethod(view, "scrollWheel:", viewScrollWheel as usize, "v@:@")
+        addMethod(view, "magnifyWithEvent:", viewMagnify as usize, "v@:@")
+        addMethod(view, "rotateWithEvent:", viewRotate as usize, "v@:@")
+        addMethod(view, "drawRect:", viewDrawRect as usize, "v@:{CGRect={CGPoint=dd}{CGSize=dd}}")
+        addMethod(view, "resetCursorRects", viewResetCursorRects as usize, "v@:")
+        addMethod(view, "viewDidChangeEffectiveAppearance", viewAppearanceChanged as usize, "v@:")
+        addMethod(view, "draggingEntered:", viewDraggingEntered as usize, "Q@:@")
+        // No `draggingUpdated:`: AppKit then keeps the answer of the entry, and each file is reported once.
+        addMethod(view, "draggingExited:", viewDraggingExited as usize, "v@:@")
+        addMethod(view, "prepareForDragOperation:", viewYesArg as usize, "c@:@")
+        addMethod(view, "performDragOperation:", viewPerformDrag as usize, "c@:@")
+        addImeMethods(view)
+        objc_registerClassPair(view)
+    }
+    r.viewClass = view
+    r.viewIvar = recordOffset(view)
+}
+
+fn registerDelegateClass(r: *Registry) {
+    local del = objc_getClass("XLWindowDelegate")
+    if del == nil {
+        del = newClassWithRecord("NSObject", "XLWindowDelegate")
+        if del == nil { return }
+        addMethod(del, "windowShouldClose:", delShouldClose as usize, "c@:@")
+        addMethod(del, "windowDidResize:", delDidResize as usize, "v@:@")
+        addMethod(del, "windowDidMove:", delDidMove as usize, "v@:@")
+        addMethod(del, "windowDidBecomeKey:", delDidBecomeKey as usize, "v@:@")
+        addMethod(del, "windowDidResignKey:", delDidResignKey as usize, "v@:@")
+        addMethod(del, "windowDidChangeBackingProperties:", delBackingChanged as usize, "v@:@")
+        addMethod(del, "windowDidChangeOcclusionState:", delOcclusionChanged as usize, "v@:@")
+        addMethod(del, "windowDidEnterFullScreen:", delFullscreenChanged as usize, "v@:@")
+        addMethod(del, "windowDidExitFullScreen:", delFullscreenChanged as usize, "v@:@")
+        objc_registerClassPair(del)
+    }
+    r.delegateClass = del
+    r.delegateIvar = recordOffset(del)
+}
+
+/// Makes the classes of the backend, once. Each class is looked up by name first, so a second call changes nothing.
+export fn registerClasses(r: *Registry) {
+    registerWindowClass(r)
+    registerViewClass(r)
+    registerDelegateClass(r)
+}

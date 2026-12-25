@@ -1,0 +1,7 @@
+// The Windows theme backend: the light or dark app mode the user chose, read from the registry.
+
+from "std" import Option
+from "../event" import Theme
+from "../platform/windows/display" import readSystemTheme
+
+export fn systemTheme() -> Option<Theme> { return readSystemTheme() }

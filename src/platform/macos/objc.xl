@@ -32,7 +32,6 @@ export fn nsRect(x: f64, y: f64, w: f64, h: f64) -> NSRect {
 @library("objc") export declare fn class_addIvar(cls: *void, name: *u8, size: usize, alignLog2: u8, types: *u8) -> bool
 @library("objc") export declare fn class_getInstanceVariable(cls: *void, name: *u8) -> *void
 @library("objc") export declare fn ivar_getOffset(ivar: *void) -> isize
-@library("objc") export declare fn object_getClass(obj: *void) -> *void
 @library("objc") export declare fn objc_getProtocol(name: *u8) -> *void
 @library("objc") export declare fn class_addProtocol(cls: *void, proto: *void) -> bool
 @library("objc") export declare fn objc_autoreleasePoolPush() -> *void
@@ -45,7 +44,8 @@ export fn nsRect(x: f64, y: f64, w: f64, h: f64) -> NSRect {
 /// `-> id`, one object (or SEL, or pointer) argument.
 @library("objc") @mangle("objc_msgSend") export declare fn msgP(r: *void, s: *void, a: *void) -> *void
 @library("objc") @mangle("objc_msgSend") export declare fn msgPP(r: *void, s: *void, a: *void, b: *void) -> *void
-@library("objc") @mangle("objc_msgSend") export declare fn msgPPP(r: *void, s: *void, a: *void, b: *void, c: *void) -> *void
+@library("objc") @mangle("objc_msgSend") export declare fn msgPPP(r: *void, s: *void, a: *void, b: *void,
+    c: *void) -> *void
 /// `-> id`, one integer (NSUInteger, NSInteger, an enum) argument.
 @library("objc") @mangle("objc_msgSend") export declare fn msgU(r: *void, s: *void, a: u64) -> *void
 @library("objc") @mangle("objc_msgSend") export declare fn msgI(r: *void, s: *void, a: i64) -> *void
@@ -61,6 +61,10 @@ export fn nsRect(x: f64, y: f64, w: f64, h: f64) -> NSRect {
 @library("objc") @mangle("objc_msgSend") export declare fn msgRetU(r: *void, s: *void) -> u64
 /// `-> NSInteger`.
 @library("objc") @mangle("objc_msgSend") export declare fn msgRetI(r: *void, s: *void) -> i64
+/// `-> NSInteger`, one unsigned integer argument (`requestUserAttention:`).
+@library("objc") @mangle("objc_msgSend") export declare fn msgURetI(r: *void, s: *void, a: u64) -> i64
+/// `-> unsigned int` (unsignedIntValue).
+@library("objc") @mangle("objc_msgSend") export declare fn msgRetU32(r: *void, s: *void) -> u32
 /// `-> unsigned short` (keyCode).
 @library("objc") @mangle("objc_msgSend") export declare fn msgRetU16(r: *void, s: *void) -> u16
 /// `-> BOOL`; read as u8 because BOOL is `signed char` on x86_64.
@@ -73,9 +77,17 @@ export fn nsRect(x: f64, y: f64, w: f64, h: f64) -> NSRect {
 /// `-> NSPoint`.
 @library("objc") @mangle("objc_msgSend") export declare fn msgRetPoint(r: *void, s: *void) -> NSPoint
 /// `convertPoint:fromView:`.
-@library("objc") @mangle("objc_msgSend") export declare fn msgPointPRetPoint(r: *void, s: *void, p: NSPoint, v: *void) -> NSPoint
+@library("objc") @mangle("objc_msgSend") export declare fn msgPointPRetPoint(r: *void, s: *void, p: NSPoint,
+    v: *void) -> NSPoint
 /// `setFrameTopLeftPoint:`, `setFrameOrigin:`.
 @library("objc") @mangle("objc_msgSend") export declare fn msgPoint(r: *void, s: *void, p: NSPoint) -> *void
+/// `initWithImage:hotSpot:` (NSCursor).
+@library("objc") @mangle("objc_msgSend") export declare fn msgPPoint(r: *void, s: *void, a: *void, p: NSPoint) -> *void
+/// `addChildWindow:ordered:` (the ordering mode is an NSInteger).
+@library("objc") @mangle("objc_msgSend") export declare fn msgPI(r: *void, s: *void, a: *void, i: i64) -> *void
+/// `colorWithSRGBRed:green:blue:alpha:`.
+@library("objc") @mangle("objc_msgSend") export declare fn msgRGBA(r: *void, s: *void, red: f64, green: f64,
+    blue: f64, alpha: f64) -> *void
 /// `setContentSize:`, `setContentMinSize:`, `setContentMaxSize:`.
 @library("objc") @mangle("objc_msgSend") export declare fn msgSize(r: *void, s: *void, sz: NSSize) -> *void
 /// `setFrame:display:`.
@@ -85,19 +97,24 @@ export fn nsRect(x: f64, y: f64, w: f64, h: f64) -> NSRect {
 /// `initWithFrame:`.
 @library("objc") @mangle("objc_msgSend") export declare fn msgRect(r: *void, s: *void, rect: NSRect) -> *void
 /// `initWithRect:options:owner:userInfo:` (NSTrackingArea).
-@library("objc") @mangle("objc_msgSend") export declare fn msgRectUPP(r: *void, s: *void, rect: NSRect, o: u64, a: *void, b: *void) -> *void
+@library("objc") @mangle("objc_msgSend") export declare fn msgRectUPP(r: *void, s: *void, rect: NSRect, o: u64,
+    a: *void, b: *void) -> *void
 /// `initWithContentRect:styleMask:backing:defer:` (NSWindow).
-@library("objc") @mangle("objc_msgSend") export declare fn msgRectUUB(r: *void, s: *void, rect: NSRect, style: u64, backing: u64, d: bool) -> *void
+@library("objc") @mangle("objc_msgSend") export declare fn msgRectUUB(r: *void, s: *void, rect: NSRect,
+    style: u64, backing: u64, d: bool) -> *void
 /// `otherEventWithType:location:modifierFlags:timestamp:windowNumber:context:subtype:data1:data2:`.
-@library("objc") @mangle("objc_msgSend") export declare fn msgOtherEvent(r: *void, s: *void, kind: u64, loc: NSPoint, flags: u64, ts: f64, wn: i64, ctx: *void, sub: i16, d1: i64, d2: i64) -> *void
+@library("objc") @mangle("objc_msgSend") export declare fn msgOtherEvent(r: *void, s: *void, kind: u64,
+    loc: NSPoint, flags: u64, ts: f64, wn: i64, ctx: *void, sub: i16, d1: i64, d2: i64) -> *void
 /// `nextEventMatchingMask:untilDate:inMode:dequeue:`.
-@library("objc") @mangle("objc_msgSend") export declare fn msgNextEvent(r: *void, s: *void, mask: u64, until: *void, mode: *void, dequeue: bool) -> *void
+@library("objc") @mangle("objc_msgSend") export declare fn msgNextEvent(r: *void, s: *void, mask: u64,
+    until: *void, mode: *void, dequeue: bool) -> *void
 
 #if arch == "x86_64"
 /// `-> NSRect` (frame, bounds, visibleFrame).
 @library("objc") @mangle("objc_msgSend_stret") export declare fn msgRetRect(r: *void, s: *void) -> NSRect
 /// `contentRectForFrameRect:`, `frameRectForContentRect:`.
-@library("objc") @mangle("objc_msgSend_stret") export declare fn msgRectRetRect(r: *void, s: *void, rect: NSRect) -> NSRect
+@library("objc") @mangle("objc_msgSend_stret") export declare fn msgRectRetRect(r: *void, s: *void,
+    rect: NSRect) -> NSRect
 #else
 @library("objc") @mangle("objc_msgSend") export declare fn msgRetRect(r: *void, s: *void) -> NSRect
 @library("objc") @mangle("objc_msgSend") export declare fn msgRectRetRect(r: *void, s: *void, rect: NSRect) -> NSRect
@@ -105,6 +122,7 @@ export fn nsRect(x: f64, y: f64, w: f64, h: f64) -> NSRect {
 
 // ---- AppKit, CoreGraphics ------------------------------------------------------------------
 
+/// Loads AppKit into the process when the program does not link it, so that its classes exist.
 @library("AppKit") export declare fn NSApplicationLoad() -> bool
 @repr(c) export struct CGPoint { x: f64, y: f64 }
 @library("CoreGraphics") export declare fn CGWarpMouseCursorPosition(p: CGPoint) -> i32

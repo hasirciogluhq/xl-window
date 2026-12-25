@@ -4,10 +4,11 @@
 // event loop owns. It is valid during the callback that receives the event only; copy it into
 // a `String` to keep it.
 
-from "std" import Option
 from "dpi" import PhysicalSize, PhysicalPosition, PhysicalPositionF64
-from "keyboard" import KeyCode, PhysicalKey, Key, KeyLocation, Modifiers
-from "window" import Theme
+from "input/keyboard" import PhysicalKey, Key, KeyLocation, Modifiers
+
+/// The light or dark appearance.
+export enum Theme: i32 { Light, Dark }
 
 /// Identifies an input device. Backends that cannot tell devices apart use `DeviceId { id: 0 }`.
 export struct DeviceId { id: u64 }
@@ -27,8 +28,8 @@ export enum MouseButton {
 
 /// A wheel or touchpad scroll.
 export enum MouseScrollDelta {
-    /// Lines (rows, columns) to scroll; positive y scrolls the content down toward the user,
-    /// as winit: a wheel turned away from the user gives a positive y.
+    /// Columns and rows, as the way the content moves: a wheel turned away from the user gives a positive y, a scroll to
+    /// the left a positive x.
     LineDelta(f32, f32)
     /// Pixels to scroll, from a touchpad or a precise wheel.
     PixelDelta(PhysicalPositionF64)
@@ -62,7 +63,7 @@ export enum Ime {
 export struct KeyEvent {
     physicalKey: PhysicalKey
     logicalKey: Key
-    /// The text the key inserts, "" when none.
+    /// The text the key inserts, "" when none. Never a control character: Enter, Tab and Backspace have only a name.
     text: str
     location: KeyLocation
     state: ElementState
@@ -148,6 +149,42 @@ export enum DeviceEvent {
     Button(u32, ElementState)
     /// A key, even when no window of this program has focus where the platform allows it.
     Key(PhysicalKey, ElementState)
+}
+
+/// An event that belongs to the application rather than to a window. The `u32` ids are those the application gave.
+export enum AppEvent {
+    /// A menu item was chosen, in the menu bar, a context menu, the tray menu or the Dock menu: the item id.
+    MenuItem(u32)
+    /// The tray icon with this id was clicked.
+    TrayClicked(u32, MouseButton)
+    /// A global shortcut went down or up: the shortcut id.
+    Shortcut(u32, ElementState)
+    /// The user clicked the notification with this id.
+    NotificationClicked(u32)
+    /// The application became the active one, or another one did.
+    Activated
+    Deactivated
+    /// The user opened the running application again (macOS: a click on the Dock icon); true when it has visible windows.
+    Reopened(bool)
+    /// The system asks the application to open a URL (a `file:` URL for a document).
+    OpenUrl(str)
+    /// Monitors were added, removed or changed.
+    MonitorsChanged
+}
+
+/// The name of an application event, for logs.
+export fn appEventName(ev: *AppEvent) -> str {
+    switch *ev {
+        case AppEvent.MenuItem { return "MenuItem" }
+        case AppEvent.TrayClicked { return "TrayClicked" }
+        case AppEvent.Shortcut { return "Shortcut" }
+        case AppEvent.NotificationClicked { return "NotificationClicked" }
+        case AppEvent.Activated { return "Activated" }
+        case AppEvent.Deactivated { return "Deactivated" }
+        case AppEvent.Reopened { return "Reopened" }
+        case AppEvent.OpenUrl { return "OpenUrl" }
+        case AppEvent.MonitorsChanged { return "MonitorsChanged" }
+    }
 }
 
 /// The name of an event variant, for logs ("Resized", "KeyboardInput", ...).

@@ -1,37 +1,46 @@
-// Linux system calls the X11 backend uses beside Xlib: ppoll for the wait, an eventfd to wake
-// the wait from another thread, and the monotonic clock. Raw syscalls, so no libc is needed.
+// Linux system calls the X11 backend uses beside Xlib: ppoll for the wait, an eventfd to wake the wait from another
+// thread, and the monotonic clock. Raw syscalls, so the backend needs no libc for them.
 
 #if arch == "x86_64"
-define SYS_READ = 0
-define SYS_WRITE = 1
-define SYS_CLOSE = 3
-define SYS_CLOCK_GETTIME = 228
-define SYS_PPOLL = 271
-define SYS_EVENTFD2 = 290
+const SYS_READ = 0
+const SYS_WRITE = 1
+const SYS_PPOLL = 271
+const SYS_EVENTFD2 = 290
+const SYS_CLOCK_GETTIME = 228
 #elif arch == "aarch64"
-define SYS_READ = 63
-define SYS_WRITE = 64
-define SYS_CLOSE = 57
-define SYS_CLOCK_GETTIME = 113
-define SYS_PPOLL = 73
-define SYS_EVENTFD2 = 19
+const SYS_READ = 63
+const SYS_WRITE = 64
+const SYS_PPOLL = 73
+const SYS_EVENTFD2 = 19
+const SYS_CLOCK_GETTIME = 113
 #else
 #error "xl-window: the X11 backend supports x86_64 and aarch64 Linux"
 #endif
 
-define CLOCK_MONOTONIC = 1
-define EFD_NONBLOCK_CLOEXEC = 0x80800
+const CLOCK_MONOTONIC = 1
+/// eventfd2 flags: O_NONBLOCK | O_CLOEXEC.
+const EFD_NONBLOCK_CLOEXEC = 0x80800
+const POLLIN = 1
+const NANOS_PER_SECOND = 1000000000
+
+/// The C struct pollfd.
+@repr(c) struct PollFd {
+    fd: i32
+    events: i16
+    revents: i16
+}
 
 /// Nanoseconds of the monotonic clock; 0 when the clock cannot be read.
 export fn sysMonotonicNanos() -> i64 {
     local ts: [i64; 2] = [0; 2]
     if syscall(SYS_CLOCK_GETTIME, CLOCK_MONOTONIC, &ts[0] as *void) < 0 { return 0 }
-    return ts[0] * 1000000000 + ts[1]
+    return ts[0] * NANOS_PER_SECOND + ts[1]
 }
 
 /// A non-blocking eventfd with counter 0, or -1 on failure.
 export fn sysEventFd() -> i32 {
-    return syscall(SYS_EVENTFD2, 0, EFD_NONBLOCK_CLOEXEC) as i32
+    local fd = syscall(SYS_EVENTFD2, 0, EFD_NONBLOCK_CLOEXEC)
+    return fd < 0 ? -1 : fd as i32
 }
 
 /// Adds 1 to the eventfd counter; a poll on it then reports it readable. Safe from any thread.
@@ -40,26 +49,25 @@ export fn sysEventFdSignal(fd: i32) {
     syscall(SYS_WRITE, fd, &one as *void, 8)
 }
 
-/// Closes a file descriptor.
-export fn sysClose(fd: i32) {
-    syscall(SYS_CLOSE, fd)
-}
-
-/// Resets the eventfd counter (reads it once; a non-blocking read never waits).
+/// Resets the eventfd counter. A non-blocking read never waits.
 export fn sysEventFdDrain(fd: i32) {
     local v: u64 = 0
     syscall(SYS_READ, fd, &v as *void, 8)
 }
 
-/// Waits on the `n` struct pollfd entries at `fds`: each entry is 8 bytes, the fd as an i32 and
-/// then events (low 16 bits) and revents (high 16 bits) as one u32, little-endian. A negative
-/// `timeoutNanos` waits forever. Returns the number of ready entries, or a negative errno.
-export fn sysPoll(fds: *u32, n: usize, timeoutNanos: i64) -> i64 {
-    if timeoutNanos < 0 {
-        return syscall(SYS_PPOLL, fds as *void, n, nil, 0, 8)
-    }
+/// Waits until `a` or `b` is readable (-1: no descriptor), at most `timeoutNanos` of the monotonic clock (negative: no
+/// limit). A signal ends the wait early, so the caller looks at what is ready and at the clock again.
+export fn sysWaitReadable(a: i32, b: i32, timeoutNanos: i64) {
+    local fds: [PollFd; 2] = [
+        PollFd { fd: a, events: POLLIN, revents: 0 },
+        PollFd { fd: b, events: POLLIN, revents: 0 }
+    ]
     local ts: [i64; 2] = [0; 2]
-    ts[0] = timeoutNanos / 1000000000
-    ts[1] = timeoutNanos % 1000000000
-    return syscall(SYS_PPOLL, fds as *void, n, &ts[0] as *void, 0, 8)
+    local limit: *void = nil
+    if timeoutNanos >= 0 {
+        ts[0] = timeoutNanos / NANOS_PER_SECOND
+        ts[1] = timeoutNanos % NANOS_PER_SECOND
+        limit = &ts[0] as *void
+    }
+    syscall(SYS_PPOLL, &fds[0] as *void, 2, limit, 0, 8)
 }

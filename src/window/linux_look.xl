@@ -1,0 +1,135 @@
+// X11 window appearance: the title, the frame, the icon, the theme, the opacity and the background. A function for
+// something X11 or its window managers do not have returns false.
+
+from "std" import Option, String
+from "../dpi" import LogicalPosition
+from "../event" import Theme, WindowEvent
+from "../image" import Color, Image
+from "../theme/linux" import systemTheme
+from "../platform/linux/state" import XWin, Atom, xs, atomOf, maxPropertyBytes
+from "../platform/linux/wm" import putLongs, compositorPresent
+from "../platform/linux/xlib" import XDeleteProperty, XSetWindowBackground, XClearArea, XDefaultVisual, XFlush, evU64,
+    XA_CARDINAL
+from "linux_hints" import iconWords, opacityValue, backgroundPixel
+from "linux_lifecycle" import applyTitle, applyFrame, applyThemeVariant
+from "index" import TitlebarStyle, BackgroundMaterial, TabbingMode, BUTTONS_ALL
+
+/// The color masks in the struct Visual (LP64), and their values in a visual with 8 bits per color in the usual order.
+const VISUAL_RED_MASK = 24
+const VISUAL_BLUE_MASK = 40
+const RED_8888 = 0xFF0000
+const BLUE_8888 = 0xFF
+
+// ---- title and frame ------------------------------------------------------------------------------
+
+export fn title(native: *void) -> str { return (native as *XWin).title.asStr() }
+
+export fn setTitle(native: *void, title: str) {
+    local x = native as *XWin
+    x.title = String(title)
+    applyTitle(x)
+}
+
+export fn setDecorations(native: *void, decorations: bool) {
+    local x = native as *XWin
+    x.decorated = decorations
+    applyFrame(x)
+}
+
+export fn isDecorated(native: *void) -> bool { return (native as *XWin).decorated }
+
+/// `Hidden` removes the frame. `Overlay` needs a client area under the title bar, which X11 does not have.
+export fn setTitlebarStyle(native: *void, style: TitlebarStyle) -> bool {
+    if style == TitlebarStyle.Overlay { return false }
+    local x = native as *XWin
+    x.titlebarHidden = style == TitlebarStyle.Hidden
+    applyFrame(x)
+    return true
+}
+
+export fn setButtonsPosition(native: *void, position: LogicalPosition) -> bool { return false }
+
+export fn setEnabledButtons(native: *void, buttons: u32) -> bool {
+    local x = native as *XWin
+    x.buttons = buttons & BUTTONS_ALL
+    applyFrame(x)
+    return true
+}
+
+export fn enabledButtons(native: *void) -> u32 { return (native as *XWin).buttons }
+
+/// Writes `_NET_WM_ICON`. False when the image is larger than one request may be (at least 256 KiB; 16 MiB on Xorg).
+export fn setIcon(native: *void, icon: *Image) -> bool {
+    local x = native as *XWin
+    local s = xs()
+    local property = atomOf(Atom.NetWmIcon)
+    if icon == nil {
+        XDeleteProperty(s.display, x.win, property)
+    } else {
+        local words = iconWords(icon)
+        // Each word is 4 bytes in the request.
+        if words.length() * 4 > maxPropertyBytes(s) { return false }
+        putLongs(x.win, property, XA_CARDINAL, words.get(0), words.length())
+    }
+    XFlush(s.display)
+    return true
+}
+
+export fn setDocumentEdited(native: *void, edited: bool) -> bool { return false }
+
+export fn setRepresentedFile(native: *void, path: str) -> bool { return false }
+
+export fn setTabbingMode(native: *void, mode: TabbingMode) -> bool { return false }
+
+// ---- look -----------------------------------------------------------------------------------------
+
+/// Sends `ThemeChanged` when the theme of the window becomes another one, as the other platforms do.
+export fn setTheme(native: *void, chosen: Option<Theme>) {
+    local x = native as *XWin
+    local before = theme(native)
+    x.theme = chosen
+    applyThemeVariant(x)
+    local after = theme(native)
+    if after != before { x.input.emit(WindowEvent.ThemeChanged(after)) }
+}
+
+export fn theme(native: *void) -> Theme {
+    return (native as *XWin).theme.unwrapOr(systemTheme().unwrapOr(Theme.Light))
+}
+
+/// The visual of a window is chosen when it is created, so only the state it already has can be asked for.
+export fn setTransparent(native: *void, transparent: bool) -> bool {
+    return (native as *XWin).transparent == transparent
+}
+
+/// The compositor applies the opacity. False when none runs; the value is kept and holds when one starts.
+export fn setOpacity(native: *void, opacity: f64) -> bool {
+    local x = native as *XWin
+    local value: [i64; 1] = [opacityValue(opacity)]
+    putLongs(x.win, atomOf(Atom.NetWmOpacity), XA_CARDINAL, &value[0], 1)
+    XFlush(xs().display)
+    return compositorPresent()
+}
+
+/// Fills the client area with the color and asks for a redraw. The alpha counts in a transparent window. False on a
+/// screen that does not have 8 bits per color.
+export fn setBackgroundColor(native: *void, color: Color) -> bool {
+    local x = native as *XWin
+    local s = xs()
+    local visual = XDefaultVisual(s.display, s.screen) as *u8
+    local usual = evU64(visual, VISUAL_RED_MASK) == RED_8888 && evU64(visual, VISUAL_BLUE_MASK) == BLUE_8888
+    if !x.transparent && !usual { return false }
+    XSetWindowBackground(s.display, x.win, backgroundPixel(color, x.transparent) as u64)
+    // A size of 0 x 0 reaches to the far corner; the last argument asks for an Expose.
+    XClearArea(s.display, x.win, 0, 0, 0, 0, 1)
+    XFlush(s.display)
+    return true
+}
+
+export fn setBackgroundMaterial(native: *void, material: BackgroundMaterial) -> bool {
+    return material == BackgroundMaterial.None
+}
+
+export fn setShadow(native: *void, shadow: bool) -> bool { return false }
+
+export fn setContentProtected(native: *void, protected: bool) -> bool { return false }

@@ -1,0 +1,183 @@
+// The XLView class: the drawing view of a window, which `rawWindowHandle` returns. Its methods are the native
+// callbacks of the keyboard, the mouse, the gestures, the drag and drop, the cursor rects and the appearance.
+// Each finds its window through an instance variable (nil once the window is closed) and forwards to the input
+// module or to the window's state.
+
+from "../core" import requestRedraw, redrawNow, intern
+from "../event" import WindowEvent
+from "../input/macos" import keyEvent, flagsChanged, mouseButton, pointerMoved, pointerEntered, pointerExited,
+    scroll, pinch, rotate
+from "../platform/macos/objc" import cls, sel, send, msgP, msgPP, msgU, msgRetU, msgRetB, msgRetRect, msgRectP, strOf
+from "../cursor/macos" import enterView, leaveView, cursorObjectOf
+from "../theme/macos" import themeOfAppearance
+from "macos_record" import MacWindow, viewState
+from "macos_geometry" import scaleOf
+
+/// A method that answers YES.
+export fn viewYes(obj: *void, cmd: *void) -> u8 { return 1 }
+
+/// A method with one argument that answers YES.
+export fn viewYesArg(obj: *void, cmd: *void, a: *void) -> u8 { return 1 }
+
+/// A key went down. With the input method on, the key first goes through it (`interpretKeyEvents`): text it
+/// commits comes back through `insertText`, and a key that starts a composition sends no key event.
+export fn viewKeyDown(obj: *void, cmd: *void, event: *void) {
+    local w = viewState(obj)
+    if w == nil { return }
+    if !w.imeAllowed {
+        keyEvent(w.input, event, true, "", false)
+        return
+    }
+    local composingBefore = w.marked.length() > 0
+    w.inKeyDown = true
+    w.hasKeyText = false
+    msgP(obj, sel("interpretKeyEvents:"), msgP(cls("NSArray"), sel("arrayWithObject:"), event))
+    w.inKeyDown = false
+    if w.closed { return }
+    if composingBefore || w.marked.length() > 0 {
+        w.hasKeyText = false
+        return
+    }
+    keyEvent(w.input, event, true, w.keyText.asStr(), w.hasKeyText)
+    w.hasKeyText = false
+}
+
+export fn viewKeyUp(obj: *void, cmd: *void, event: *void) {
+    local w = viewState(obj)
+    if w != nil { keyEvent(w.input, event, false, "", false) }
+}
+
+export fn viewFlagsChanged(obj: *void, cmd: *void, event: *void) {
+    local w = viewState(obj)
+    if w != nil { flagsChanged(w.input, event) }
+}
+
+export fn viewMouseDown(obj: *void, cmd: *void, e: *void) {
+    local w = viewState(obj)
+    if w != nil { mouseButton(w.input, e, true, 0) }
+}
+
+export fn viewMouseUp(obj: *void, cmd: *void, e: *void) {
+    local w = viewState(obj)
+    if w != nil { mouseButton(w.input, e, false, 0) }
+}
+
+export fn viewRightMouseDown(obj: *void, cmd: *void, e: *void) {
+    local w = viewState(obj)
+    if w != nil { mouseButton(w.input, e, true, 1) }
+}
+
+export fn viewRightMouseUp(obj: *void, cmd: *void, e: *void) {
+    local w = viewState(obj)
+    if w != nil { mouseButton(w.input, e, false, 1) }
+}
+
+export fn viewOtherMouseDown(obj: *void, cmd: *void, e: *void) {
+    local w = viewState(obj)
+    if w != nil { mouseButton(w.input, e, true, 2) }
+}
+
+export fn viewOtherMouseUp(obj: *void, cmd: *void, e: *void) {
+    local w = viewState(obj)
+    if w != nil { mouseButton(w.input, e, false, 2) }
+}
+
+/// The pointer moved, or a button was dragged: a drag that leaves the view keeps reporting.
+export fn viewMouseMoved(obj: *void, cmd: *void, e: *void) {
+    local w = viewState(obj)
+    if w != nil { pointerMoved(w.input, e, obj, scaleOf(w)) }
+}
+
+export fn viewMouseEntered(obj: *void, cmd: *void, e: *void) {
+    local w = viewState(obj)
+    if w == nil { return }
+    enterView(w)
+    pointerEntered(w.input, e, obj, scaleOf(w))
+}
+
+export fn viewMouseExited(obj: *void, cmd: *void, e: *void) {
+    local w = viewState(obj)
+    if w == nil { return }
+    leaveView(w)
+    pointerExited(w.input)
+}
+
+export fn viewScrollWheel(obj: *void, cmd: *void, e: *void) {
+    local w = viewState(obj)
+    if w != nil { scroll(w.input, e, scaleOf(w)) }
+}
+
+export fn viewMagnify(obj: *void, cmd: *void, e: *void) {
+    local w = viewState(obj)
+    if w != nil { pinch(w.input, e) }
+}
+
+export fn viewRotate(obj: *void, cmd: *void, e: *void) {
+    local w = viewState(obj)
+    if w != nil { rotate(w.input, e) }
+}
+
+/// The view is drawn: one `RedrawRequested` is due. During a live resize AppKit runs its own loop, so the
+/// redraw goes at once.
+export fn viewDrawRect(obj: *void, cmd: *void) {
+    local w = viewState(obj)
+    if w == nil { return }
+    requestRedraw(w.id)
+    if msgRetB(obj, sel("inLiveResize")) != 0 { redrawNow(w.id) }
+}
+
+/// The whole view shows the cursor of the window.
+export fn viewResetCursorRects(obj: *void, cmd: *void) {
+    local w = viewState(obj)
+    if w == nil { return }
+    msgRectP(obj, sel("addCursorRect:cursor:"), msgRetRect(obj, sel("bounds")), cursorObjectOf(w))
+}
+
+/// The light or dark appearance changed.
+export fn viewAppearanceChanged(obj: *void, cmd: *void) {
+    local w = viewState(obj)
+    if w == nil { return }
+    local t = themeOfAppearance(send(obj, "effectiveAppearance"))
+    if t != w.theme {
+        w.theme = t
+        w.input.emit(WindowEvent.ThemeChanged(t))
+    }
+}
+
+/// Sends a hovered or dropped file for each file URL of the drag. Returns how many there were.
+fn draggedFiles(w: *MacWindow, info: *void, dropped: bool) -> u64 {
+    local pb = send(info, "draggingPasteboard")
+    if pb == nil { return 0 }
+    local classes = msgP(cls("NSArray"), sel("arrayWithObject:"), cls("NSURL"))
+    local urls = msgPP(pb, sel("readObjectsForClasses:options:"), classes, nil)
+    if urls == nil { return 0 }
+    local n = msgRetU(urls, sel("count"))
+    for i in 0..n {
+        local path = intern(strOf(send(msgU(urls, sel("objectAtIndex:"), i), "path")))
+        if dropped {
+            w.input.emit(WindowEvent.DroppedFile(path))
+        } else {
+            w.input.emit(WindowEvent.HoveredFile(path))
+        }
+        if w.closed { return n }
+    }
+    return n
+}
+
+export fn viewDraggingEntered(obj: *void, cmd: *void, info: *void) -> u64 {
+    local w = viewState(obj)
+    if w == nil { return 0 }
+    return draggedFiles(w, info, false) == 0 ? 0 : 1
+}
+
+export fn viewDraggingExited(obj: *void, cmd: *void, info: *void) {
+    local w = viewState(obj)
+    if w != nil { w.input.emit(WindowEvent.HoveredFileCancelled) }
+}
+
+export fn viewPerformDrag(obj: *void, cmd: *void, info: *void) -> u8 {
+    local w = viewState(obj)
+    if w == nil { return 0 }
+    draggedFiles(w, info, true)
+    return 1
+}

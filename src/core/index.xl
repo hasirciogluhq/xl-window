@@ -1,0 +1,259 @@
+// The platform-neutral heart of the event loop: the window registry, the event queue and the text arena behind the `str`
+// payloads of events. It makes no OS call and imports no backend, so its tests run on any host.
+//
+// Backends post events from their native callbacks. Such a callback can arrive while the application's handler is already
+// running (a window method the handler calls may make the platform send an event at once); the event is then queued and
+// delivered when the running callback returns, so the handler is never entered twice.
+//
+// Everything here runs on the thread of the event loop, except `requestWake`.
+
+from "std" import Vec, String
+from "../event" import WindowEvent, DeviceEvent, AppEvent, StartCause
+
+/// One callback of the application, as data.
+export enum Message {
+    Start(StartCause)
+    /// The window id and the event.
+    Window(u64, WindowEvent)
+    /// The device id and the event.
+    Device(u64, DeviceEvent)
+    App(AppEvent)
+}
+
+struct WindowEntry {
+    id: u64
+    /// The `Window` object, nil until `attachWindow`.
+    owner: *void
+    redraw: bool
+    /// False once the native window is gone; the entry stays until the `Window` object is closed.
+    alive: bool
+}
+
+class LoopState {
+    /// Delivers one message to the application; nil while no loop runs.
+    deliver: fn(*Message)
+    /// Says why the current iteration started.
+    startCause: fn() -> StartCause
+    /// The handler is running: new messages are queued.
+    busy: bool
+    /// `Start` was not sent yet in this iteration.
+    startPending: bool
+    exitRequested: bool
+    /// In the order of creation, so the ids ascend.
+    windows: Vec<WindowEntry>
+    queue: Vec<Message>
+    arena: Vec<String>
+    lastId: u64
+}
+
+global gState: *LoopState = nil
+
+/// Set by `requestWake` from any thread.
+global gWake: u32 = 0
+
+/// The one loop state of the process; it lives until the process ends.
+fn state() -> *LoopState {
+    if gState == nil { gState = new LoopState() }
+    return gState
+}
+
+// ---- the loop ---------------------------------------------------------------------------------
+
+/// Starts delivery: every message goes to `deliver`, and `startCause` is asked once per iteration.
+export fn start(deliver: fn(*Message), startCause: fn() -> StartCause) {
+    local s = state()
+    s.deliver = deliver
+    s.startCause = startCause
+    s.startPending = true
+}
+
+/// Ends delivery. Messages posted from now on are dropped.
+export fn stop() {
+    local s = state()
+    s.deliver = nil
+    s.queue.clear()
+    s.arena.clear()
+}
+
+/// Ends the loop after the current iteration.
+export fn requestExit() { state().exitRequested = true }
+
+export fn exitRequested() -> bool { return state().exitRequested }
+
+/// Asks for `proxyWakeUp`. Safe from any thread; the caller then wakes the native wait.
+export fn requestWake() { __builtin_atomicStore(&gWake, 1, MemoryOrder.release) }
+
+/// True while a `requestWake` was not taken.
+export fn wakePending() -> bool { return __builtin_atomicLoad(&gWake, MemoryOrder.acquire) != 0 }
+
+/// Takes the request of `requestWake`: true once for any number of requests.
+export fn takeWake() -> bool { return __builtin_atomicXchg(&gWake, 0, MemoryOrder.acq_rel) != 0 }
+
+/// Enters the handler, after sending `Start` when this iteration has not. False when no loop runs or the handler is already
+/// running; otherwise the caller calls `leave` after its callback.
+export fn enter() -> bool {
+    local s = state()
+    if s.deliver == nil || s.busy { return false }
+    s.busy = true
+    if s.startPending {
+        s.startPending = false
+        local cause = s.startCause
+        local first = Message.Start(cause())
+        local deliver = s.deliver
+        deliver(&first)
+    }
+    return true
+}
+
+/// Leaves the handler after delivering what was queued meanwhile, in order.
+export fn leave() {
+    local s = state()
+    local deliver = s.deliver
+    // A callback may queue more, so the length is read each time.
+    local next: usize = 0
+    while next < s.queue.length() {
+        local m = *s.queue.get(next)
+        next += 1
+        deliver(&m)
+    }
+    s.queue.clear()
+    s.busy = false
+}
+
+/// Ends the iteration: frees its event text, and the next callback is preceded by `Start`.
+export fn endIteration() {
+    local s = state()
+    s.arena.clear()
+    s.startPending = true
+}
+
+fn post(m: Message) {
+    local s = state()
+    if s.deliver == nil { return }
+    if s.busy {
+        s.queue.push(m)
+        return
+    }
+    if !enter() { return }
+    local deliver = s.deliver
+    deliver(&m)
+    leave()
+}
+
+// ---- events -----------------------------------------------------------------------------------
+
+/// Delivers an event of the window `id`, now or after the running callback.
+export fn windowEvent(id: u64, ev: WindowEvent) { post(Message.Window(id, ev)) }
+
+/// Delivers raw input of `device` (0 when the backend cannot tell devices apart).
+export fn deviceEvent(device: u64, ev: DeviceEvent) { post(Message.Device(device, ev)) }
+
+/// Delivers an event that belongs to no window (a menu, the tray, a global shortcut).
+export fn appEvent(ev: AppEvent) { post(Message.App(ev)) }
+
+/// Copies `text` into storage that lives until the end of the loop iteration. Every `str` in an event MUST come from here or
+/// be a literal.
+export fn intern(text: str) -> str {
+    local s = state()
+    s.arena.push(String(text))
+    return s.arena.last().asStr()
+}
+
+// ---- windows ----------------------------------------------------------------------------------
+
+fn findWindow(id: u64) -> *WindowEntry {
+    for e in state().windows {
+        if e.id == id { return e }
+    }
+    return nil
+}
+
+/// Registers a new window and returns its id. Ids start at 1 and are never reused.
+export fn addWindow() -> u64 {
+    local s = state()
+    s.lastId += 1
+    s.windows.push(WindowEntry { id: s.lastId, owner: nil, redraw: false, alive: true })
+    return s.lastId
+}
+
+/// Stores the `Window` object of `id`, for `lastWindow`.
+export fn attachWindow(id: u64, owner: *void) {
+    local e = findWindow(id)
+    if e != nil { e.owner = owner }
+}
+
+/// Removes `id`: its creation failed or its `Window` object was closed.
+export fn forgetWindow(id: u64) {
+    local s = state()
+    for e, i in s.windows {
+        if e.id == id {
+            s.windows.remove(i)
+            return
+        }
+    }
+}
+
+/// The newest `Window` object that was not closed, nil when there is none.
+export fn lastWindow() -> *void {
+    local s = state()
+    if s.windows.isEmpty() { return nil }
+    return s.windows.last().owner
+}
+
+/// True while the native window `id` exists.
+export fn windowAlive(id: u64) -> bool {
+    local e = findWindow(id)
+    return e != nil && e.alive
+}
+
+/// The native window `id` is gone, by `Window.close` or by the platform: sends `Destroyed` once.
+export fn windowClosed(id: u64) {
+    local e = findWindow(id)
+    if e == nil || !e.alive { return }
+    e.alive = false
+    e.redraw = false
+    windowEvent(id, WindowEvent.Destroyed)
+}
+
+// ---- redraws ----------------------------------------------------------------------------------
+
+/// Marks the window `id` for one `RedrawRequested` before `aboutToWait`.
+export fn requestRedraw(id: u64) {
+    local e = findWindow(id)
+    if e != nil && e.alive { e.redraw = true }
+}
+
+/// True when a window waits for its `RedrawRequested`.
+export fn redrawPending() -> bool {
+    for e in state().windows {
+        if e.redraw { return true }
+    }
+    return false
+}
+
+/// Sends a pending `RedrawRequested` of the window `id` at once. Backends call it where the platform runs its own loop (a live
+/// resize). Does nothing while the handler runs: the request then stays pending.
+export fn redrawNow(id: u64) {
+    local e = findWindow(id)
+    if e == nil || !e.redraw || state().busy { return }
+    e.redraw = false
+    windowEvent(id, WindowEvent.RedrawRequested)
+}
+
+/// The first window after `id` that waits for a redraw, 0 when there is none.
+fn nextRedraw(id: u64) -> u64 {
+    for e in state().windows {
+        if e.id > id && e.redraw { return e.id }
+    }
+    return 0
+}
+
+/// Sends the pending `RedrawRequested` events, at most one per window. The walk goes by id, because a callback may close
+/// windows; a request made meanwhile waits for the next iteration.
+export fn deliverRedraws() {
+    local id = nextRedraw(0)
+    while id != 0 {
+        redrawNow(id)
+        id = nextRedraw(id)
+    }
+}

@@ -1,0 +1,67 @@
+// Screens of macOS and the conversions between AppKit and the library's coordinates. AppKit measures points
+// (logical units) from the bottom-left corner of the primary screen, with y up; the library reports physical
+// pixels from the top-left corner of the same screen, with y down. Every macOS module converts through these
+// functions.
+
+from "../../dpi" import Position, roundToI64
+from "objc" import cls, sel, send, msgRetRect, msgRetD, msgRetU, msgU
+
+/// The height of the primary screen in points. AppKit's y axis starts at its bottom.
+export fn primaryScreenHeight() -> f64 {
+    local screens = send(cls("NSScreen"), "screens")
+    if screens == nil || msgRetU(screens, sel("count")) == 0 { return 0.0 }
+    return msgRetRect(msgU(screens, sel("objectAtIndex:"), 0), sel("frame")).height
+}
+
+/// The backing scale factor of `screen` (physical pixels per point), 1.0 when AppKit gives none.
+export fn screenScale(screen: *void) -> f64 {
+    local s = msgRetD(screen, sel("backingScaleFactor"))
+    if s <= 0.0 { return 1.0 }
+    return s
+}
+
+/// The scale factor of the main screen, the one a window opens on without a position.
+export fn mainScreenScale() -> f64 {
+    local screen = send(cls("NSScreen"), "mainScreen")
+    if screen == nil { return 1.0 }
+    return screenScale(screen)
+}
+
+/// `v` points or pixels at `scale`, rounded to the nearest pixel.
+export fn toPx(v: f64, scale: f64) -> i32 { return roundToI64(v * scale) as i32 }
+
+/// `v` in points at `scale` as a pixel count; 0 for a negative value.
+export fn toPxU(v: f64, scale: f64) -> u32 {
+    local r = roundToI64(v * scale)
+    if r < 0 { return 0 }
+    return r as u32
+}
+
+/// The screen a position on the desktop is on, nil when no screen holds it. A physical position is compared
+/// with the scale of each screen in turn, so a position on a screen with another scale finds that screen.
+export fn screenAt(p: Position) -> *void {
+    local screens = send(cls("NSScreen"), "screens")
+    if screens == nil { return nil }
+    local top = primaryScreenHeight()
+    for i in 0..msgRetU(screens, sel("count")) {
+        local screen = msgU(screens, sel("objectAtIndex:"), i)
+        local f = msgRetRect(screen, sel("frame"))
+        local s = screenScale(screen)
+        // The point in logical units of this screen's desktop, measured from the top-left of the primary screen.
+        local x: f64 = 0.0
+        local y: f64 = 0.0
+        switch p {
+            case Position.Physical(v) {
+                x = (v.x as f64) / s
+                y = (v.y as f64) / s
+            }
+            case Position.Logical(l) {
+                x = l.x
+                y = l.y
+            }
+        }
+        local frameTop = top - (f.y + f.height)
+        if x >= f.x && x < f.x + f.width && y >= frameTop && y < frameTop + f.height { return screen }
+    }
+    return nil
+}

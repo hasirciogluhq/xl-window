@@ -1,0 +1,191 @@
+// X11 input: turns the key, button, pointer and focus events of a window into calls of its `InputState`. The rules
+// about order, repeats and modifiers are in input/index.xl; this file reads the XEvent fields (offsets in
+// platform/linux/xlib.xl) and maps the numbers of X. A callback may close the window, so `x.open` is
+// checked after a call that sends.
+
+from "std" import Option, String, Vec
+from "std/str" import fromParts
+from "../core" import intern
+from "../cursor/linux" import resumeGrab, suspendGrab, holdLocked
+from "../event" import MouseButton, MouseScrollDelta, TouchPhase, Ime
+from "keyboard" import Key, NamedKey, PhysicalKey, MOD_SHIFT, MOD_CONTROL, MOD_ALT, MOD_SUPER
+from "keymap/linux" import linuxEvdevToKey, x11KeysymToNamed, x11DeadKeyCodePoint
+from "../platform/linux/state" import XWin, xs
+from "../platform/linux/text" import appendCodePoint, latin1ToUtf8, keysymCodePoint, isTypedText
+from "../platform/linux/xlib" import evU32, evI32, evU64, X_SHIFT_MASK, X_CONTROL_MASK, X_MOD1_MASK, X_MOD4_MASK,
+    X_NOTIFY_NORMAL, X_NOTIFY_GRAB, X_NOTIFY_UNGRAB, X_NOTIFY_INFERIOR, X_NOTIFY_POINTER, X_BUFFER_OVERFLOW,
+    X_LOOKUP_CHARS, X_LOOKUP_KEYSYM, X_LOOKUP_BOTH, Xutf8LookupString, XLookupString, XSetICFocus, XUnsetICFocus
+
+/// The room for the text of one key; a longer text is read again into a buffer of its size.
+const TEXT_BYTES = 64
+/// An X keycode is the evdev code plus 8.
+const KEYCODE_OFFSET = 8
+/// The keysym of the space bar, which types a character but has a name on every platform.
+const KEYSYM_SPACE = 0x20
+
+// ---- pure mappings ------------------------------------------------------------------------------
+
+/// The `MOD_*` bits of an X state word.
+export fn modifierBits(state: u32) -> u32 {
+    local bits: u32 = 0
+    if (state & X_SHIFT_MASK) != 0 { bits |= MOD_SHIFT }
+    if (state & X_CONTROL_MASK) != 0 { bits |= MOD_CONTROL }
+    if (state & X_MOD1_MASK) != 0 { bits |= MOD_ALT }
+    if (state & X_MOD4_MASK) != 0 { bits |= MOD_SUPER }
+    return bits
+}
+
+/// The mouse button of an X button number that is not a wheel button.
+export fn mouseButtonOf(button: u32) -> MouseButton {
+    switch button {
+        case 1 { return MouseButton.Left }
+        case 2 { return MouseButton.Middle }
+        case 3 { return MouseButton.Right }
+        case 8 { return MouseButton.Back }
+        case 9 { return MouseButton.Forward }
+        default { return MouseButton.Other(button as u16) }
+    }
+}
+
+/// The scroll of wheel buttons 4 (up), 5 (down), 6 (left) and 7 (right), one line per notch; `None` for other buttons.
+/// The delta is the way the content moves: a scroll to the left moves it to the right.
+export fn wheelDeltaOf(button: u32) -> Option<MouseScrollDelta> {
+    switch button {
+        case 4 { return Option.Some(MouseScrollDelta.LineDelta(0.0, 1.0)) }
+        case 5 { return Option.Some(MouseScrollDelta.LineDelta(0.0, -1.0)) }
+        case 6 { return Option.Some(MouseScrollDelta.LineDelta(1.0, 0.0)) }
+        case 7 { return Option.Some(MouseScrollDelta.LineDelta(-1.0, 0.0)) }
+        default { return Option.None }
+    }
+}
+
+// ---- keyboard -----------------------------------------------------------------------------------
+
+/// What a key event means in the keyboard layout.
+struct Lookup {
+    keysym: u32
+    /// UTF-8, "" for none; in the storage of `intern`.
+    text: str
+}
+
+/// Reads a key event through the input context, or through XLookupString for a release (Xlib allows only presses with
+/// an input context) and for a window without a context.
+fn lookup(x: *XWin, ev: *u8, pressed: bool) -> Lookup {
+    local room: [u8; TEXT_BYTES] = [0; TEXT_BYTES]
+    local keysym: u64 = 0
+    if !pressed || x.ic == nil {
+        local n = XLookupString(ev, &room[0], TEXT_BYTES, &keysym, nil)
+        local text = latin1ToUtf8(fromParts(&room[0], n as usize))
+        // XLookupString knows only Latin-1; the keysym names the characters of the other alphabets.
+        local c = keysymCodePoint(keysym as u32)
+        if n == 0 && c > 0xFF { appendCodePoint(&text, c) }
+        return Lookup { keysym: keysym as u32, text: intern(text.asStr()) }
+    }
+    local status: i32 = 0
+    local n = Xutf8LookupString(x.ic, ev, &room[0], TEXT_BYTES, &keysym, &status)
+    local text = ""
+    if status == X_BUFFER_OVERFLOW {
+        // `n` is the size the text needs, and nothing was written.
+        local more = Vec<u8>()
+        for i in 0..n { more.push(0) }
+        n = Xutf8LookupString(x.ic, ev, more.get(0), n, &keysym, &status)
+        if status == X_LOOKUP_CHARS || status == X_LOOKUP_BOTH { text = intern(fromParts(more.get(0), n as usize)) }
+    } else if status == X_LOOKUP_CHARS || status == X_LOOKUP_BOTH {
+        text = intern(fromParts(&room[0], n as usize))
+    }
+    // The keysym is not set for a text alone.
+    if status != X_LOOKUP_KEYSYM && status != X_LOOKUP_BOTH { keysym = 0 }
+    return Lookup { keysym: keysym as u32, text: text }
+}
+
+/// The logical key: a name, a dead key, the text, or the character of the keysym when the key types nothing (Ctrl+A).
+fn logicalKey(found: Lookup) -> Key {
+    if found.keysym == KEYSYM_SPACE { return Key.Named(NamedKey.Space) }
+    switch x11KeysymToNamed(found.keysym) {
+        case Option.Some(name) { return Key.Named(name) }
+        case Option.None { }
+    }
+    local dead = x11DeadKeyCodePoint(found.keysym)
+    if dead != 0 { return Key.Dead(dead) }
+    if isTypedText(found.text) { return Key.Character(found.text) }
+    local c = keysymCodePoint(found.keysym)
+    if c == 0 { return Key.Unidentified(found.keysym) }
+    local text = String()
+    appendCodePoint(&text, c)
+    return Key.Character(intern(text.asStr()))
+}
+
+/// Text the input method finished: it comes as a press of the keycode 0. With `Ime` events off (an accent composed
+/// with a dead key, for example) it is the text of a key without a position.
+fn onComposed(x: *XWin, text: str) {
+    if text.len == 0 { return }
+    if x.imeAllowed {
+        x.input.ime(Ime.Commit(text))
+    } else {
+        x.input.key(PhysicalKey.Unidentified(0), Key.Character(text), text, true)
+    }
+}
+
+/// KeyPress or KeyRelease.
+export fn onKey(x: *XWin, ev: *u8, pressed: bool) {
+    local keycode = evU32(ev, 84)
+    if keycode < KEYCODE_OFFSET {
+        if pressed { onComposed(x, lookup(x, ev, true).text) }
+        return
+    }
+    if pressed { xs().inputTime = evU64(ev, 56) }
+    local physical = linuxEvdevToKey(keycode - KEYCODE_OFFSET)
+    // Read before anything is sent: the callback may close the window and with it the input context.
+    local found = lookup(x, ev, pressed)
+    x.input.trackModifierKey(physical, pressed, modifierBits(evU32(ev, 80)))
+    x.input.key(physical, logicalKey(found), pressed && isTypedText(found.text) ? found.text : "", pressed)
+}
+
+// ---- pointer ------------------------------------------------------------------------------------
+
+/// ButtonPress or ButtonRelease. A wheel notch is a press and a release; only the press counts.
+export fn onButton(x: *XWin, ev: *u8, pressed: bool) {
+    local button = evU32(ev, 84)
+    if pressed { xs().inputTime = evU64(ev, 56) }
+    if button == 1 {
+        x.leftDown = pressed
+        x.pressRootX = evI32(ev, 72)
+        x.pressRootY = evI32(ev, 76)
+    }
+    switch wheelDeltaOf(button) {
+        case Option.Some(delta) {
+            if pressed { x.input.wheel(delta, TouchPhase.Moved) }
+        }
+        case Option.None { x.input.button(mouseButtonOf(button), pressed) }
+    }
+}
+
+/// MotionNotify. A locked cursor is put back where it was and has not moved for the application.
+export fn onMotion(x: *XWin, ev: *u8) {
+    local px = evI32(ev, 64)
+    local py = evI32(ev, 68)
+    if holdLocked(x, px, py) { return }
+    x.input.cursorMoved(px as f64, py as f64)
+}
+
+/// EnterNotify or LeaveNotify. A crossing that a grab causes, or one into a child window, is not the pointer leaving.
+export fn onCrossing(x: *XWin, ev: *u8, entered: bool) {
+    if evI32(ev, 80) != X_NOTIFY_NORMAL || evI32(ev, 84) == X_NOTIFY_INFERIOR { return }
+    x.input.setCursorInside(entered)
+}
+
+/// FocusIn or FocusOut. A key grab (a global shortcut, a menu of the window manager) takes the focus for a moment and
+/// gives it back, which is no change; a focus event for the window under the pointer is not about this window's focus.
+export fn onFocus(x: *XWin, ev: *u8, focused: bool) {
+    local mode = evI32(ev, 40)
+    if mode == X_NOTIFY_GRAB || mode == X_NOTIFY_UNGRAB || evI32(ev, 44) == X_NOTIFY_POINTER { return }
+    if focused {
+        if x.ic != nil { XSetICFocus(x.ic) }
+        resumeGrab(x)
+    } else {
+        if x.ic != nil { XUnsetICFocus(x.ic) }
+        suspendGrab(x)
+        x.leftDown = false
+    }
+    x.input.setFocused(focused)
+}

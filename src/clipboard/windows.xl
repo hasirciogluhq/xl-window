@@ -1,0 +1,386 @@
+// The clipboard of the Windows backend: text (CF_UNICODETEXT), images and copied files (CF_HDROP).
+//
+// An image is read from the registered format "PNG" first, because browsers and image editors put it there and it is
+// the one with a reliable alpha channel. Otherwise it is read from the bitmap (CF_DIBV5, which Windows also makes from
+// CF_DIB) of 24 or 32 bits. It is written as CF_DIBV5 only, from which Windows makes the older bitmap formats.
+//
+// What another program put there is not trusted: every size and offset is checked against GlobalSize, and the PNG
+// decoder is the one of Windows (WIC).
+
+from "std" import Vec, String, Option, Result
+from "../image" import Image, MAX_IMAGE_SIDE
+from "../platform/windows/com" import Guid, guid, createObject, comSlot, comRelease, S_OK
+from "../platform/windows/messages" import messageWindow
+from "../platform/windows/text" import utf8ToUtf16
+from "../platform/windows/wide" import toWide, fromWide
+import * from "../platform/windows/win32"
+
+@library("user32") declare fn OpenClipboard(owner: *void) -> i32
+@library("user32") declare fn CloseClipboard() -> i32
+@library("user32") declare fn EmptyClipboard() -> i32
+@library("user32") declare fn SetClipboardData(format: u32, mem: *void) -> *void
+@library("user32") declare fn GetClipboardData(format: u32) -> *void
+@library("user32") declare fn RegisterClipboardFormatW(name: *u16) -> u32
+@library("kernel32") declare fn GlobalAlloc(flags: u32, bytes: usize) -> *void
+@library("kernel32") declare fn GlobalLock(mem: *void) -> *void
+@library("kernel32") declare fn GlobalUnlock(mem: *void) -> i32
+@library("kernel32") declare fn GlobalSize(mem: *void) -> usize
+@library("kernel32") declare fn GlobalFree(mem: *void) -> *void
+@library("kernel32") declare fn Sleep(ms: u32)
+@library("shlwapi") declare fn SHCreateMemStream(bytes: *u8, size: u32) -> *void
+@library("windowscodecs") declare fn WICConvertBitmapSource(format: *Guid, source: *void, out: *void) -> i32
+
+const CF_UNICODETEXT: u32 = 13
+const CF_HDROP: u32 = 15
+const CF_DIBV5: u32 = 17
+const GMEM_MOVEABLE: u32 = 0x0002
+const BI_BITFIELDS: u32 = 3
+const LCS_SRGB: u32 = 0x73524742
+const LCS_GM_IMAGES: u32 = 4
+/// Another program holds the clipboard for a moment at most: this many tries, 10 ms apart.
+const OPEN_TRIES = 20
+/// The bytes of a BITMAPINFOHEADER and of a DROPFILES.
+const INFO_HEADER_SIZE: usize = 40
+const DROPFILES_SIZE: usize = 20
+
+// Slots of IWICImagingFactory, IWICBitmapDecoder and IWICBitmapSource (wincodec.h).
+const SLOT_DECODER_FROM_STREAM: usize = 4
+const SLOT_GET_FRAME: usize = 13
+const SLOT_GET_SIZE: usize = 3
+const SLOT_COPY_PIXELS: usize = 7
+const PNG_SIGNATURE: [u8; 8] = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]
+
+/// BITMAPV5HEADER (wingdi.h), 124 bytes.
+@repr(c)
+export struct BitmapV5Header {
+    bV5Size: u32
+    bV5Width: i32
+    bV5Height: i32
+    bV5Planes: u16
+    bV5BitCount: u16
+    bV5Compression: u32
+    bV5SizeImage: u32
+    bV5XPelsPerMeter: i32
+    bV5YPelsPerMeter: i32
+    bV5ClrUsed: u32
+    bV5ClrImportant: u32
+    bV5RedMask: u32
+    bV5GreenMask: u32
+    bV5BlueMask: u32
+    bV5AlphaMask: u32
+    bV5CSType: u32
+    bV5Endpoints: [u8; 36]
+    bV5GammaRed: u32
+    bV5GammaGreen: u32
+    bV5GammaBlue: u32
+    bV5Intent: u32
+    bV5ProfileData: u32
+    bV5ProfileSize: u32
+    bV5Reserved: u32
+}
+
+// ---- the clipboard ------------------------------------------------------------------------------------------------
+
+/// Opens the clipboard for the services window: data can only be put there by a window.
+fn openClipboard() -> bool {
+    local owner = messageWindow()
+    if owner == nil { return false }
+    for i in 0..OPEN_TRIES {
+        if OpenClipboard(owner) != 0 { return true }
+        Sleep(10)
+    }
+    return false
+}
+
+/// What `read` makes of the bytes of `format`; None when the clipboard, which must be open, does not hold it.
+fn readFormat<T>(format: u32, read: fn(*u8, usize) -> Option<T>) -> Option<T> {
+    local mem = GetClipboardData(format)
+    if mem == nil { return Option.None }
+    local p = GlobalLock(mem)
+    if p == nil { return Option.None }
+    defer GlobalUnlock(mem)
+    return read(p as *u8, GlobalSize(mem))
+}
+
+/// Replaces the content of the clipboard with the block `mem`, which belongs to Windows or is freed afterwards.
+fn putBlock(format: u32, mem: *void) -> bool {
+    if openClipboard() {
+        defer CloseClipboard()
+        if EmptyClipboard() != 0 && SetClipboardData(format, mem) != nil { return true }
+    }
+    GlobalFree(mem)
+    return false
+}
+
+export fn clear() -> bool {
+    if !openClipboard() { return false }
+    defer CloseClipboard()
+    return EmptyClipboard() != 0
+}
+
+// ---- text ---------------------------------------------------------------------------------------------------------
+
+export fn readText() -> Option<String> {
+    if !openClipboard() { return Option.None }
+    defer CloseClipboard()
+    return readFormat(CF_UNICODETEXT, decodeText)
+}
+
+/// The text ends at its NUL, or at the end of the block when another program left the NUL out.
+fn decodeText(p: *u8, size: usize) -> Option<String> {
+    local units = p as *u16
+    local n: usize = 0
+    while n < size / 2 && units[n] != 0 { n += 1 }
+    return Option.Some(fromWide(units, n))
+}
+
+/// Puts `text` on the clipboard. Other programs read it up to its first NUL.
+export fn writeText(text: str) -> bool {
+    local units = text.len + 1
+    local mem = GlobalAlloc(GMEM_MOVEABLE, units * 2)
+    if mem == nil { return false }
+    local p = GlobalLock(mem)
+    if p == nil {
+        GlobalFree(mem)
+        return false
+    }
+    utf8ToUtf16(text.ptr, text.len, p as *u16, units)
+    GlobalUnlock(mem)
+    return putBlock(CF_UNICODETEXT, mem)
+}
+
+// ---- images -------------------------------------------------------------------------------------------------------
+
+export fn readImage() -> Option<Image> {
+    if !openClipboard() { return Option.None }
+    defer CloseClipboard()
+    local name = toWide("PNG")
+    local image = readFormat(RegisterClipboardFormatW(name.get(0)), decodePng)
+    if image.isSome() { return image }
+    return readFormat(CF_DIBV5, decodeDib)
+}
+
+/// Decodes a PNG with WIC. Exported for the tests, like `decodeDib`.
+export fn decodePng(p: *u8, size: usize) -> Option<Image> {
+    // WIC would take any format it knows; the signature keeps it to its PNG decoder.
+    if size < PNG_SIGNATURE.len || size > 0x7FFFFFFF { return Option.None }
+    for i in 0..PNG_SIGNATURE.len {
+        if p[i] != PNG_SIGNATURE[i] { return Option.None }
+    }
+    // CLSID_WICImagingFactory and IID_IWICImagingFactory.
+    local clsid = guid(0xCACAF262, 0x9370, 0x4615, 0xA13B9F5539DA4C0A)
+    local iid = guid(0xEC5EC8A9, 0xC395, 0x4314, 0x9C7754D7A935FF70)
+    switch createObject(&clsid, &iid) {
+        case Result.Ok(factory) {
+            defer comRelease(factory)
+            local stream = SHCreateMemStream(p, size as u32)
+            if stream == nil { return Option.None }
+            defer comRelease(stream)
+            return decodeStream(factory, stream)
+        }
+        case Result.Err(hr) { return Option.None }
+    }
+}
+
+/// The first frame of the image in `stream` as RGBA with straight alpha.
+fn decodeStream(factory: *void, stream: *void) -> Option<Image> {
+    local decoder: *void = nil
+    local open = comSlot(factory, SLOT_DECODER_FROM_STREAM) as fn(c)(*void, *void, *void, u32, *void) -> i32
+    if open(factory, stream, nil, 0, &decoder as *void) != S_OK || decoder == nil { return Option.None }
+    defer comRelease(decoder)
+    local frame: *void = nil
+    local getFrame = comSlot(decoder, SLOT_GET_FRAME) as fn(c)(*void, u32, *void) -> i32
+    if getFrame(decoder, 0, &frame as *void) != S_OK || frame == nil { return Option.None }
+    defer comRelease(frame)
+    // GUID_WICPixelFormat32bppRGBA.
+    local rgba = guid(0xF5C7AD2D, 0x6A8D, 0x43DD, 0xA7A8A29935261AE9)
+    local bitmap: *void = nil
+    if WICConvertBitmapSource(&rgba, frame, &bitmap as *void) != S_OK || bitmap == nil { return Option.None }
+    defer comRelease(bitmap)
+
+    local width: u32 = 0
+    local height: u32 = 0
+    local getSize = comSlot(bitmap, SLOT_GET_SIZE) as fn(c)(*void, *u32, *u32) -> i32
+    if getSize(bitmap, &width, &height) != S_OK { return Option.None }
+    if width == 0 || height == 0 || width > MAX_IMAGE_SIDE || height > MAX_IMAGE_SIDE { return Option.None }
+    local bytes = (width as usize) * (height as usize) * 4
+    local pixels = Vec<u8>()
+    pixels.reserve(bytes)
+    for i in 0..bytes { pixels.push(0) }
+    local copy = comSlot(bitmap, SLOT_COPY_PIXELS) as fn(c)(*void, *void, u32, u32, *u8) -> i32
+    if copy(bitmap, nil, width * 4, bytes as u32, pixels.get(0)) != S_OK { return Option.None }
+    return Option.Some(Image { width: width, height: height, pixels: pixels })
+}
+
+/// The little-endian u32 at `off` of a block of `size` bytes; 0 when it does not fit.
+fn u32At(p: *u8, size: usize, off: usize) -> u32 {
+    if off + 4 > size { return 0 }
+    return (p[off] as u32) | ((p[off + 1] as u32) << 8) | ((p[off + 2] as u32) << 16) | ((p[off + 3] as u32) << 24)
+}
+
+/// One color channel of a 32-bit pixel.
+struct Channel { mask: u32, shift: u32, max: u32 }
+
+fn channel(mask: u32) -> Channel {
+    if mask == 0 { return Channel { mask: 0, shift: 0, max: 0 } }
+    local shift: u32 = 0
+    while ((mask >> shift) & 1) == 0 { shift += 1 }
+    return Channel { mask: mask, shift: shift, max: mask >> shift }
+}
+
+impl Channel {
+    /// The value in the pixel `v`, scaled to 0..255; 0 for a channel without bits.
+    fn of(self: *Channel, v: u32) -> u8 {
+        if self.max == 255 { return ((v & self.mask) >> self.shift) as u8 }
+        if self.max == 0 { return 0 }
+        return (((v & self.mask) >> self.shift) as u64 * 255 / (self.max as u64)) as u8
+    }
+}
+
+/// Decodes a device-independent bitmap of 24 or 32 bits: a header, for some the masks and a color table, and rows from
+/// the bottom unless the height is negative. None for any other block, and for one shorter than it says.
+export fn decodeDib(p: *u8, size: usize) -> Option<Image> {
+    local headerSize = u32At(p, size, 0) as usize
+    if headerSize < INFO_HEADER_SIZE || headerSize > size { return Option.None }
+    local w = u32At(p, size, 4) as i32
+    local h = u32At(p, size, 8) as i32
+    local bits = u32At(p, size, 12) >> 16
+    local compression = u32At(p, size, 16)
+    local colors = u32At(p, size, 32) as usize
+    // The limits come before the change of the sign: -h would overflow for the smallest i32.
+    local side = MAX_IMAGE_SIDE as i32
+    if w <= 0 || w > side || h == 0 || h > side || h < -side { return Option.None }
+    if bits != 24 && bits != 32 { return Option.None }
+    if compression != BI_RGB && (compression != BI_BITFIELDS || bits != 32) { return Option.None }
+
+    local red = channel(0x00FF0000)
+    local green = channel(0x0000FF00)
+    local blue = channel(0x000000FF)
+    local alpha = channel(0)
+    // A color table is allowed before pixels that do not use it.
+    local start = headerSize + colors * 4
+    if compression == BI_BITFIELDS {
+        // The masks are a part of the longer headers and follow the short one, at the same place.
+        red = channel(u32At(p, size, 40))
+        green = channel(u32At(p, size, 44))
+        blue = channel(u32At(p, size, 48))
+        if headerSize >= 56 { alpha = channel(u32At(p, size, 52)) }
+        if headerSize == INFO_HEADER_SIZE { start += 12 }
+    }
+
+    local width = w as usize
+    local rows = (h < 0 ? -h : h) as usize
+    local step = (bits / 8) as usize
+    // Each row is padded to four bytes.
+    local stride = (width * step + 3) / 4 * 4
+    if start + stride * rows > size { return Option.None }
+    local pixels = Vec<u8>()
+    pixels.reserve(width * rows * 4)
+    local anyAlpha = false
+    for y in 0..rows {
+        local row = start + (h > 0 ? rows - 1 - y : y) * stride
+        for x in 0..width {
+            local q = row + x * step
+            local v = (p[q] as u32) | ((p[q + 1] as u32) << 8) | ((p[q + 2] as u32) << 16)
+            if step == 4 { v |= (p[q + 3] as u32) << 24 }
+            local a = alpha.of(v)
+            if a != 0 { anyAlpha = true }
+            pixels.push(red.of(v))
+            pixels.push(green.of(v))
+            pixels.push(blue.of(v))
+            pixels.push(a)
+        }
+    }
+    // Many programs leave the alpha at zero: the image is opaque then.
+    if !anyAlpha {
+        for i in 0..width * rows { pixels.set(i * 4 + 3, 255) }
+    }
+    return Option.Some(Image { width: w as u32, height: rows as u32, pixels: pixels })
+}
+
+/// Puts an image on the clipboard as CF_DIBV5: BGRA with straight alpha, rows from the bottom, which more programs read
+/// than rows from the top.
+export fn writeImage(image: *Image) -> bool {
+    local width = image.width as usize
+    local height = image.height as usize
+    local bytes = width * height * 4
+    if bytes == 0 || image.pixels.length() != bytes { return false }
+    local mem = GlobalAlloc(GMEM_MOVEABLE, sizeOf(BitmapV5Header) + bytes)
+    if mem == nil { return false }
+    local base = GlobalLock(mem)
+    if base == nil {
+        GlobalFree(mem)
+        return false
+    }
+    *(base as *BitmapV5Header) = BitmapV5Header {
+        bV5Size: sizeOf(BitmapV5Header) as u32,
+        bV5Width: image.width as i32,
+        bV5Height: image.height as i32,
+        bV5Planes: 1,
+        bV5BitCount: 32,
+        bV5Compression: BI_BITFIELDS,
+        bV5SizeImage: bytes as u32,
+        bV5XPelsPerMeter: 0,
+        bV5YPelsPerMeter: 0,
+        bV5ClrUsed: 0,
+        bV5ClrImportant: 0,
+        bV5RedMask: 0x00FF0000,
+        bV5GreenMask: 0x0000FF00,
+        bV5BlueMask: 0x000000FF,
+        bV5AlphaMask: 0xFF000000,
+        bV5CSType: LCS_SRGB,
+        bV5Endpoints: [0; 36],
+        bV5GammaRed: 0,
+        bV5GammaGreen: 0,
+        bV5GammaBlue: 0,
+        bV5Intent: LCS_GM_IMAGES,
+        bV5ProfileData: 0,
+        bV5ProfileSize: 0,
+        bV5Reserved: 0
+    }
+    local dst = (base as usize + sizeOf(BitmapV5Header)) as *u8
+    local src = image.pixels.asSlice()
+    for y in 0..height {
+        for x in 0..width {
+            local s = ((height - 1 - y) * width + x) * 4
+            local d = (y * width + x) * 4
+            dst[d] = src[s + 2]
+            dst[d + 1] = src[s + 1]
+            dst[d + 2] = src[s]
+            dst[d + 3] = src[s + 3]
+        }
+    }
+    GlobalUnlock(mem)
+    return putBlock(CF_DIBV5, mem)
+}
+
+// ---- files --------------------------------------------------------------------------------------------------------
+
+export fn readFiles() -> Vec<String> {
+    if !openClipboard() { return Vec<String>() }
+    defer CloseClipboard()
+    switch readFormat(CF_HDROP, decodeDropFiles) {
+        case Option.Some(files) { return files }
+        case Option.None { return Vec<String>() }
+    }
+}
+
+/// The names in a DROPFILES block: the header gives the offset of the list, which has NUL-terminated names and an empty
+/// one at its end. None for the ANSI form, which no current program writes.
+export fn decodeDropFiles(p: *u8, size: usize) -> Option<Vec<String>> {
+    if size < DROPFILES_SIZE { return Option.None }
+    local offset = u32At(p, size, 0) as usize
+    local wide = u32At(p, size, 16) != 0
+    if !wide || offset > size { return Option.None }
+    local units = (size - offset) / 2
+    local list = (p as usize + offset) as *u16
+    local files = Vec<String>()
+    local i: usize = 0
+    while i < units && list[i] != 0 {
+        local n: usize = 0
+        while i + n < units && list[i + n] != 0 { n += 1 }
+        files.push(fromWide(&list[i], n))
+        i += n + 1
+    }
+    return Option.Some(files)
+}

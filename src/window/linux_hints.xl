@@ -1,0 +1,83 @@
+// Pure values of the X11 window properties: the Motif functions, the `_NET_WM_ICON` words, the opacity and the pixel of
+// a color. No OS call, so the tests run on every host.
+
+from "std" import Vec
+from "../image" import Image, Color
+
+/// The `flags` of `_MOTIF_WM_HINTS` (MwmUtil.h): which fields are set.
+export const MWM_HINTS_FUNCTIONS = 1
+export const MWM_HINTS_DECORATIONS = 2
+
+/// The functions a window manager may offer (`_MOTIF_WM_HINTS.functions`).
+const MWM_FUNC_RESIZE = 2
+const MWM_FUNC_MOVE = 4
+const MWM_FUNC_MINIMIZE = 8
+const MWM_FUNC_MAXIMIZE = 16
+const MWM_FUNC_CLOSE = 32
+
+/// `XSizeHints.flags` (Xutil.h).
+export const SIZE_US_POSITION = 1
+export const SIZE_P_SIZE = 8
+export const SIZE_P_MIN_SIZE = 16
+export const SIZE_P_MAX_SIZE = 32
+export const SIZE_P_RESIZE_INC = 64
+export const SIZE_P_ASPECT = 128
+
+/// The largest side X11 can give a window: the protocol has 16 bits for it, and servers refuse the upper half.
+const MAX_SIDE = 32767
+
+/// The `BUTTON_*` bits of window/index.xl, repeated here because that module needs a backend.
+const BUTTON_CLOSE_BIT = 1
+const BUTTON_MINIMIZE_BIT = 2
+const BUTTON_MAXIMIZE_BIT = 4
+
+/// The `_MOTIF_WM_HINTS` functions of a window: the enabled title bar buttons, resizing and moving.
+export fn motifFunctions(buttons: u32, resizable: bool, movable: bool) -> i64 {
+    local functions: i64 = 0
+    if (buttons & BUTTON_CLOSE_BIT) != 0 { functions |= MWM_FUNC_CLOSE }
+    if (buttons & BUTTON_MINIMIZE_BIT) != 0 { functions |= MWM_FUNC_MINIMIZE }
+    // A window that cannot be resized cannot be maximized either.
+    if (buttons & BUTTON_MAXIMIZE_BIT) != 0 && resizable { functions |= MWM_FUNC_MAXIMIZE }
+    if resizable { functions |= MWM_FUNC_RESIZE }
+    if movable { functions |= MWM_FUNC_MOVE }
+    return functions
+}
+
+/// A side of a window that the server accepts: a size of 0 is a BadValue error, and larger ones would wrap.
+export fn windowSide(v: u32) -> u32 { return v == 0 ? 1 : v > MAX_SIDE ? MAX_SIDE : v }
+
+/// One ARGB pixel: alpha in the top byte, then red, green and blue.
+fn argbWord(r: u32, g: u32, b: u32, a: u32) -> u32 { return (a << 24) | (r << 16) | (g << 8) | b }
+
+/// `channel` multiplied by the alpha `a`, rounded.
+fn multiplied(channel: u8, a: u8) -> u32 { return ((channel as u32) * (a as u32) + 127) / 255 }
+
+/// The ARGB pixel with the color multiplied by the alpha, as ARGB visuals and cursors take it.
+export fn premultipliedPixel(r: u8, g: u8, b: u8, a: u8) -> u32 {
+    return argbWord(multiplied(r, a), multiplied(g, a), multiplied(b, a), a as u32)
+}
+
+/// The background pixel of a window: with the alpha of `color` on an ARGB visual, else the color alone.
+export fn backgroundPixel(color: Color, transparent: bool) -> u32 {
+    if transparent { return premultipliedPixel(color.r, color.g, color.b, color.a) }
+    return argbWord(color.r as u32, color.g as u32, color.b as u32, 0)
+}
+
+/// The `_NET_WM_ICON` words of an image: the width, the height and then one pixel per word with straight alpha, in the
+/// 64-bit slots Xlib takes for a format 32 property.
+export fn iconWords(image: *Image) -> Vec<i64> {
+    local count = (image.width as usize) * (image.height as usize)
+    local words = Vec<i64>()
+    words.reserve(2 + count)
+    words.push(image.width as i64)
+    words.push(image.height as i64)
+    local px = image.pixels.asSlice()
+    for i in 0..count {
+        local p = i * 4
+        words.push(argbWord(px[p] as u32, px[p + 1] as u32, px[p + 2] as u32, px[p + 3] as u32) as i64)
+    }
+    return words
+}
+
+/// The `_NET_WM_WINDOW_OPACITY` value of an opacity from 0.0 to 1.0: 0xFFFFFFFF is opaque.
+export fn opacityValue(opacity: f64) -> i64 { return (opacity * 4294967295.0 + 0.5) as i64 }

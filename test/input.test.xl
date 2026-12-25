@@ -1,0 +1,145 @@
+// The input rules every backend shares (src/input) and the accelerator texts.
+
+from "std" import assert, Option, String, Vec
+import "../src/core" as core
+from "../src/core" import Message
+from "../src/event" import WindowEvent, StartCause, ElementState, MouseButton
+from "../src/input" import InputState, logicalKeyOf
+from "../src/input/accelerator" import parseAccelerator, MOD_PRIMARY
+from "../src/input/keyboard" import KeyCode, PhysicalKey, Key, NamedKey, KEY_CODE_COUNT, MOD_SHIFT, MOD_CONTROL, MOD_ALT,
+    MODKEY_LSHIFT, MODKEY_RSHIFT
+
+/// M modifiers, K press, r repeat, k release, E entered, L left, F focused, f focus lost.
+global gLog: *String = nil
+
+fn cause() -> StartCause { return StartCause.Poll }
+
+fn record(m: *Message) {
+    switch *m {
+        case Message.Window(_, ev) {
+            switch ev {
+                case WindowEvent.ModifiersChanged { gLog.append("M") }
+                case WindowEvent.KeyboardInput(_, k, _) {
+                    gLog.append(k.state == ElementState.Released ? "k" : k.repeat ? "r" : "K")
+                }
+                case WindowEvent.CursorEntered { gLog.append("E") }
+                case WindowEvent.CursorLeft { gLog.append("L") }
+                case WindowEvent.Focused(on) { gLog.append(on ? "F" : "f") }
+                default { gLog.append("?") }
+            }
+        }
+        default { }
+    }
+}
+
+fn begin() {
+    if gLog != nil { delete gLog }
+    gLog = new String()
+    core.start(record, cause)
+}
+
+fn press(input: *InputState, code: KeyCode, down: bool) {
+    input.key(PhysicalKey.Code(code), Key.Unidentified(0), "", down)
+}
+
+@test fn aSecondPressIsARepeat() {
+    begin()
+    defer core.stop()
+    local input = InputState(1)
+    input.open()
+    press(&input, KeyCode.KeyA, true)
+    press(&input, KeyCode.KeyA, true)
+    press(&input, KeyCode.KeyA, false)
+    press(&input, KeyCode.KeyA, true)
+    press(&input, KeyCode.F35, true)
+    assert!(gLog.equals("KrkKK"))
+}
+
+@test fn losingTheFocusReleasesTheModifiers() {
+    begin()
+    defer core.stop()
+    local input = InputState(1)
+    input.open()
+    input.setFocused(true)
+    input.setFocused(true)
+    input.setModifiers(MOD_SHIFT, MODKEY_LSHIFT)
+    press(&input, KeyCode.KeyA, true)
+    input.setFocused(false)
+    press(&input, KeyCode.KeyA, true)
+    assert!(gLog.equals("FMKMfK"))
+    assert!(input.mods == 0 && input.sides == 0)
+}
+
+@test fn aModifierStaysWhileOneOfItsKeysIsDown() {
+    begin()
+    defer core.stop()
+    local input = InputState(1)
+    input.open()
+    local left = PhysicalKey.Code(KeyCode.ShiftLeft)
+    local right = PhysicalKey.Code(KeyCode.ShiftRight)
+    // The reported bits are those from before the key, as X11 gives them.
+    input.trackModifierKey(left, true, 0)
+    assert!(input.mods == MOD_SHIFT)
+    input.trackModifierKey(right, true, MOD_SHIFT)
+    input.trackModifierKey(left, false, MOD_SHIFT)
+    assert!(input.mods == MOD_SHIFT && input.sides == MODKEY_RSHIFT)
+    input.trackModifierKey(right, false, MOD_SHIFT)
+    assert!(input.mods == 0 && input.sides == 0)
+}
+
+@test fn enteredAndLeftAlternate() {
+    begin()
+    defer core.stop()
+    local input = InputState(1)
+    input.open()
+    input.setCursorInside(false)
+    input.setCursorInside(true)
+    input.setCursorInside(true)
+    input.setCursorInside(false)
+    assert!(gLog.equals("EL"))
+}
+
+@test fn aClosedWindowSendsNothing() {
+    begin()
+    defer core.stop()
+    local input = InputState(1)
+    press(&input, KeyCode.KeyA, true)
+    input.open()
+    input.close()
+    input.setFocused(true)
+    input.button(MouseButton.Left, true)
+    assert!(gLog.length() == 0)
+}
+
+@test fn namedKeysIgnoreTheLayout() {
+    switch logicalKeyOf(PhysicalKey.Code(KeyCode.Enter), Key.Character("x")) {
+        case Key.Named(n) { assert!(n == NamedKey.Enter) }
+        default { assert!(false) }
+    }
+    switch logicalKeyOf(PhysicalKey.Code(KeyCode.KeyA), Key.Character("q")) {
+        case Key.Character(c) { assert!(c == "q") }
+        default { assert!(false) }
+    }
+}
+
+fn reads(text: str, modifiers: u32, key: KeyCode) -> bool {
+    switch parseAccelerator(text) {
+        case Option.Some(a) { return a.modifiers == modifiers && a.key == key }
+        case Option.None { return false }
+    }
+}
+
+@test fn acceleratorsAreRead() {
+    assert!(reads("CmdOrCtrl+Shift+K", MOD_PRIMARY | MOD_SHIFT, KeyCode.KeyK))
+    assert!(reads("ctrl+alt+f12", MOD_CONTROL | MOD_ALT, KeyCode.F12))
+    assert!(reads("Primary+,", MOD_PRIMARY, KeyCode.Comma))
+    assert!(reads("ArrowLeft", 0, KeyCode.ArrowLeft))
+}
+
+@test fn wrongAcceleratorsAreRefused() {
+    assert!(parseAccelerator("").isNone())
+    assert!(parseAccelerator("Shift+").isNone())
+    assert!(parseAccelerator("Shift").isNone())
+    assert!(parseAccelerator("K+Shift").isNone())
+    assert!(parseAccelerator("Hyper2+K").isNone())
+}

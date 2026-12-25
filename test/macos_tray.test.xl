@@ -1,0 +1,139 @@
+// The macOS tray icons: a status item is made, changed and removed, and a click on it sends its id. The clicks are
+// performed on the status button (`performClick:`), so no menu opens and no pointer moves. The icons may show briefly.
+
+#if os == "macos"
+from "std" import assert, Result
+import "../src/core" as core
+from "../src/error" import OsError
+from "../src/event" import AppEvent, MouseButton, StartCause
+from "../src/image" import Image, imageFromRgba
+from "../src/menu" import Menu
+import "../src/tray/macos" as tray
+from "../src/platform/macos/app" import initApp
+from "../src/platform/macos/objc" import send1, sel, objc_autoreleasePoolPush, objc_autoreleasePoolPop
+
+global gClickId: u32 = 0
+global gClicks: i32 = 0
+global gClickedLeft: bool = false
+/// The icon the handler destroys on its click, nil for none.
+global gDestroyOnClick: *void = nil
+
+fn record(m: *core.Message) {
+    switch *m {
+        case core.Message.App(ev) {
+            switch ev {
+                case AppEvent.TrayClicked(id, button) {
+                    gClicks += 1
+                    gClickId = id
+                    switch button {
+                        case MouseButton.Left { gClickedLeft = true }
+                        default { }
+                    }
+                    if gDestroyOnClick != nil { tray.destroy(gDestroyOnClick) }
+                }
+                default { }
+            }
+        }
+        default { }
+    }
+}
+
+fn startCause() -> StartCause { return StartCause.Init }
+
+/// Four pixels of one color, as the icon of the tests.
+fn testImage() -> Result<Image, OsError> {
+    local bytes: [u8; 16] = [255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255]
+    return imageFromRgba(2, 2, bytes[..])
+}
+
+@test fn anIconIsMadeChangedAndRemoved() {
+    local pool = objc_autoreleasePoolPush()
+    defer objc_autoreleasePoolPop(pool)
+    initApp()
+    switch testImage() {
+        case Result.Ok(image) {
+            switch tray.create(5, &image, true) {
+                case Result.Ok(native) {
+                    assert!(tray.setIcon(native, &image, true))
+                    assert!(tray.setTitle(native, "T"))
+                    assert!(tray.setTooltip(native, "tip"))
+                    assert!(tray.setVisible(native, true))
+                    tray.destroy(native)
+                }
+                case Result.Err(e) { assert!(false) }
+            }
+        }
+        case Result.Err(e) { assert!(false) }
+    }
+}
+
+@test fn aClickWithoutAMenuSendsTheIconId() {
+    local pool = objc_autoreleasePoolPush()
+    defer objc_autoreleasePoolPop(pool)
+    initApp()
+    core.start(record, startCause)
+    gClicks = 0
+    switch testImage() {
+        case Result.Ok(image) {
+            switch tray.create(5, &image, false) {
+                case Result.Ok(native) {
+                    assert!(tray.setVisible(native, true))
+                    // No event is current, so the click counts as a left one.
+                    send1(tray.buttonOf(native), "performClick:", nil)
+                    assert!(gClicks == 1 && gClickId == 5 && gClickedLeft)
+                    tray.destroy(native)
+                }
+                case Result.Err(e) { assert!(false) }
+            }
+        }
+        case Result.Err(e) { assert!(false) }
+    }
+    core.stop()
+}
+
+@test fn aMenuOfAnIconIsSetAndRemoved() {
+    local pool = objc_autoreleasePoolPush()
+    defer objc_autoreleasePoolPop(pool)
+    initApp()
+    local menu = Menu("")
+    menu.add(4, "Quit", "")
+    switch testImage() {
+        case Result.Ok(image) {
+            switch tray.create(4, &image, false) {
+                case Result.Ok(native) {
+                    assert!(tray.setMenu(native, &menu))
+                    assert!(tray.setMenu(native, &menu))
+                    assert!(tray.setMenu(native, nil))
+                    tray.destroy(native)
+                }
+                case Result.Err(e) { assert!(false) }
+            }
+        }
+        case Result.Err(e) { assert!(false) }
+    }
+}
+
+@test fn anIconMayBeDestroyedInItsOwnClick() {
+    local pool = objc_autoreleasePoolPush()
+    defer objc_autoreleasePoolPop(pool)
+    initApp()
+    core.start(record, startCause)
+    gClicks = 0
+    switch testImage() {
+        case Result.Ok(image) {
+            switch tray.create(6, &image, false) {
+                case Result.Ok(native) {
+                    assert!(tray.setVisible(native, true))
+                    gDestroyOnClick = native
+                    send1(tray.buttonOf(native), "performClick:", nil)
+                    gDestroyOnClick = nil
+                    assert!(gClicks == 1 && gClickId == 6)
+                }
+                case Result.Err(e) { assert!(false) }
+            }
+        }
+        case Result.Err(e) { assert!(false) }
+    }
+    core.stop()
+}
+#endif

@@ -1,0 +1,112 @@
+// X11 window events: size and position, exposure, visibility, destruction, client messages and properties of a window.
+// A callback may close the window, so a handler checks `x.open` after an event it sent before it goes on.
+
+from "../core" import requestRedraw, windowClosed
+from "../dpi" import PhysicalPosition, PhysicalSize
+from "../event" import WindowEvent
+from "../platform/linux/state" import XWin, Atom, xs, atomOf
+from "../platform/linux/wm" import propLongs
+from "../platform/linux/xlib" import XEventBuf, XTranslateCoordinates, XSendEvent, XFlush, evI32, evU64, evPutU64,
+    X_VISIBILITY_FULLY_OBSCURED, MASK_ROOT_REQUESTS, XA_CARDINAL
+from "linux_drop" import onDropMessage
+
+/// The top-left corner of the client area on the desktop, asked from the server; (0, 0) when the window is gone.
+export fn clientPosition(x: *XWin) -> PhysicalPosition {
+    local s = xs()
+    local at = PhysicalPosition { x: 0, y: 0 }
+    local child: u64 = 0
+    XTranslateCoordinates(s.display, x.win, s.root, 0, 0, &at.x, &at.y, &child)
+    return at
+}
+
+/// The top-left corner of the frame.
+export fn framePosition(x: *XWin) -> PhysicalPosition {
+    local p = clientPosition(x)
+    return PhysicalPosition { x: p.x - x.frameL, y: p.y - x.frameT }
+}
+
+/// Reads the borders the window manager draws (`_NET_FRAME_EXTENTS`: left, right, top, bottom); 0 without a frame.
+fn readFrame(x: *XWin) {
+    local borders: [i64; 4] = [0; 4]
+    propLongs(x.win, atomOf(Atom.NetFrameExtents), XA_CARDINAL, &borders[0], 4)
+    x.frameL = borders[0] as i32
+    x.frameR = borders[1] as i32
+    x.frameT = borders[2] as i32
+    x.frameB = borders[3] as i32
+}
+
+/// Sends `Moved` when the outer position changed. The first position is where the window was opened, which is no event.
+fn followPosition(x: *XWin) {
+    readFrame(x)
+    local at = framePosition(x)
+    if x.outerKnown && at.x == x.outerX && at.y == x.outerY { return }
+    local moved = x.outerKnown
+    x.outerKnown = true
+    x.outerX = at.x
+    x.outerY = at.y
+    if moved { x.input.emit(WindowEvent.Moved(at)) }
+}
+
+/// ConfigureNotify: the size or the position changed.
+export fn onConfigure(x: *XWin, ev: *u8) {
+    local w = evI32(ev, 56) as u32
+    local h = evI32(ev, 60) as u32
+    if w != x.width || h != x.height {
+        x.width = w
+        x.height = h
+        x.input.emit(WindowEvent.Resized(PhysicalSize { width: w, height: h }))
+        if !x.open { return }
+    }
+    followPosition(x)
+}
+
+/// Expose: a part of the window must be drawn again. `count` is the number of rectangles that still follow.
+export fn onExpose(x: *XWin, ev: *u8) {
+    if evI32(ev, 56) == 0 { requestRedraw(x.id) }
+}
+
+/// VisibilityNotify: other windows cover the window completely, or no longer do. Under a compositor every window counts
+/// as visible.
+export fn onVisibility(x: *XWin, ev: *u8) {
+    local occluded = evI32(ev, 40) == X_VISIBILITY_FULLY_OBSCURED
+    if occluded == x.occluded { return }
+    x.occluded = occluded
+    x.input.emit(WindowEvent.Occluded(occluded))
+}
+
+/// DestroyNotify: somebody else destroyed the window. The record stays until the application closes its `Window`.
+export fn onDestroy(x: *XWin) {
+    if x.dead { return }
+    x.dead = true
+    x.input.close()
+    windowClosed(x.id)
+}
+
+/// ClientMessage: the close button, the ping of the window manager, or a drag of files.
+export fn onClientMessage(x: *XWin, ev: *u8) {
+    if evU64(ev, 40) != atomOf(Atom.WmProtocols) {
+        onDropMessage(x, ev)
+        return
+    }
+    local protocol = evU64(ev, 56)
+    if protocol == atomOf(Atom.WmDeleteWindow) {
+        x.input.emit(WindowEvent.CloseRequested)
+    } else if protocol == atomOf(Atom.NetWmPing) {
+        answerPing(ev)
+    }
+}
+
+/// Sends the ping back with the root window in place of the window (EWMH); a window manager offers to kill a program
+/// that does not answer.
+fn answerPing(ev: *u8) {
+    local s = xs()
+    local reply = *(ev as *XEventBuf)
+    evPutU64(reply.ptr(), 32, s.root)
+    XSendEvent(s.display, s.root, 0, MASK_ROOT_REQUESTS, reply.ptr())
+    XFlush(s.display)
+}
+
+/// PropertyNotify: new frame borders move the outer position.
+export fn onProperty(x: *XWin, ev: *u8) {
+    if evU64(ev, 40) == atomOf(Atom.NetFrameExtents) { followPosition(x) }
+}

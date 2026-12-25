@@ -1,0 +1,191 @@
+// macOS cursor: the shape over a window (system cursors and custom images), its visibility, its position and
+// the lock that keeps it in place. Every cursor lock and every hide is undone when its window loses focus or
+// closes.
+
+from "../cursor" import CursorIcon, CursorGrabMode
+from "../dpi" import Position, positionToLogical
+from "../image" import Image
+from "../window/macos_record" import MacWindow, registry, setCursorHidden
+from "../platform/macos/objc" import NSPoint, CGPoint, CGWarpMouseCursorPosition,
+    CGAssociateMouseAndMouseCursorPosition, cls, sel, send, msgP, msgPPoint, msgPRetB, msgRetRect, msgRectRetRect
+from "../platform/macos/app" import nsImageOf
+from "../platform/macos/screens" import screenScale, primaryScreenHeight
+
+// NSCursorFrameResizePosition and NSCursorFrameResizeDirections (macOS 15).
+const FRAME_TOP = 1
+const FRAME_LEFT = 2
+const FRAME_BOTTOM = 4
+const FRAME_RIGHT = 8
+const FRAME_ALL_DIRECTIONS = 3
+
+@library("objc") @mangle("objc_msgSend") declare fn msgUU(r: *void, s: *void, a: u64, b: u64) -> *void
+
+/// The class method `name` when the system has it, else the one of `fallback`. Both are NSCursor class
+/// methods.
+fn systemCursorNamed(name: *u8, fallback: *u8) -> *void {
+    local c = cls("NSCursor")
+    if msgPRetB(c, sel("respondsToSelector:"), sel(name)) != 0 { return send(c, name) }
+    return send(c, fallback)
+}
+
+/// A frame resize cursor for the corner at `position`, or the arrow where the system has none (before macOS 15).
+fn cornerCursor(position: u64) -> *void {
+    local c = cls("NSCursor")
+    if msgPRetB(c, sel("respondsToSelector:"), sel("frameResizeCursorFromPosition:inDirections:")) != 0 {
+        return msgUU(c, sel("frameResizeCursorFromPosition:inDirections:"), position, FRAME_ALL_DIRECTIONS)
+    }
+    return send(c, "arrowCursor")
+}
+
+/// The NSCursor of a system shape. A shape macOS has no cursor for (help, progress, wait) is the arrow.
+fn systemCursor(icon: CursorIcon) -> *void {
+    local c = cls("NSCursor")
+    switch icon {
+        case CursorIcon.Default { return send(c, "arrowCursor") }
+        case CursorIcon.ContextMenu { return send(c, "contextualMenuCursor") }
+        case CursorIcon.Help { return send(c, "arrowCursor") }
+        case CursorIcon.Pointer { return send(c, "pointingHandCursor") }
+        case CursorIcon.Progress { return send(c, "arrowCursor") }
+        case CursorIcon.Wait { return send(c, "arrowCursor") }
+        case CursorIcon.Cell { return send(c, "crosshairCursor") }
+        case CursorIcon.Crosshair { return send(c, "crosshairCursor") }
+        case CursorIcon.Text { return send(c, "IBeamCursor") }
+        case CursorIcon.VerticalText { return systemCursorNamed("IBeamCursorForVerticalLayout", "IBeamCursor") }
+        case CursorIcon.Alias { return send(c, "dragLinkCursor") }
+        case CursorIcon.Copy { return send(c, "dragCopyCursor") }
+        case CursorIcon.Move { return send(c, "openHandCursor") }
+        case CursorIcon.NoDrop { return send(c, "operationNotAllowedCursor") }
+        case CursorIcon.NotAllowed { return send(c, "operationNotAllowedCursor") }
+        case CursorIcon.Grab { return send(c, "openHandCursor") }
+        case CursorIcon.Grabbing { return send(c, "closedHandCursor") }
+        case CursorIcon.EResize { return systemCursorNamed("columnResizeCursor", "resizeLeftRightCursor") }
+        case CursorIcon.WResize { return systemCursorNamed("columnResizeCursor", "resizeLeftRightCursor") }
+        case CursorIcon.EwResize { return systemCursorNamed("columnResizeCursor", "resizeLeftRightCursor") }
+        case CursorIcon.ColResize { return systemCursorNamed("columnResizeCursor", "resizeLeftRightCursor") }
+        case CursorIcon.NResize { return systemCursorNamed("rowResizeCursor", "resizeUpDownCursor") }
+        case CursorIcon.SResize { return systemCursorNamed("rowResizeCursor", "resizeUpDownCursor") }
+        case CursorIcon.NsResize { return systemCursorNamed("rowResizeCursor", "resizeUpDownCursor") }
+        case CursorIcon.RowResize { return systemCursorNamed("rowResizeCursor", "resizeUpDownCursor") }
+        case CursorIcon.NeResize { return cornerCursor(FRAME_TOP | FRAME_RIGHT) }
+        case CursorIcon.NeswResize { return cornerCursor(FRAME_TOP | FRAME_RIGHT) }
+        case CursorIcon.NwResize { return cornerCursor(FRAME_TOP | FRAME_LEFT) }
+        case CursorIcon.NwseResize { return cornerCursor(FRAME_TOP | FRAME_LEFT) }
+        case CursorIcon.SeResize { return cornerCursor(FRAME_BOTTOM | FRAME_RIGHT) }
+        case CursorIcon.SwResize { return cornerCursor(FRAME_BOTTOM | FRAME_LEFT) }
+        case CursorIcon.AllScroll { return send(c, "openHandCursor") }
+        case CursorIcon.ZoomIn { return systemCursorNamed("zoomInCursor", "arrowCursor") }
+        case CursorIcon.ZoomOut { return systemCursorNamed("zoomOutCursor", "arrowCursor") }
+    }
+}
+
+/// The NSCursor the window shows: its custom image, else its system shape.
+export fn cursorObjectOf(w: *MacWindow) -> *void {
+    if w.cursorImage != nil { return w.cursorImage }
+    return systemCursor(w.cursorIcon)
+}
+
+/// Hides the cursor while it is over a window that hides it, and shows it again otherwise.
+fn applyVisibility(w: *MacWindow) {
+    setCursorHidden(w.cursorInside && !w.cursorVisible)
+}
+
+/// Shows the cursor shape of the window again after it changed: the cursor rects are rebuilt, and the new
+/// shape is set at once while the pointer is over the window.
+fn shapeChanged(w: *MacWindow) {
+    msgP(w.ns, sel("invalidateCursorRectsForView:"), w.view)
+    if w.cursorInside { send(cursorObjectOf(w), "set") }
+}
+
+/// The pointer entered the client area of `w`.
+export fn enterView(w: *MacWindow) {
+    w.cursorInside = true
+    applyVisibility(w)
+}
+
+/// The pointer left the client area of `w`.
+export fn leaveView(w: *MacWindow) {
+    w.cursorInside = false
+    applyVisibility(w)
+}
+
+/// Ends the cursor lock of `w`, if it holds one: on focus loss and on close.
+export fn releaseLock(w: *MacWindow) {
+    local r = registry()
+    if r.locked != w { return }
+    CGAssociateMouseAndMouseCursorPosition(true)
+    r.locked = nil
+    w.locked = false
+}
+
+/// Shows the system shape `icon`; a custom image set before is dropped.
+export fn setIcon(native: *void, icon: CursorIcon) {
+    local w = native as *MacWindow
+    w.cursorIcon = icon
+    dropImage(w)
+    shapeChanged(w)
+}
+
+/// Releases the custom cursor of `w`, if it has one. The window owns its custom cursor: the pump's autorelease
+/// pool must not free it while it is the current one.
+export fn dropImage(w: *MacWindow) {
+    if w.cursorImage == nil { return }
+    send(w.cursorImage, "release")
+    w.cursorImage = nil
+}
+
+/// A custom cursor from `image`, its hot spot at (`hotX`, `hotY`) pixels. The image is shown at its size
+/// divided by the scale.
+export fn setImage(native: *void, image: *Image, hotX: u32, hotY: u32) -> bool {
+    local w = native as *MacWindow
+    local scale = screenScale(w.ns)
+    local picture = nsImageOf(image, (image.width as f64) / scale, (image.height as f64) / scale)
+    if picture == nil { return false }
+    local hot = NSPoint { x: (hotX as f64) / scale, y: (hotY as f64) / scale }
+    local shape = msgPPoint(send(cls("NSCursor"), "alloc"), sel("initWithImage:hotSpot:"), picture, hot)
+    if shape == nil { return false }
+    dropImage(w)
+    w.cursorImage = shape
+    shapeChanged(w)
+    return true
+}
+
+export fn setVisible(native: *void, visible: bool) {
+    local w = native as *MacWindow
+    w.cursorVisible = visible
+    applyVisibility(w)
+}
+
+/// Moves the pointer to `position` in the client area of the window. Core Graphics measures from the top-left
+/// of the primary screen in points, so the client area is taken from the window frame.
+export fn setPosition(native: *void, position: Position) -> bool {
+    local w = native as *MacWindow
+    local l = positionToLogical(position, screenScale(w.ns))
+    local frame = msgRetRect(w.ns, sel("frame"))
+    local content = msgRectRetRect(w.ns, sel("contentRectForFrameRect:"), frame)
+    local top = primaryScreenHeight()
+    local p = CGPoint { x: content.x + l.x, y: top - (content.y + content.height) + l.y }
+    if CGWarpMouseCursorPosition(p) != 0 { return false }
+    // Ends the pause in mouse movement that a warp causes. While the cursor is locked it would end the lock.
+    if registry().locked == nil { CGAssociateMouseAndMouseCursorPosition(true) }
+    return true
+}
+
+/// Locks the cursor in place (`Locked`) or frees it (`None`). `Confined` is not available on macOS.
+export fn setGrab(native: *void, mode: CursorGrabMode) -> bool {
+    local w = native as *MacWindow
+    local r = registry()
+    switch mode {
+        case CursorGrabMode.None {
+            releaseLock(w)
+            return true
+        }
+        case CursorGrabMode.Locked {
+            if CGAssociateMouseAndMouseCursorPosition(false) != 0 { return false }
+            if r.locked != nil && r.locked != w { releaseLock(r.locked) }
+            r.locked = w
+            w.locked = true
+            return true
+        }
+        case CursorGrabMode.Confined { return false }
+    }
+}

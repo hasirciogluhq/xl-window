@@ -1,0 +1,14 @@
+// The appearance the user chose for the system.
+
+from "std" import Option
+from "../event" import Theme
+#if os == "macos"
+import "macos" as backend
+#elif os == "windows"
+import "windows" as backend
+#elif os == "linux"
+import "linux" as backend
+#endif
+
+/// The system theme, `None` when the platform does not tell. Call it after `EventLoop()`.
+export fn systemTheme() -> Option<Theme> { return backend.systemTheme() }

@@ -1,0 +1,55 @@
+// macOS monitors: the screens of AppKit as `MonitorInfo`. The primary screen is the first one AppKit lists;
+// its menu bar and the Dock are outside the work area.
+
+from "std" import Vec, Option
+from "../dpi" import PhysicalPosition, PhysicalSize
+from "../monitor" import MonitorInfo
+from "../platform/macos/objc" import cls, sel, send, nsString, msgP, msgPRetB, msgRetI, msgRetRect, msgRetU,
+    msgRetU32, msgU
+from "../platform/macos/screens" import primaryScreenHeight, screenScale, toPx, toPxU
+
+/// The `MonitorInfo` of `screen`. `primaryHeight` is the height of the primary screen, which measures the y
+/// axis; `primary` says whether `screen` is the primary one.
+export fn monitorOf(screen: *void, primary: bool, primaryHeight: f64) -> MonitorInfo {
+    local f = msgRetRect(screen, sel("frame"))
+    local v = msgRetRect(screen, sel("visibleFrame"))
+    local s = screenScale(screen)
+    // The CGDirectDisplayID, an NSNumber under the key NSScreenNumber.
+    local native: u64 = 0
+    local num = msgP(send(screen, "deviceDescription"), sel("objectForKey:"), nsString("NSScreenNumber"))
+    if num != nil { native = msgRetU32(num, sel("unsignedIntValue")) as u64 }
+    // maximumFramesPerSecond is macOS 12; an older system reports 0.
+    local fps: i64 = 0
+    if msgPRetB(screen, sel("respondsToSelector:"), sel("maximumFramesPerSecond")) != 0 {
+        fps = msgRetI(screen, sel("maximumFramesPerSecond"))
+    }
+    return MonitorInfo {
+        position: PhysicalPosition { x: toPx(f.x, s), y: toPx(primaryHeight - (f.y + f.height), s) },
+        size: PhysicalSize { width: toPxU(f.width, s), height: toPxU(f.height, s) },
+        workPosition: PhysicalPosition { x: toPx(v.x, s), y: toPx(primaryHeight - (v.y + v.height), s) },
+        workSize: PhysicalSize { width: toPxU(v.width, s), height: toPxU(v.height, s) },
+        scaleFactor: s,
+        refreshRateMillihertz: (fps * 1000) as u32,
+        primary: primary,
+        native: native
+    }
+}
+
+/// Every monitor, the primary one first.
+export fn all() -> Vec<MonitorInfo> {
+    local out = Vec<MonitorInfo>()
+    local screens = send(cls("NSScreen"), "screens")
+    if screens == nil { return out }
+    local h = primaryScreenHeight()
+    for i in 0..msgRetU(screens, sel("count")) {
+        out.push(monitorOf(msgU(screens, sel("objectAtIndex:"), i), i == 0, h))
+    }
+    return out
+}
+
+/// The primary monitor, `None` when there is no screen.
+export fn primary() -> Option<MonitorInfo> {
+    local screens = send(cls("NSScreen"), "screens")
+    if screens == nil || msgRetU(screens, sel("count")) == 0 { return Option.None }
+    return Option.Some(monitorOf(msgU(screens, sel("objectAtIndex:"), 0), true, primaryScreenHeight()))
+}

@@ -1,0 +1,114 @@
+// X11 window state: visibility, minimized, maximized, fullscreen, stacking, workspaces, the parent, focus and
+// attention. The window manager keeps these states (EWMH). Without one a window can only be shown, hidden, raised
+// and focused.
+
+from "std" import Option
+from "../platform/linux/state" import XWin, Atom, xs, atomOf
+from "../platform/linux/wm" import hasNetState, setNetState, setNetStatePair, activate, wmPresent, sendRootMessage,
+    putLongs, currentDesktop
+from "../platform/linux/xlib" import XIconifyWindow, XMapRaised, XSetTransientForHint, XDeleteProperty, XFlush,
+    XA_CARDINAL
+from "linux_lifecycle" import show, hide
+from "index" import Fullscreen, WindowLevel, UserAttentionType
+
+/// The `_NET_WM_DESKTOP` of a window on every desktop.
+const ALL_DESKTOPS = 0xFFFFFFFF
+
+/// The source of a request in EWMH: an application.
+const SOURCE_APPLICATION = 1
+
+export fn setVisible(native: *void, visible: bool) {
+    local x = native as *XWin
+    if visible == x.wantVisible { return }
+    if visible { show(x) } else { hide(x) }
+}
+
+/// What the application asked for; a minimized window counts as visible.
+export fn isVisible(native: *void) -> bool { return (native as *XWin).wantVisible }
+
+/// Needs a visible window: a hidden one is not known to the window manager.
+export fn setMinimized(native: *void, minimized: bool) {
+    local x = native as *XWin
+    local s = xs()
+    if !x.wantVisible { return }
+    if minimized {
+        XIconifyWindow(s.display, x.win, s.screen)
+        XFlush(s.display)
+        return
+    }
+    // Mapping is the way back in ICCCM; the activation is for window managers that keep a minimized window mapped.
+    XMapRaised(s.display, x.win)
+    activate(x)
+}
+
+export fn isMinimized(native: *void) -> bool { return hasNetState((native as *XWin).win, Atom.StateHidden) }
+
+export fn setMaximized(native: *void, maximized: bool) {
+    setNetStatePair(native as *XWin, Atom.StateMaxVert, Atom.StateMaxHorz, maximized)
+}
+
+export fn isMaximized(native: *void) -> bool {
+    local x = native as *XWin
+    return hasNetState(x.win, Atom.StateMaxVert) && hasNetState(x.win, Atom.StateMaxHorz)
+}
+
+/// `Simple` is the same as `Borderless` here.
+export fn setFullscreen(native: *void, mode: Fullscreen) {
+    setNetState(native as *XWin, Atom.StateFullscreen, mode != Fullscreen.Windowed)
+}
+
+export fn fullscreen(native: *void) -> Fullscreen {
+    return hasNetState((native as *XWin).win, Atom.StateFullscreen) ? Fullscreen.Borderless : Fullscreen.Windowed
+}
+
+export fn setWindowLevel(native: *void, level: WindowLevel) {
+    local x = native as *XWin
+    // Both states go first, so the window is never above and below at once.
+    setNetStatePair(x, Atom.StateAbove, Atom.StateBelow, false)
+    switch level {
+        case WindowLevel.AlwaysOnTop { setNetState(x, Atom.StateAbove, true) }
+        case WindowLevel.AlwaysOnBottom { setNetState(x, Atom.StateBelow, true) }
+        case WindowLevel.Normal { }
+    }
+}
+
+/// False without a window manager, which is what has the workspaces.
+export fn setVisibleOnAllWorkspaces(native: *void, everywhere: bool) -> bool {
+    local x = native as *XWin
+    if !wmPresent() { return false }
+    local desktop: [i64; 1] = [everywhere ? ALL_DESKTOPS : currentDesktop()]
+    if x.wantVisible {
+        sendRootMessage(x.win, atomOf(Atom.NetWmDesktop), [desktop[0], SOURCE_APPLICATION, 0, 0, 0])
+    } else {
+        putLongs(x.win, atomOf(Atom.NetWmDesktop), XA_CARDINAL, &desktop[0], 1)
+        XFlush(xs().display)
+    }
+    return true
+}
+
+/// Makes the window transient for `parent`: the window manager keeps it above. Whether it also moves with the parent is
+/// the choice of the window manager.
+export fn setParent(native: *void, parent: *void) -> bool {
+    local x = native as *XWin
+    local d = xs().display
+    if parent == nil {
+        XDeleteProperty(d, x.win, atomOf(Atom.WmTransientFor))
+    } else {
+        XSetTransientForHint(d, x.win, (parent as *XWin).win)
+    }
+    XFlush(d)
+    return true
+}
+
+export fn focus(native: *void) {
+    local x = native as *XWin
+    x.takesFocus = true
+    activate(x)
+}
+
+export fn hasFocus(native: *void) -> bool { return (native as *XWin).input.focused }
+
+/// X11 knows one kind of request; the window manager ends it when the window gets the focus.
+export fn requestUserAttention(native: *void, kind: Option<UserAttentionType>) {
+    setNetState(native as *XWin, Atom.StateAttention, kind.isSome())
+}

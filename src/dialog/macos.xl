@@ -1,0 +1,273 @@
+// macOS dialogs: an NSAlert for messages, an NSOpenPanel or NSSavePanel for files.
+//
+// A dialog with a parent window is a sheet of it. The sheet answers through a completion block, which runs when the
+// user closes it; `runWindowed` runs a nested event loop until that happened. Without a parent, or when the parent is
+// not on screen, the dialog is application-modal (`runModal`). Building the native object and running it are separate
+// functions, so a test checks the configured object without showing anything.
+
+from "std" import Vec, String, Option, Result, split
+from "../error" import OsError, osError
+from "../handle" import RawWindowHandle
+from "index" import MessageDialog, MessageLevel, MessageButtons, MessageChoice, FileDialog, FileFilter
+from "../platform/macos/objc" import cls, sel, send, send1, msgP, msgPP, msgB, msgI, msgU, msgRetI, msgRetU, msgRetB,
+    msgNextEvent, strOf, nsString, objc_autoreleasePoolPush, objc_autoreleasePoolPop
+from "../platform/macos/app" import app
+from "../platform/macos/block" import BlockLiteral, BlockDescriptor, initGlobalBlock, loadLibrary
+
+const STYLE_WARNING = 0
+const STYLE_INFORMATIONAL = 1
+const STYLE_CRITICAL = 2
+
+/// `NSAlertFirstButtonReturn`: the buttons answer 1000, 1001, ... in the order they were added.
+const RESPONSE_FIRST_BUTTON: i64 = 1000
+/// `NSModalResponseOK`: the user chose the open or save button of a panel.
+const RESPONSE_OK: i64 = 1
+
+/// `NSEventMaskAny`.
+const EVENT_MASK_ANY: u64 = 0xFFFFFFFFFFFFFFFF
+/// `NSDefaultRunLoopMode`, the value of `kCFRunLoopDefaultMode`.
+const RUN_LOOP_MODE = "kCFRunLoopDefaultMode"
+/// The Escape key as an NSButton key equivalent.
+const ESCAPE_KEY = "\x1b"
+
+/// The framework that declares `UTType`; AppKit does not load it for a program that never uses it.
+const UTTYPE_FRAMEWORK = "/System/Library/Frameworks/UniformTypeIdentifiers.framework/UniformTypeIdentifiers"
+
+// ---- the answer of a sheet ----------------------------------------------------------------------
+
+/// Set by the completion block of a sheet; `runWindowed` waits for it.
+global gAnswered: bool = false
+global gAnswer: i64 = 0
+global gAnswerBlock: BlockLiteral
+global gAnswerDescriptor: BlockDescriptor
+
+/// The completion block of a sheet (`void (^)(NSModalResponse)`).
+fn answered(block: *void, response: i64) {
+    gAnswer = response
+    gAnswered = true
+}
+
+fn ensureAnswerBlock() {
+    if gAnswerBlock.isa != nil { return }
+    initGlobalBlock(&gAnswerBlock, &gAnswerDescriptor, answered as usize)
+}
+
+/// Runs the nested event loop until the sheet answers. Other windows keep their events: they go to `sendEvent:`.
+fn waitForAnswer() {
+    local ns = app()
+    local mode = nsString(RUN_LOOP_MODE)
+    local until = send(cls("NSDate"), "distantFuture")
+    local next = sel("nextEventMatchingMask:untilDate:inMode:dequeue:")
+    while !gAnswered {
+        local pool = objc_autoreleasePoolPush()
+        local event = msgNextEvent(ns, next, EVENT_MASK_ANY, until, mode, true)
+        if event != nil { msgP(ns, sel("sendEvent:"), event) }
+        objc_autoreleasePoolPop(pool)
+    }
+}
+
+/// The window of an AppKit parent; nil for any other platform handle, and for no parent.
+export fn appKitWindow(parent: RawWindowHandle) -> *void {
+    switch parent {
+        case RawWindowHandle.AppKit(view, window) { return window }
+        case RawWindowHandle.Win32(hwnd, instance) { return nil }
+        case RawWindowHandle.Xlib(window, visual) { return nil }
+        case RawWindowHandle.Wayland(surface) { return nil }
+        case RawWindowHandle.Unavailable { return nil }
+    }
+}
+
+/// Runs `obj` (an NSAlert or a panel) as a sheet of `parent` when it is on screen, else application-modal. Gives the
+/// NSModalResponse.
+fn runWindowed(obj: *void, parent: *void) -> i64 {
+    if parent == nil || msgRetB(parent, sel("isVisible")) == 0 { return msgRetI(obj, sel("runModal")) }
+    ensureAnswerBlock()
+    gAnswered = false
+    msgPP(obj, sel("beginSheetModalForWindow:completionHandler:"), parent, &gAnswerBlock as *void)
+    waitForAnswer()
+    // The sheet gives the focus back to its window; asking for it makes that certain.
+    msgP(parent, sel("makeKeyAndOrderFront:"), nil)
+    return gAnswer
+}
+
+// ---- messages -----------------------------------------------------------------------------------
+
+/// The number of buttons of `buttons`.
+export fn buttonCount(buttons: MessageButtons) -> usize {
+    switch buttons {
+        case MessageButtons.Ok { return 1 }
+        case MessageButtons.OkCancel { return 2 }
+        case MessageButtons.YesNo { return 2 }
+        case MessageButtons.YesNoCancel { return 3 }
+    }
+}
+
+/// The choice the button number `i` (in the order of adding) gives.
+export fn choiceAt(buttons: MessageButtons, i: usize) -> MessageChoice {
+    switch buttons {
+        case MessageButtons.Ok { return MessageChoice.Ok }
+        case MessageButtons.OkCancel { return i == 0 ? MessageChoice.Ok : MessageChoice.Cancel }
+        case MessageButtons.YesNo { return i == 0 ? MessageChoice.Yes : MessageChoice.No }
+        case MessageButtons.YesNoCancel {
+            if i == 0 { return MessageChoice.Yes }
+            if i == 1 { return MessageChoice.No }
+            return MessageChoice.Cancel
+        }
+    }
+}
+
+/// The index of the button that Escape chooses, -1 for none. A dialog with only Yes and No has no cancel button, so
+/// Escape does nothing there.
+export fn escapeIndex(buttons: MessageButtons) -> i64 {
+    switch buttons {
+        case MessageButtons.Ok { return 0 }
+        case MessageButtons.OkCancel { return 1 }
+        case MessageButtons.YesNo { return -1 }
+        case MessageButtons.YesNoCancel { return 2 }
+    }
+}
+
+fn titleOf(choice: MessageChoice) -> str {
+    switch choice {
+        case MessageChoice.Ok { return "OK" }
+        case MessageChoice.Cancel { return "Cancel" }
+        case MessageChoice.Yes { return "Yes" }
+        case MessageChoice.No { return "No" }
+    }
+}
+
+fn styleOf(level: MessageLevel) -> i64 {
+    switch level {
+        case MessageLevel.Info { return STYLE_INFORMATIONAL }
+        case MessageLevel.Warning { return STYLE_WARNING }
+        case MessageLevel.Error { return STYLE_CRITICAL }
+    }
+}
+
+/// The NSAlert of `dialog`: style, texts and buttons, not shown. The title is the bold line; without one, the text is.
+export fn buildMessage(dialog: *MessageDialog) -> *void {
+    local alert = send(send(send(cls("NSAlert"), "alloc"), "init"), "autorelease")
+    if alert == nil { return nil }
+    msgI(alert, sel("setAlertStyle:"), styleOf(dialog.level))
+    if dialog.title.len == 0 {
+        send1(alert, "setMessageText:", nsString(dialog.text))
+    } else {
+        send1(alert, "setMessageText:", nsString(dialog.title))
+        send1(alert, "setInformativeText:", nsString(dialog.text))
+    }
+    local escape = escapeIndex(dialog.buttons)
+    for i in 0..buttonCount(dialog.buttons) {
+        local button = send1(alert, "addButtonWithTitle:", nsString(titleOf(choiceAt(dialog.buttons, i))))
+        if escape == i as i64 { send1(button, "setKeyEquivalent:", nsString(ESCAPE_KEY)) }
+    }
+    return alert
+}
+
+fn runMessage(alert: *void, parent: *void, buttons: MessageButtons) -> MessageChoice {
+    local response = runWindowed(alert, parent)
+    if response < RESPONSE_FIRST_BUTTON {
+        // Closed without a button: that is Cancel, or Ok when Ok is the only button.
+        return buttonCount(buttons) == 1 ? MessageChoice.Ok : MessageChoice.Cancel
+    }
+    return choiceAt(buttons, (response - RESPONSE_FIRST_BUTTON) as usize)
+}
+
+export fn showMessage(dialog: *MessageDialog) -> Result<MessageChoice, OsError> {
+    local pool = objc_autoreleasePoolPush()
+    defer objc_autoreleasePoolPop(pool)
+    local alert = buildMessage(dialog)
+    if alert == nil { return Result.Err(osError("NSAlert is not available")) }
+    return Result.Ok(runMessage(alert, appKitWindow(dialog.parent), dialog.buttons))
+}
+
+// ---- files --------------------------------------------------------------------------------------
+
+/// The `UTType`s of the extensions of `filters`, as an NSMutableArray; nil when no extension gives a type. An unknown
+/// extension gets a dynamic type, which still limits the panel to files with that extension.
+export fn allowedTypes(filters: []FileFilter) -> *void {
+    if filters.len == 0 { return nil }
+    loadLibrary(UTTYPE_FRAMEWORK)
+    local list = msgU(cls("NSMutableArray"), sel("arrayWithCapacity:"), filters.len as u64)
+    local count: usize = 0
+    for f in filters {
+        for w in split(f.extensions, ",") {
+            local utType = send1(cls("UTType"), "typeWithFilenameExtension:", nsString(w.asStr()))
+            if utType != nil {
+                send1(list, "addObject:", utType)
+                count += 1
+            }
+        }
+    }
+    return count == 0 ? nil : list
+}
+
+/// Sets what the panel shows at the start: its title, folder and file types.
+fn configurePanel(panel: *void, dialog: *FileDialog) {
+    if dialog.title.len != 0 { send1(panel, "setTitle:", nsString(dialog.title)) }
+    if dialog.folder.len != 0 {
+        send1(panel, "setDirectoryURL:", send1(cls("NSURL"), "fileURLWithPath:", nsString(dialog.folder)))
+    }
+    local types = allowedTypes(dialog.filters)
+    if types != nil { send1(panel, "setAllowedContentTypes:", types) }
+}
+
+/// The NSOpenPanel of `dialog`, configured and not shown. `folders` chooses folders, otherwise files.
+export fn buildOpenPanel(dialog: *FileDialog, folders: bool, multiple: bool) -> *void {
+    local panel = send(cls("NSOpenPanel"), "openPanel")
+    msgB(panel, sel("setCanChooseFiles:"), !folders)
+    msgB(panel, sel("setCanChooseDirectories:"), folders)
+    msgB(panel, sel("setAllowsMultipleSelection:"), multiple)
+    configurePanel(panel, dialog)
+    return panel
+}
+
+/// The NSSavePanel of `dialog`, configured and not shown, with the file name it proposes.
+export fn buildSavePanel(dialog: *FileDialog) -> *void {
+    local panel = send(cls("NSSavePanel"), "savePanel")
+    configurePanel(panel, dialog)
+    if dialog.fileName.len != 0 { send1(panel, "setNameFieldStringValue:", nsString(dialog.fileName)) }
+    return panel
+}
+
+/// The path of an NSURL, copied.
+fn pathOf(url: *void) -> String {
+    return String(strOf(send(url, "path")))
+}
+
+export fn openFiles(dialog: *FileDialog, multiple: bool) -> Result<Vec<String>, OsError> {
+    local pool = objc_autoreleasePoolPush()
+    defer objc_autoreleasePoolPop(pool)
+    local paths = Vec<String>()
+    local panel = buildOpenPanel(dialog, false, multiple)
+    if runWindowed(panel, appKitWindow(dialog.parent)) != RESPONSE_OK { return Result.Ok(paths) }
+    if multiple {
+        local urls = send(panel, "URLs")
+        for i in 0..msgRetU(urls, sel("count")) {
+            paths.push(pathOf(msgU(urls, sel("objectAtIndex:"), i)))
+        }
+    } else {
+        local url = send(panel, "URL")
+        if url != nil { paths.push(pathOf(url)) }
+    }
+    return Result.Ok(paths)
+}
+
+export fn openFolder(dialog: *FileDialog) -> Result<Option<String>, OsError> {
+    local pool = objc_autoreleasePoolPush()
+    defer objc_autoreleasePoolPop(pool)
+    local panel = buildOpenPanel(dialog, true, false)
+    if runWindowed(panel, appKitWindow(dialog.parent)) != RESPONSE_OK { return Result.Ok(Option.None) }
+    local url = send(panel, "URL")
+    if url == nil { return Result.Ok(Option.None) }
+    return Result.Ok(Option.Some(pathOf(url)))
+}
+
+export fn saveFile(dialog: *FileDialog) -> Result<Option<String>, OsError> {
+    local pool = objc_autoreleasePoolPush()
+    defer objc_autoreleasePoolPop(pool)
+    local panel = buildSavePanel(dialog)
+    if runWindowed(panel, appKitWindow(dialog.parent)) != RESPONSE_OK { return Result.Ok(Option.None) }
+    local url = send(panel, "URL")
+    if url == nil { return Result.Ok(Option.None) }
+    return Result.Ok(Option.Some(pathOf(url)))
+}

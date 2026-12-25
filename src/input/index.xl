@@ -1,0 +1,154 @@
+// Keyboard, mouse and touch input of one window, the same on every platform. A backend (macos.xl, windows.xl, linux.xl)
+// reads its native event and calls one method of `InputState`; the rules about the order of events, the modifiers, the held
+// keys and the cursor live only here.
+//
+// Rules this module keeps:
+// - `ModifiersChanged` comes before the `KeyboardInput` of the modifier key.
+// - A press of a key that is already down is a repeat.
+// - `CursorEntered` and `CursorLeft` alternate.
+// - When the focus is lost, the modifiers are reset before `Focused(false)`: their releases go to another window.
+// - After `close` nothing is sent, so a backend may go on with its native event when a callback closed the window.
+
+from "std" import Option
+from "../core" import windowEvent
+from "../dpi" import PhysicalPositionF64
+from "../event" import WindowEvent, DeviceId, KeyEvent, ElementState, MouseButton, MouseScrollDelta, TouchPhase, Ime
+from "keyboard" import PhysicalKey, Key, KeyCode, KeyLocation, Modifiers, modifiersState, namedKeyOf, keyLocationOf,
+    modifierBitOf, modifierSideOf, sidesOfModifier
+
+/// The one device of the backends that cannot tell devices apart.
+const DEVICE: DeviceId = DeviceId { id: 0 }
+
+/// The number of distinct physical keys `InputState` tracks: the `KeyCode` members.
+const KEY_SLOTS = 194
+
+export fn elementState(pressed: bool) -> ElementState { return pressed ? ElementState.Pressed : ElementState.Released }
+
+/// The logical key of a physical key: its name when the layout does not change its meaning, else `other`.
+export fn logicalKeyOf(physical: PhysicalKey, other: Key) -> Key {
+    switch physical {
+        case PhysicalKey.Code(code) {
+            switch namedKeyOf(code) {
+                case Option.Some(name) { return Key.Named(name) }
+                case Option.None { return other }
+            }
+        }
+        case PhysicalKey.Unidentified { return other }
+    }
+}
+
+/// The input of one window.
+export class InputState {
+    /// The id the core knows the window by.
+    window: u64
+    /// False before `open` and after `close`: nothing is sent.
+    active: bool
+    focused: bool
+    cursorInside: bool
+    /// The `MOD_*` bits last sent.
+    mods: u32
+    /// The `MODKEY_*` side bits last sent.
+    sides: u32
+    held: [bool; KEY_SLOTS]
+
+    fn init(self, window: u64) { self.window = window }
+
+    /// Starts sending: the native window is complete, and what its creation caused is not an event.
+    fn open(self) { self.active = true }
+
+    /// Stops sending: the window is being destroyed.
+    fn close(self) { self.active = false }
+
+    /// Sends any event of the window.
+    fn emit(self, ev: WindowEvent) {
+        if self.active { windowEvent(self.window, ev) }
+    }
+
+    // ---- keyboard ----
+
+    /// Sends `ModifiersChanged` when the `MOD_*` or `MODKEY_*` bits differ from the last ones.
+    fn setModifiers(self, mods: u32, sides: u32) {
+        if mods == self.mods && sides == self.sides { return }
+        self.mods = mods
+        self.sides = sides
+        self.emit(WindowEvent.ModifiersChanged(Modifiers { state: modifiersState(mods), pressed: sides }))
+    }
+
+    /// Follows a modifier key on a platform that reports the modifiers as they were before the key (X11): `mods` are the
+    /// reported bits. Call it before `key`; it does nothing special for other keys.
+    fn trackModifierKey(self, physical: PhysicalKey, pressed: bool, mods: u32) {
+        local sides = self.sides
+        switch physical {
+            case PhysicalKey.Code(code) {
+                local bit = modifierBitOf(code)
+                if bit != 0 {
+                    local side = modifierSideOf(code)
+                    sides = pressed ? sides | side : sides & ~side
+                    mods = (sides & sidesOfModifier(bit)) != 0 ? mods | bit : mods & ~bit
+                }
+            }
+            case PhysicalKey.Unidentified { }
+        }
+        self.setModifiers(mods, sides)
+    }
+
+    /// A key went down or up. `text` is what it types, "" for none and for every release; it comes from `intern` or is a
+    /// literal, as the text in `logical` does.
+    fn key(self, physical: PhysicalKey, logical: Key, text: str, pressed: bool) {
+        local location = KeyLocation.Standard
+        local again = false
+        switch physical {
+            case PhysicalKey.Code(code) {
+                location = keyLocationOf(code)
+                local slot = code as usize
+                again = pressed && self.held[slot]
+                self.held[slot] = pressed
+            }
+            case PhysicalKey.Unidentified { }
+        }
+        local ev = KeyEvent {
+            physicalKey: physical, logicalKey: logical, text: text, location: location, state: elementState(pressed), repeat: again
+        }
+        self.emit(WindowEvent.KeyboardInput(DEVICE, ev, false))
+    }
+
+    /// Sends `Focused` when the focus changed.
+    fn setFocused(self, focused: bool) {
+        if focused == self.focused { return }
+        self.focused = focused
+        if !focused {
+            self.held = [false; KEY_SLOTS]
+            self.setModifiers(0, 0)
+        }
+        self.emit(WindowEvent.Focused(focused))
+    }
+
+    fn ime(self, ev: Ime) { self.emit(WindowEvent.Ime(ev)) }
+
+    // ---- mouse ----
+
+    fn button(self, button: MouseButton, pressed: bool) {
+        self.emit(WindowEvent.MouseInput(DEVICE, elementState(pressed), button))
+    }
+
+    /// The cursor is at (`x`, `y`), physical pixels from the top-left of the client area.
+    fn cursorMoved(self, x: f64, y: f64) {
+        self.emit(WindowEvent.CursorMoved(DEVICE, PhysicalPositionF64 { x: x, y: y }))
+    }
+
+    /// Sends `CursorEntered` or `CursorLeft` when the cursor crossed the border of the client area.
+    fn setCursorInside(self, inside: bool) {
+        if inside == self.cursorInside { return }
+        self.cursorInside = inside
+        self.emit(inside ? WindowEvent.CursorEntered(DEVICE) : WindowEvent.CursorLeft(DEVICE))
+    }
+
+    /// A scroll. Positive y: the wheel turned away from the user. Positive x: the content moves right.
+    fn wheel(self, delta: MouseScrollDelta, phase: TouchPhase) { self.emit(WindowEvent.MouseWheel(DEVICE, delta, phase)) }
+
+    /// A touchpad pinch; a positive `delta` grows.
+    fn pinch(self, delta: f64, phase: TouchPhase) { self.emit(WindowEvent.PinchGesture(DEVICE, delta, phase)) }
+
+    /// A touchpad rotation in degrees, counterclockwise positive.
+    fn rotation(self, degrees: f32, phase: TouchPhase) { self.emit(WindowEvent.RotationGesture(DEVICE, degrees, phase)) }
+}

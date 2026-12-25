@@ -1,0 +1,364 @@
+// The window procedure of the Windows backend and the window class all its windows share. It turns the messages into
+// events or passes them to the file that knows them: input/windows*.xl, windows_nonclient.xl, cursor and menu. What is
+// not handled goes to DefWindowProcW.
+//
+// Every event goes through `InputState`, which sends nothing once the record is closed. A handler that sent an event
+// asks `stillOpen` before it uses the window again, because the application may have closed it in the callback. The
+// record itself lives until the next pump.
+//
+// Moving, resizing and menus run a loop of Windows inside DefWindowProcW, where `pump` does not return. Messages still
+// arrive here and are delivered; a timer sends the redraws the application asks for meanwhile.
+
+import "../core" as core
+from "../dpi" import PhysicalSize, PhysicalPosition
+from "../event" import WindowEvent, AppEvent, MouseButton
+from "index" import BUTTON_CLOSE
+import "../menu/windows" as menu
+from "windows_nonclient" import wholeClientArea, framelessHit, applyLimits, snapSizing, keepLevel, moveOwned,
+    dpiChanged
+from "../platform/windows/state" import WinState, stateOf, stillOpen, zeroRect, loopWindow
+from "../platform/windows/frame" import isFrameless, isFullscreen, hasMenuBar, coverMonitor, resolveTheme
+from "../platform/windows/display" import applyDarkMode
+from "../platform/windows/text" import utf8ToUtf16, wideIs
+import "../input/windows" as input
+from "../input/windows_keys" import handleKey, handleChar
+from "../input/windows_ime" import imeContextFlags, handleImeStart, handleImeComposition, handleImeEnd
+import "../cursor/windows" as cursor
+import * from "../platform/windows/win32"
+
+@library("user32") declare fn SetTimer(hwnd: *void, id: usize, ms: u32, proc: *void) -> usize
+@library("user32") declare fn KillTimer(hwnd: *void, id: usize) -> i32
+
+/// The timer of the loops Windows runs itself, and its period: the shortest that SetTimer takes.
+const REDRAW_TIMER: usize = 1
+const REDRAW_PERIOD_MS: u32 = 10
+/// The left mouse button, whichever side it is on for the user (winuser.h).
+const VK_LBUTTON: i32 = 0x01
+/// WM_MENUCHAR: close the menu, without the beep of an unknown letter. In the high word of the result.
+const MNC_CLOSE: isize = 1
+
+/// The window class name, UTF-16 with a NUL.
+global gClassName: [u16; 32]
+global gHinstance: *void
+global gClassReady: bool
+/// The activation of the application as last sent, so that Activated and Deactivated alternate.
+global gAppActive: bool
+
+// ---- the class --------------------------------------------------------------------------------
+
+/// Registers the window class of the backend, once. False when Windows refuses.
+export fn ensureClass() -> bool {
+    if gClassReady { return true }
+    gHinstance = GetModuleHandleW(nil)
+    local name = "xl-window"
+    utf8ToUtf16(name.ptr, name.len, &gClassName[0], 32)
+    local wc = WndClassExW {
+        cbSize: 80,
+        style: CS_HREDRAW | CS_VREDRAW | CS_OWNDC,
+        lpfnWndProc: wndProc as usize,
+        cbClsExtra: 0,
+        cbWndExtra: 0,
+        hInstance: gHinstance,
+        hIcon: nil,
+        hCursor: LoadCursorW(nil, IDC_ARROW as usize),
+        hbrBackground: nil,
+        lpszMenuName: nil,
+        lpszClassName: &gClassName[0],
+        hIconSm: nil
+    }
+    gClassReady = RegisterClassExW(&wc) != 0
+    return gClassReady
+}
+
+/// Unregisters the window class. Called when no window is left.
+export fn releaseClass() {
+    if !gClassReady { return }
+    UnregisterClassW(&gClassName[0], gHinstance)
+    gClassReady = false
+    gAppActive = false
+}
+
+/// The class name of the windows, UTF-16 with a NUL.
+export fn classNameWide() -> *u16 { return &gClassName[0] }
+
+/// The module handle the windows and the class belong to.
+export fn instance() -> *void { return gHinstance }
+
+// ---- handlers ---------------------------------------------------------------------------------
+
+/// WM_ACTIVATEAPP goes to every window of the program: `Activated` or `Deactivated` is sent once.
+fn activateApp(active: bool) {
+    if active == gAppActive { return }
+    gAppActive = active
+    core.appEvent(active ? AppEvent.Activated : AppEvent.Deactivated)
+}
+
+/// WM_NCDESTROY of a window that `Window.close` did not destroy: its owner was closed, and Windows destroys the windows
+/// it owns. The record stays for the `Window` object. A window whose creation failed was never open and tells nothing.
+fn destroyedByWindows(st: *WinState) {
+    local wasOpen = st.input.active
+    st.hwnd = nil
+    st.input.close()
+    if wasOpen { core.windowClosed(st.input.window) }
+}
+
+/// WM_SETTINGCHANGE "ImmersiveColorSet": the user may have chosen the other theme.
+fn themeChanged(st: *WinState) {
+    if st.preferredTheme.isSome() { return }
+    local now = resolveTheme(st)
+    if now == st.theme { return }
+    st.theme = now
+    applyDarkMode(st.hwnd, now)
+    st.input.emit(WindowEvent.ThemeChanged(now))
+}
+
+/// WM_SIZE. A minimized window has no size to draw: it is `Occluded` until it is restored. The redraw comes at once,
+/// because a live resize does not return to the loop.
+fn sizeChanged(st: *WinState, wp: usize, lp: isize) {
+    local minimized = wp as u32 == SIZE_MINIMIZED
+    if minimized != st.occluded {
+        st.occluded = minimized
+        st.input.emit(WindowEvent.Occluded(minimized))
+        if !stillOpen(st) { return }
+    }
+    if minimized { return }
+    local size = PhysicalSize { width: (lp & 0xFFFF) as u32, height: ((lp >> 16) & 0xFFFF) as u32 }
+    st.input.emit(WindowEvent.Resized(size))
+    if !stillOpen(st) { return }
+    if !st.moving { cursor.applyGrab(st) }
+    core.requestRedraw(st.input.window)
+    core.redrawNow(st.input.window)
+}
+
+/// WM_MOVE: the outer position. A minimized window lies outside every monitor.
+fn positionChanged(st: *WinState) {
+    if IsIconic(st.hwnd) != 0 { return }
+    local r = zeroRect()
+    GetWindowRect(st.hwnd, &r)
+    moveOwned(st, WinPoint { x: r.left, y: r.top })
+    if !stillOpen(st) { return }
+    st.input.emit(WindowEvent.Moved(PhysicalPosition { x: r.left, y: r.top }))
+    if stillOpen(st) && !st.moving { cursor.applyGrab(st) }
+}
+
+/// WM_ENTERSIZEMOVE and WM_EXITSIZEMOVE. A clipped cursor would hold the window, so the clip waits for the end.
+fn movingChanged(st: *WinState, moving: bool) {
+    st.moving = moving
+    redrawTimer(st.hwnd, moving)
+    if moving { cursor.releaseGrab(st) } else { cursor.applyGrab(st) }
+}
+
+/// Starts or stops the redraws from a loop of Windows.
+fn redrawTimer(hwnd: *void, on: bool) {
+    if on {
+        SetTimer(hwnd, REDRAW_TIMER, REDRAW_PERIOD_MS, nil)
+    } else {
+        KillTimer(hwnd, REDRAW_TIMER)
+    }
+}
+
+/// WM_ERASEBKGND: the background colour stands until the renderer draws.
+fn eraseBackground(st: *WinState, hdc: *void) {
+    if st.backgroundBrush == nil { return }
+    local r = zeroRect()
+    GetClientRect(st.hwnd, &r)
+    FillRect(hdc, &r, st.backgroundBrush)
+}
+
+/// The commands of the system menu, the title bar and Alt that the window refuses.
+fn refusesCommand(st: *WinState, wp: usize, lp: isize) -> bool {
+    switch (wp & SC_MASK) as u32 {
+        case SC_CLOSE { return (st.buttons & BUTTON_CLOSE) == 0 }
+        case SC_MOVE { return !st.movable }
+        // Alt alone would open an empty menu and hold the loop; Alt+Space opens the system menu.
+        case SC_KEYMENU { return lp != b' ' as isize && !hasMenuBar(st.hwnd) }
+        default { return false }
+    }
+}
+
+/// WM_NCLBUTTONDOWN that `dragWindow` posted: DefWindowProcW returns when the user has dropped the window. Its loop
+/// took the release of the button, which the application waits for.
+fn dragFromClient(st: *WinState, wp: usize, lp: isize) {
+    DefWindowProcW(st.hwnd, WM_NCLBUTTONDOWN, wp, lp)
+    st.dragging = false
+    if ((GetKeyState(VK_LBUTTON) as u16) & 0x8000) == 0 { st.input.button(MouseButton.Left, false) }
+}
+
+// ---- the procedure ----------------------------------------------------------------------------
+
+/// The window procedure. Windows calls it with the Win64 C convention, which only an `export(c)` function has.
+export(c) fn wndProc(hwnd: *void, msg: u32, wp: usize, lp: isize) -> isize {
+    if msg == WM_NCCREATE {
+        // CREATESTRUCTW begins with lpCreateParams: the record that `create` passed.
+        local created = (lp as usize as **WinState)[0]
+        created.hwnd = hwnd
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, created as usize as isize)
+        return DefWindowProcW(hwnd, msg, wp, lp)
+    }
+    local st = stateOf(hwnd)
+    if st == nil { return DefWindowProcW(hwnd, msg, wp, lp) }
+    // These count for a window that is going away too.
+    switch msg {
+        case WM_ACTIVATEAPP { activateApp(wp != 0) }
+        case WM_DESTROY { menu.windowDestroyed(hwnd) }
+        case WM_NCDESTROY {
+            if !st.closing { destroyedByWindows(st) }
+        }
+        default { }
+    }
+    if !stillOpen(st) { return DefWindowProcW(hwnd, msg, wp, lp) }
+    return handle(st, hwnd, msg, wp, lp)
+}
+
+/// Handles a message of an open window.
+fn handle(st: *WinState, hwnd: *void, msg: u32, wp: usize, lp: isize) -> isize {
+    switch msg {
+        case WM_CLOSE {
+            st.input.emit(WindowEvent.CloseRequested)
+            return 0
+        }
+        case WM_SIZE {
+            sizeChanged(st, wp, lp)
+            return 0
+        }
+        case WM_MOVE {
+            positionChanged(st)
+            return 0
+        }
+        case WM_PAINT {
+            ValidateRect(hwnd, nil)
+            core.requestRedraw(st.input.window)
+            return 0
+        }
+        case WM_ERASEBKGND {
+            eraseBackground(st, wp as *void)
+            return 1
+        }
+        case WM_SETFOCUS, WM_KILLFOCUS {
+            input.handleFocus(st, msg == WM_SETFOCUS)
+            return 0
+        }
+        case WM_SETTINGCHANGE {
+            if lp != 0 && wideIs(lp as usize as *u16, "ImmersiveColorSet") { themeChanged(st) }
+        }
+        case WM_DISPLAYCHANGE {
+            if isFullscreen(st) { coverMonitor(st) }
+            // Every window gets the message; the loop window reports the change once.
+            PostMessageW(loopWindow(), WM_APP_DISPLAY, 0, 0)
+            return 0
+        }
+
+        // The loops of Windows.
+        case WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE {
+            movingChanged(st, msg == WM_ENTERSIZEMOVE)
+            return 0
+        }
+        case WM_ENTERMENULOOP, WM_EXITMENULOOP { redrawTimer(hwnd, msg == WM_ENTERMENULOOP) }
+        case WM_TIMER {
+            if wp == REDRAW_TIMER {
+                core.deliverRedraws()
+                return 0
+            }
+        }
+        case WM_COMMAND {
+            if menu.menuCommand(hwnd, wp, lp) { return 0 }
+        }
+        case WM_MENUCHAR { return MNC_CLOSE << 16 }
+        case WM_SYSCOMMAND {
+            if refusesCommand(st, wp, lp) { return 0 }
+        }
+
+        // The frame.
+        case WM_NCCALCSIZE {
+            if wholeClientArea(st, lp) { return 0 }
+        }
+        case WM_NCHITTEST {
+            if isFrameless(st) { return framelessHit(st, lp) }
+        }
+        case WM_NCACTIVATE {
+            // -1 keeps Windows from drawing the title bar that a window without a frame does not have.
+            if isFrameless(st) { return DefWindowProcW(hwnd, msg, wp, -1) }
+        }
+        case WM_NCLBUTTONDOWN {
+            if st.dragging {
+                dragFromClient(st, wp, lp)
+                return 0
+            }
+        }
+        case WM_GETMINMAXINFO {
+            applyLimits(st, lp)
+            return 0
+        }
+        case WM_SIZING {
+            if snapSizing(st, wp as u32, lp as usize as *WinRect) { return 1 }
+        }
+        case WM_WINDOWPOSCHANGING { keepLevel(st, lp) }
+        case WM_DPICHANGED {
+            dpiChanged(st, wp, lp)
+            return 0
+        }
+
+        // The keyboard. DefWindowProcW makes Alt+F4 and the menu keys of the system keys.
+        case WM_KEYDOWN, WM_KEYUP {
+            handleKey(st, msg, wp, lp)
+            return 0
+        }
+        case WM_SYSKEYDOWN, WM_SYSKEYUP { handleKey(st, msg, wp, lp) }
+        case WM_CHAR {
+            handleChar(st, wp)
+            return 0
+        }
+        case WM_IME_SETCONTEXT { return DefWindowProcW(hwnd, msg, wp, imeContextFlags(lp)) }
+        case WM_IME_STARTCOMPOSITION {
+            handleImeStart(st)
+            return 0
+        }
+        case WM_IME_COMPOSITION {
+            handleImeComposition(st, lp)
+            return 0
+        }
+        case WM_IME_ENDCOMPOSITION { handleImeEnd(st) }
+
+        // The mouse, touch and files.
+        case WM_MOUSEMOVE {
+            input.handleMouseMove(st, lp)
+            return 0
+        }
+        case WM_MOUSELEAVE {
+            input.handleMouseLeave(st)
+            return 0
+        }
+        case WM_LBUTTONDOWN, WM_LBUTTONUP, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP {
+            input.handleButton(st, msg, wp)
+            return 0
+        }
+        case WM_XBUTTONDOWN, WM_XBUTTONUP {
+            input.handleButton(st, msg, wp)
+            return 1
+        }
+        case WM_CAPTURECHANGED {
+            if lp as usize as *void != hwnd { input.handleCaptureLost(st) }
+        }
+        case WM_MOUSEWHEEL, WM_MOUSEHWHEEL {
+            input.handleWheel(st, msg, wp)
+            return 0
+        }
+        case WM_SETCURSOR {
+            if (lp & 0xFFFF) == HTCLIENT {
+                cursor.setCursorNow(st)
+                return 1
+            }
+        }
+        case WM_INPUT { input.handleRawInput(lp) }
+        case WM_DROPFILES {
+            input.handleDrop(st, wp)
+            return 0
+        }
+        case WM_TOUCH {
+            input.handleTouch(st, wp, lp)
+            return 0
+        }
+        default { }
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp)
+}

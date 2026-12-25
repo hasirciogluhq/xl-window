@@ -1,0 +1,22 @@
+// The mouse cursor over a window. Applications use the methods of `Window`; the backends here act on its native record.
+
+/// The shape of the cursor, after the CSS `cursor` values.
+export enum CursorIcon: i32 {
+    Default, ContextMenu, Help, Pointer, Progress, Wait, Cell, Crosshair, Text, VerticalText,
+    Alias, Copy, Move, NoDrop, NotAllowed, Grab, Grabbing, EResize, NResize, NeResize,
+    NwResize, SResize, SeResize, SwResize, WResize, EwResize, NsResize, NeswResize,
+    NwseResize, ColResize, RowResize, AllScroll, ZoomIn, ZoomOut
+}
+
+/// The number of `CursorIcon` members.
+export const CURSOR_ICON_COUNT = 34
+
+/// How the cursor is held inside the window.
+export enum CursorGrabMode: i32 {
+    /// The cursor moves freely.
+    None
+    /// The cursor cannot leave the window.
+    Confined
+    /// The cursor does not move; read `DeviceEvent.MouseMotion` for the motion.
+    Locked
+}

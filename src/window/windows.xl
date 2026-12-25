@@ -1,0 +1,523 @@
+// Windows window backend: the functions `window/index.xl` calls, one per method of `Window`. The window procedure is in
+// windows_proc.xl, the frame, styles and fullscreen in platform/windows/frame.xl, the show state in windows_show.xl and
+// the input in input/windows*.xl.
+//
+// What Windows does not have, so callers know:
+// - The Overlay title bar, the position of the buttons, document edited, represented file, tabbing and all workspaces
+//   return false.
+// - setTransparent and setBackgroundMaterial show only where the renderer leaves the client area transparent; the
+//   material needs Windows 11 22H2 and is refused before it.
+// - setBackgroundColor ignores the alpha of the colour.
+// - A window with a parent is also minimized and destroyed with it.
+// - Locked clips the cursor to one pixel; the motion comes as DeviceEvent.MouseMotion.
+// - HoveredFile and HoveredFileCancelled are not sent (they need an OLE drop target); DroppedFile is.
+
+from "std" import Option, Result, Vec
+import "../core" as core
+from "../dpi" import Size, Position, PhysicalSize, PhysicalPosition, LogicalPosition, logical, positionToPhysical
+from "../error" import OsError
+from "../event" import Theme
+from "../handle" import RawWindowHandle
+from "../image" import Image, Color
+from "../monitor" import MonitorInfo
+from "index" import WindowAttributes, Fullscreen, WindowLevel, UserAttentionType, TitlebarStyle, BackgroundMaterial,
+    TabbingMode
+from "../platform/windows/state" import WinState, newRecord, liveOf, retireRecord, scaleOf, clientSize, zeroRect,
+    loopWindow
+from "../platform/windows/frame" import computeStyle, applyStyle, applyEnabledButtons, setClientSize, clampToLimits,
+    applyLevel, enterFullscreen, leaveFullscreen, applyLayered, applyTransparent, applyFrameMargins, applyMaterial,
+    resolveTheme, extentOf, isFrameless, isFullscreen
+from "../platform/windows/display" import monitorInfoOf, applyDarkMode
+from "../platform/windows/icon" import iconOf
+from "../platform/windows/wide" import toWide, fromWide
+import * from "../platform/windows/win32"
+import "windows_proc" as proc
+import "windows_show" as show
+import "../input/windows_ime" as ime
+import "../cursor/windows" as cursor
+
+@library("user32") declare fn RedrawWindow(hwnd: *void, rect: *WinRect, region: *void, flags: u32) -> i32
+
+/// RedrawWindow: erase the client area now, and paint it again (winuser.h).
+const RDW_INVALIDATE: u32 = 0x0001
+const RDW_ERASE: u32 = 0x0004
+const RDW_ERASENOW: u32 = 0x0200
+const VK_LBUTTON: i32 = 0x01
+
+// ---- life -------------------------------------------------------------------------------------
+
+/// Creates the native window for `attrs` and returns its record. Its input is opened last, so the size and the position
+/// it is created with are not events. The focus it got meanwhile is one.
+export fn create(attrs: *WindowAttributes, id: u64) -> Result<*void, OsError> {
+    if loopWindow() == nil { return Result.Err(OsError { code: 0, message: "the event loop is not running" }) }
+    local st = newRecord(id, proc.instance())
+    st.decorations = attrs.decorations
+    st.titlebarHidden = attrs.titlebar == TitlebarStyle.Hidden
+    st.resizable = attrs.resizable
+    st.buttons = attrs.enabledButtons
+    st.level = attrs.windowLevel
+    st.cursorIcon = attrs.cursor
+    st.minInner = attrs.minInnerSize
+    st.maxInner = attrs.maxInnerSize
+    st.preferredTheme = attrs.preferredTheme
+    st.transparent = attrs.transparent
+    st.pendingMaximized = attrs.maximized
+    st.theme = resolveTheme(st)
+    local title = toWide(attrs.title)
+    // The size is set below, when the DPI of the monitor is known.
+    local hwnd = CreateWindowExW(0, proc.classNameWide(), title.get(0), computeStyle(st), CW_USEDEFAULT, CW_USEDEFAULT,
+        800, 600, nil, nil, proc.instance(), st as *void)
+    if hwnd == nil {
+        local code = GetLastError() as i64
+        delete st.input
+        delete st
+        return Result.Err(OsError { code: code, message: "CreateWindowExW failed" })
+    }
+    ime.detachIme(st)
+    DragAcceptFiles(hwnd, 1)
+    RegisterTouchWindow(hwnd, 0)
+    applyDarkMode(hwnd, st.theme)
+    applyEnabledButtons(st)
+    applyFrameMargins(st)
+    if st.transparent { applyTransparent(st) }
+
+    // The position first: it may move the window to a monitor with another DPI.
+    switch attrs.position {
+        case Option.Some(at) { moveTo(st, at) }
+        case Option.None { }
+    }
+    setClientSize(st, extentOf(Option.Some(attrs.innerSize.unwrapOr(logical(800.0, 600.0))), scaleOf(hwnd)), true)
+    clampToLimits(st)
+    if st.level != WindowLevel.Normal { applyLevel(st) }
+    if attrs.fullscreen != Fullscreen.Windowed { enterFullscreen(st, attrs.fullscreen) }
+    if attrs.visible { show.showWindow(st, attrs.active) }
+    st.input.open()
+    if GetForegroundWindow() == hwnd { st.input.setFocused(true) }
+    return Result.Ok(st as *void)
+}
+
+/// Destroys the native window. Its record is kept until the next pump (see platform/windows/state.xl); the window sends
+/// no event from now on, the caller sends `Destroyed`.
+export fn destroy(native: *void) {
+    local st = native as *WinState
+    if st.closing { return }
+    local hwnd = st.hwnd
+    if hwnd != nil {
+        if GetForegroundWindow() == hwnd { cursor.releaseGrab(st) }
+        cursor.forgetCursor(st)
+    }
+    retireRecord(st)
+    if hwnd != nil { DestroyWindow(hwnd) }
+}
+
+// ---- drawing and identity ---------------------------------------------------------------------
+
+export fn scaleFactor(native: *void) -> f64 {
+    local st = liveOf(native)
+    return st == nil ? 1.0 : scaleOf(st.hwnd)
+}
+
+export fn rawHandle(native: *void) -> RawWindowHandle {
+    local st = liveOf(native)
+    return st == nil ? RawWindowHandle.Unavailable : RawWindowHandle.Win32(st.hwnd, st.hinstance)
+}
+
+/// The title, read from the window; valid until the end of the loop iteration.
+export fn title(native: *void) -> str {
+    local st = liveOf(native)
+    if st == nil { return "" }
+    local cap = GetWindowTextLengthW(st.hwnd) + 1
+    local units = Vec<u16>()
+    units.reserve(cap as usize)
+    for i in 0..cap { units.push(0) }
+    local len = GetWindowTextW(st.hwnd, units.get(0), cap)
+    return core.intern(fromWide(units.get(0), len as usize).asStr())
+}
+
+export fn setTitle(native: *void, text: str) {
+    local st = liveOf(native)
+    if st == nil { return }
+    local wide = toWide(text)
+    SetWindowTextW(st.hwnd, wide.get(0))
+}
+
+// ---- frame ------------------------------------------------------------------------------------
+
+export fn setDecorations(native: *void, decorations: bool) {
+    local st = liveOf(native)
+    if st == nil { return }
+    st.decorations = decorations
+    applyStyle(st)
+}
+
+export fn isDecorated(native: *void) -> bool {
+    local st = liveOf(native)
+    return st != nil && st.decorations
+}
+
+/// Hidden gives the title bar to the client area; the buttons cannot stay over it, so Overlay is refused.
+export fn setTitlebarStyle(native: *void, style: TitlebarStyle) -> bool {
+    local st = liveOf(native)
+    if st == nil || style == TitlebarStyle.Overlay { return false }
+    st.titlebarHidden = style == TitlebarStyle.Hidden
+    applyStyle(st)
+    return true
+}
+
+export fn setButtonsPosition(native: *void, position: LogicalPosition) -> bool { return false }
+
+export fn setEnabledButtons(native: *void, buttons: u32) -> bool {
+    local st = liveOf(native)
+    if st == nil { return false }
+    st.buttons = buttons
+    applyStyle(st)
+    return true
+}
+
+export fn enabledButtons(native: *void) -> u32 {
+    local st = liveOf(native)
+    return st == nil ? 0 : st.buttons
+}
+
+/// The icon of the title bar and the task bar. Nil gives the default icon of Windows back.
+export fn setIcon(native: *void, icon: *Image) -> bool {
+    local st = liveOf(native)
+    if st == nil { return false }
+    local big: *void = nil
+    local small: *void = nil
+    if icon != nil {
+        big = iconOf(icon, false, 0, 0)
+        small = iconOf(icon, false, 0, 0)
+        if big == nil || small == nil {
+            if big != nil { DestroyIcon(big) }
+            if small != nil { DestroyIcon(small) }
+            return false
+        }
+    }
+    local oldBig = st.bigIcon
+    local oldSmall = st.smallIcon
+    st.bigIcon = big
+    st.smallIcon = small
+    SendMessageW(st.hwnd, WM_SETICON, ICON_BIG as usize, big as usize as isize)
+    SendMessageW(st.hwnd, WM_SETICON, ICON_SMALL as usize, small as usize as isize)
+    if oldBig != nil { DestroyIcon(oldBig) }
+    if oldSmall != nil { DestroyIcon(oldSmall) }
+    return true
+}
+
+export fn setDocumentEdited(native: *void, edited: bool) -> bool { return false }
+
+export fn setRepresentedFile(native: *void, path: str) -> bool { return false }
+
+export fn setTabbingMode(native: *void, mode: TabbingMode) -> bool { return false }
+
+// ---- look -------------------------------------------------------------------------------------
+
+/// `None` follows the system. ThemeChanged is about the system theme, so this sends none.
+export fn setTheme(native: *void, theme: Option<Theme>) {
+    local st = liveOf(native)
+    if st == nil { return }
+    st.preferredTheme = theme
+    st.theme = resolveTheme(st)
+    applyDarkMode(st.hwnd, st.theme)
+}
+
+export fn theme(native: *void) -> Theme {
+    local st = liveOf(native)
+    return st == nil ? Theme.Light : st.theme
+}
+
+export fn setTransparent(native: *void, transparent: bool) -> bool {
+    local st = liveOf(native)
+    if st == nil { return false }
+    st.transparent = transparent
+    return applyTransparent(st)
+}
+
+/// The opacity of the window with its frame, held to 0.0 to 1.0.
+export fn setOpacity(native: *void, opacity: f64) -> bool {
+    local st = liveOf(native)
+    if st == nil { return false }
+    st.opacity = opacity < 0.0 ? 0.0 : opacity > 1.0 ? 1.0 : opacity
+    return applyLayered(st)
+}
+
+export fn setBackgroundColor(native: *void, color: Color) -> bool {
+    local st = liveOf(native)
+    if st == nil { return false }
+    // COLORREF is 0x00BBGGRR.
+    local brush = CreateSolidBrush((color.r as u32) | ((color.g as u32) << 8) | ((color.b as u32) << 16))
+    if brush == nil { return false }
+    if st.backgroundBrush != nil { DeleteObject(st.backgroundBrush) }
+    st.backgroundBrush = brush
+    RedrawWindow(st.hwnd, nil, nil, RDW_INVALIDATE | RDW_ERASE | RDW_ERASENOW)
+    return true
+}
+
+export fn setBackgroundMaterial(native: *void, material: BackgroundMaterial) -> bool {
+    local st = liveOf(native)
+    return st != nil && applyMaterial(st, material)
+}
+
+/// Windows always draws the shadow of a window with a frame, so false is refused there.
+export fn setShadow(native: *void, shadow: bool) -> bool {
+    local st = liveOf(native)
+    if st == nil { return false }
+    st.shadow = shadow
+    return applyFrameMargins(st) && (shadow || isFrameless(st))
+}
+
+/// Leaves the window out of captures; before Windows 10 2004 it is black in them instead.
+export fn setContentProtected(native: *void, protected: bool) -> bool {
+    local st = liveOf(native)
+    if st == nil { return false }
+    if !protected { return SetWindowDisplayAffinity(st.hwnd, WDA_NONE) != 0 }
+    return SetWindowDisplayAffinity(st.hwnd, WDA_EXCLUDEFROMCAPTURE) != 0
+        || SetWindowDisplayAffinity(st.hwnd, WDA_MONITOR) != 0
+}
+
+// ---- size and position ------------------------------------------------------------------------
+
+export fn innerSize(native: *void) -> PhysicalSize {
+    local st = liveOf(native)
+    return st == nil ? PhysicalSize { width: 0, height: 0 } : clientSize(st.hwnd)
+}
+
+/// The rectangle of the window with its frame, on the screen; zeros for a closed one.
+fn outerRect(native: *void) -> WinRect {
+    local r = zeroRect()
+    local st = liveOf(native)
+    if st != nil { GetWindowRect(st.hwnd, &r) }
+    return r
+}
+
+export fn outerSize(native: *void) -> PhysicalSize {
+    local r = outerRect(native)
+    return PhysicalSize { width: (r.right - r.left) as u32, height: (r.bottom - r.top) as u32 }
+}
+
+/// Sets the client size; a maximized window is restored for it. True when the size changed at once. A fullscreen window
+/// keeps its size, and a window that is minimized or hidden while maximized gets the new one when it is restored.
+export fn requestInnerSize(native: *void, size: Size) -> bool {
+    local st = liveOf(native)
+    if st == nil || isFullscreen(st) { return false }
+    local before = clientSize(st.hwnd)
+    show.resize(st, extentOf(Option.Some(size), scaleOf(st.hwnd)))
+    local after = clientSize(st.hwnd)
+    return before.width != after.width || before.height != after.height
+}
+
+export fn setMinInnerSize(native: *void, size: Option<Size>) {
+    local st = liveOf(native)
+    if st == nil { return }
+    st.minInner = size
+    clampToLimits(st)
+}
+
+export fn setMaxInnerSize(native: *void, size: Option<Size>) {
+    local st = liveOf(native)
+    if st == nil { return }
+    st.maxInner = size
+    clampToLimits(st)
+}
+
+/// The steps of the client size while the user resizes.
+export fn setResizeIncrements(native: *void, step: Option<Size>) -> bool {
+    local st = liveOf(native)
+    if st == nil { return false }
+    st.increments = step
+    return true
+}
+
+export fn setAspectRatio(native: *void, ratio: Option<Size>) -> bool {
+    local st = liveOf(native)
+    if st == nil { return false }
+    st.aspect = ratio
+    return true
+}
+
+export fn innerPosition(native: *void) -> PhysicalPosition {
+    local at = WinPoint { x: 0, y: 0 }
+    local st = liveOf(native)
+    if st != nil { ClientToScreen(st.hwnd, &at) }
+    return PhysicalPosition { x: at.x, y: at.y }
+}
+
+export fn outerPosition(native: *void) -> PhysicalPosition {
+    local r = outerRect(native)
+    return PhysicalPosition { x: r.left, y: r.top }
+}
+
+export fn setOuterPosition(native: *void, position: Position) {
+    local st = liveOf(native)
+    if st != nil { moveTo(st, position) }
+}
+
+fn moveTo(st: *WinState, position: Position) {
+    local at = positionToPhysical(position, scaleOf(st.hwnd))
+    SetWindowPos(st.hwnd, 0, at.x, at.y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE)
+}
+
+export fn currentMonitor(native: *void) -> Option<MonitorInfo> {
+    local st = liveOf(native)
+    if st == nil { return Option.None }
+    return Option.Some(monitorInfoOf(MonitorFromWindow(st.hwnd, MONITOR_DEFAULTTONEAREST)))
+}
+
+export fn setResizable(native: *void, resizable: bool) {
+    local st = liveOf(native)
+    if st == nil { return }
+    st.resizable = resizable
+    applyStyle(st)
+}
+
+export fn isResizable(native: *void) -> bool {
+    local st = liveOf(native)
+    return st != nil && st.resizable
+}
+
+/// False keeps the user from moving the window with the title bar or the system menu.
+export fn setMovable(native: *void, movable: bool) -> bool {
+    local st = liveOf(native)
+    if st == nil { return false }
+    st.movable = movable
+    return true
+}
+
+/// Moves the window with the mouse, as a drag of the title bar. The left button must be down. The message is posted:
+/// the move is a loop of Windows, which must not run inside the callback that calls this.
+export fn dragWindow(native: *void) -> bool {
+    local st = liveOf(native)
+    if st == nil || !st.movable || isFullscreen(st) { return false }
+    if ((GetKeyState(VK_LBUTTON) as u16) & 0x8000) == 0 { return false }
+    local at = WinPoint { x: st.cursorX, y: st.cursorY }
+    ClientToScreen(st.hwnd, &at)
+    ReleaseCapture()
+    st.dragging = true
+    PostMessageW(st.hwnd, WM_NCLBUTTONDOWN, HTCAPTION as usize, ((at.y & 0xFFFF) << 16 | (at.x & 0xFFFF)) as isize)
+    return true
+}
+
+// ---- state ------------------------------------------------------------------------------------
+
+export fn setVisible(native: *void, visible: bool) {
+    local st = liveOf(native)
+    if st == nil || visible == (IsWindowVisible(st.hwnd) != 0) { return }
+    if visible { show.showWindow(st, true) } else { show.hideWindow(st) }
+}
+
+export fn isVisible(native: *void) -> bool {
+    local st = liveOf(native)
+    return st != nil && IsWindowVisible(st.hwnd) != 0
+}
+
+/// Minimizes, or restores a minimized window to the state it had (maximized or not).
+export fn setMinimized(native: *void, minimized: bool) {
+    local st = liveOf(native)
+    if st == nil || minimized == (IsIconic(st.hwnd) != 0) { return }
+    ShowWindow(st.hwnd, minimized ? SW_MINIMIZE : SW_RESTORE)
+}
+
+export fn isMinimized(native: *void) -> bool {
+    local st = liveOf(native)
+    return st != nil && IsIconic(st.hwnd) != 0
+}
+
+export fn setMaximized(native: *void, maximized: bool) {
+    local st = liveOf(native)
+    if st != nil { show.setMaximized(st, maximized) }
+}
+
+export fn isMaximized(native: *void) -> bool {
+    local st = liveOf(native)
+    return st != nil && show.isMaximized(st)
+}
+
+export fn setFullscreen(native: *void, mode: Fullscreen) {
+    local st = liveOf(native)
+    if st == nil { return }
+    if mode == Fullscreen.Windowed { leaveFullscreen(st) } else { enterFullscreen(st, mode) }
+}
+
+export fn fullscreen(native: *void) -> Fullscreen {
+    local st = liveOf(native)
+    return st == nil ? Fullscreen.Windowed : st.fullscreen
+}
+
+export fn setWindowLevel(native: *void, level: WindowLevel) {
+    local st = liveOf(native)
+    if st == nil { return }
+    st.level = level
+    applyLevel(st)
+}
+
+/// Windows has no public way to show a window on every virtual desktop.
+export fn setVisibleOnAllWorkspaces(native: *void, everywhere: bool) -> bool { return false }
+
+/// Makes `parent` the owner of the window; nil ends that.
+export fn setParent(native: *void, parent: *void) -> bool {
+    local st = liveOf(native)
+    if st == nil || parent == native { return false }
+    local owner: *void = nil
+    if parent != nil {
+        local p = liveOf(parent)
+        if p == nil { return false }
+        owner = p.hwnd
+    }
+    SetWindowLongPtrW(st.hwnd, GWLP_HWNDPARENT, owner as usize as isize)
+    return true
+}
+
+/// Brings the window to the front, restoring it when it is minimized, and asks for the focus. Windows refuses it when
+/// another program is in the foreground and the user did not just use this one.
+export fn focus(native: *void) {
+    local st = liveOf(native)
+    if st == nil { return }
+    if IsIconic(st.hwnd) != 0 { ShowWindow(st.hwnd, SW_RESTORE) }
+    SetForegroundWindow(st.hwnd)
+}
+
+export fn hasFocus(native: *void) -> bool {
+    local st = liveOf(native)
+    return st != nil && GetForegroundWindow() == st.hwnd
+}
+
+/// Critical flashes the task bar button until the window comes to the front, Informational three times; `None` ends it.
+export fn requestUserAttention(native: *void, kind: Option<UserAttentionType>) {
+    local st = liveOf(native)
+    if st == nil { return }
+    local info = FlashWinInfoW { cbSize: 32, hwnd: st.hwnd, flags: FLASHW_STOP, count: 0, timeout: 0 }
+    switch kind {
+        case Option.Some(k) {
+            switch k {
+                case UserAttentionType.Critical { info.flags = FLASHW_ALL | FLASHW_TIMERNOFG }
+                case UserAttentionType.Informational {
+                    info.flags = FLASHW_ALL
+                    info.count = 3
+                }
+            }
+        }
+        case Option.None { }
+    }
+    FlashWindowEx(&info)
+}
+
+// ---- cursor and input -------------------------------------------------------------------------
+
+/// False lets the mouse go through the window to what is behind it.
+export fn setCursorHitTest(native: *void, hit: bool) -> bool {
+    local st = liveOf(native)
+    if st == nil { return false }
+    st.hitTest = hit
+    return applyLayered(st)
+}
+
+export fn setImeAllowed(native: *void, allowed: bool) {
+    local st = liveOf(native)
+    if st != nil { ime.allowIme(st, allowed) }
+}
+
+export fn setImeCursorArea(native: *void, position: Position, size: Size) {
+    local st = liveOf(native)
+    if st != nil { ime.imeCursorArea(st, position, size) }
+}

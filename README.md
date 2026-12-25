@@ -1,15 +1,16 @@
 # xl-window
 
-Cross-platform windows, events and input for xlang, modeled on Rust's winit 0.30. The library
-opens windows and delivers their events; it does not draw. A renderer (Metal, Vulkan, OpenGL,
-wgpu, a software blitter) attaches to the native handle the library gives.
+Windows, input and desktop integration for xlang on macOS, Windows and Linux. The window and event types follow Rust's
+winit 0.30. The library opens windows and delivers their events; it does not draw. A renderer (Metal, Vulkan, OpenGL, a
+software blitter) attaches to the native handle the library gives.
 
-| Backend | State |
-| --- | --- |
-| macOS (AppKit), arm64 and x86_64 | Complete. Tested: unit tests, examples and an end-to-end test that posts real AppKit events, natively on arm64 and under Rosetta on x86_64. |
-| Windows (Win32), x86_64 | Written in full; compiles and links (`--target x86_64-pc-windows-msvc`). Not yet run. |
-| Linux (X11 through Xlib), x86_64 and aarch64 | Written in full; compiles to objects. Not yet run. |
-| Linux (Wayland) | Not started; see "Missing". |
+| Platform | Backend | How it is tested |
+| --- | --- | --- |
+| macOS, arm64 and x86_64 | AppKit | unit tests, examples and an end-to-end test with real AppKit events, on arm64 |
+| Windows 10 1607 or newer, x86_64 | Win32 | the same under Wine |
+| Linux, x86_64 and aarch64 | X11 (Xlib) | the same on a virtual X server, with and without a window manager, on aarch64 |
+
+There is no Wayland backend. On a Wayland desktop the X11 backend needs XWayland, which is not tested.
 
 ## Example
 
@@ -34,92 +35,103 @@ class App : ApplicationHandler {
     override fn windowEvent(self, el: *ActiveEventLoop, id: WindowId, ev: *WindowEvent) {
         switch *ev {
             case WindowEvent.CloseRequested { el.exit() }
-            case WindowEvent.RedrawRequested { /* draw a frame */ }
+            case WindowEvent.RedrawRequested {
+                // Draw a frame here.
+            }
             default { }
         }
+    }
+
+    override fn exiting(self, el: *ActiveEventLoop) {
+        if self.window != nil { delete self.window }
+        self.window = nil
     }
 }
 
 @entry fn main() -> i32 {
     local el = EventLoop()
     local app = new App()
-    local rc = el.runApp(app as *ApplicationHandler)
-    delete app
-    return rc
+    defer delete app
+    return el.runApp(app as *ApplicationHandler)
 }
 ```
 
+More in `examples/`: `window.xl` (one window), `multi_window.xl`, `input_logger.xl` (prints every event) and `desktop.xl`
+(menu bar, context menu, tray icon, Dock, clipboard, global shortcut).
+
 ## API
 
-Everything is exported from src/index.xl.
+Everything is exported from `src/index.xl`; the `index.xl` of each folder documents its functions.
 
-Event loop (src/event_loop.xl):
+| Module | What it has |
+| --- | --- |
+| `loop` | `EventLoop`, `ActiveEventLoop`, `ApplicationHandler`, `ControlFlow`, `EventLoopProxy` |
+| `window` | `Window`, `WindowAttributes`: size, position, state, title bar, icon, theme, transparency, material, level, parent |
+| `event` | `WindowEvent`, `DeviceEvent`, `AppEvent` |
+| `input` | `KeyCode`, `NamedKey`, `Key`, `Modifiers`, and `Accelerator` with `parseAccelerator("CmdOrCtrl+Shift+K")` |
+| `cursor` | `CursorIcon`, `CursorGrabMode`; the window has the functions, also for a cursor image |
+| `monitor`, `theme` | `availableMonitors`, `primaryMonitor`, `systemTheme` |
+| `menu` | `Menu`, `StandardAction`, `setAppMenu`, `setWindowMenu`, `showContextMenu`, `setMenuItem*` |
+| `tray` | `createTrayIcon`, `TrayIcon`: the menu bar on macOS, the notification area on Windows |
+| `dock` | `setDockIcon`, `setDockBadge`, `setDockProgress`, `setDockMenu`, `setDockVisible`, `setTaskbarOverlay` |
+| `dialog` | `showMessage`, `openFile`, `openFiles`, `openFolder`, `saveFile` |
+| `clipboard` | text, images and copied files |
+| `shortcut` | `registerShortcut`: global keyboard shortcuts |
+| `notification` | `showNotification`, `removeNotification` |
+| `system` | `openUrl`, `openPath`, `revealPath`, `beep`, `accentColor`, `preferredLanguage`, `idleNanos`, `keepAwake`, `activateApp`, `hideApp` |
+| `dpi`, `image`, `handle`, `error` | sizes and positions, `Image`, native handles for a renderer, `OsError` |
 
-- `EventLoop`: `EventLoop()`, `isAvailable()`, `setControlFlow`, `createProxy`, `runApp(app)`.
-  `runApp` returns when the application calls `exit`.
-- `ApplicationHandler`: a class to derive from; every callback has an empty default:
-  `newEvents(cause)`, `resumed`, `windowEvent(id, ev)`, `deviceEvent(device, ev)`,
-  `proxyWakeUp`, `aboutToWait`, `suspended`, `exiting`, `memoryWarning`.
-- `ActiveEventLoop` (passed to every callback): `createWindow(&attrs) -> Result<*Window, OsError>`,
-  `setControlFlow`, `controlFlow`, `exit`, `exiting`, `nowNanos`, `primaryMonitor`,
-  `availableMonitors`, `systemTheme`, `rawDisplayHandle`, `createProxy`.
-- `ControlFlow`: `Poll`, `Wait`, `WaitUntil(nanos)` (in `nowNanos` units).
-- `EventLoopProxy.wakeUp()`: wakes the loop from any thread; the loop calls `proxyWakeUp`.
+Rules that hold on every platform:
 
-Order of one loop iteration: `newEvents`, then the window and device events, then one
-`RedrawRequested` per window that asked for it, then `aboutToWait`. A callback never runs
-inside another: an event the platform sends while a callback runs (for example a `Resized`
-caused by `requestInnerSize`) is delivered right after that callback returns.
+- One loop iteration is `newEvents`, the events, one `RedrawRequested` for each window that asked, then `aboutToWait`.
+- An event that comes while a window or device event is handled is delivered after that callback, not inside it.
+- Events use physical pixels, from the top-left, y down.
+- A `str` in an event is valid during the callback only.
+- A window may be closed in any callback, also in one of its own events.
+- What a platform does not have returns `false`, `None` or an error for which `isUnsupported()` is true.
 
-Windows (src/window.xl):
+## Platform support
 
-- `WindowAttributes` from `windowAttributes()`: `title`, `innerSize`, `minInnerSize`,
-  `maxInnerSize`, `position`, `resizable`, `enabledButtons`, `maximized`, `visible`,
-  `transparent`, `decorations`, `fullscreen`, `windowLevel`, `preferredTheme`, `active`,
-  `cursor`.
-- `Window`: `id`, `isOpen`, `close` (also run by `delete`), `requestRedraw`,
-  `prePresentNotify`, `scaleFactor`, `title`/`setTitle`, `innerSize`, `outerSize`,
-  `requestInnerSize`, `setMinInnerSize`, `setMaxInnerSize`, `innerPosition`, `outerPosition`,
-  `setOuterPosition`, `setVisible`/`isVisible`, `setResizable`/`isResizable`,
-  `setMinimized`/`isMinimized`/`minimize`, `setMaximized`/`isMaximized`,
-  `setFullscreen`/`fullscreen`, `setDecorations`/`isDecorated`, `setWindowLevel`,
-  `setTransparent`, `focus`/`hasFocus`, `requestUserAttention`, `setTheme`/`theme`,
-  `setCursorIcon`, `setCursorVisible`, `setCursorPosition`, `setCursorGrab`, `dragWindow`,
-  `setImeAllowed`, `setImeCursorArea`, `currentMonitor`, `rawWindowHandle`,
-  `rawDisplayHandle`.
-- `RawWindowHandle`: `AppKit(NSView*, NSWindow*)`, `Win32(HWND, HINSTANCE)`,
-  `Xlib(window, visual id)`, `Wayland(wl_surface*)`. `RawDisplayHandle`: `AppKit`, `Windows`,
-  `Xlib(Display*, screen)`, `Wayland(wl_display*)`.
-- `Theme`, `CursorIcon` (the CSS cursor set), `Fullscreen` (`Windowed`, `Borderless`),
-  `WindowLevel`, `CursorGrabMode` (`None`, `Confined`, `Locked`), `UserAttentionType`,
-  `MonitorInfo`, `OsError`.
+| Feature | macOS | Windows | Linux (X11) |
+| --- | --- | --- | --- |
+| Menus | app menu, context menu | window menu, context menu | no |
+| Tray icon | yes, also with a text | yes | no |
+| Dock or task bar | icon, badge, progress, menu, hide | progress, overlay icon | no |
+| Dialogs | yes | yes | no |
+| Notifications | yes, from an app bundle | as balloons of the tray | no |
+| Clipboard | text, images, files | text, images, files | text, files (read) |
+| Global shortcuts | yes | yes | yes |
+| Title bar style `Hidden` | yes | yes | yes, without a frame |
+| Title bar style `Overlay` | yes | no | no |
+| Background material | yes | Windows 11 22H2 | no |
+| `CursorGrabMode.Confined` | no | yes | yes |
+| `HoveredFile` | yes | no, only `DroppedFile` | yes |
 
-Events (src/event.xl):
+macOS:
 
-- `WindowEvent`: `Resized`, `Moved`, `CloseRequested`, `Destroyed`, `DroppedFile`,
-  `HoveredFile`, `HoveredFileCancelled`, `Focused`, `KeyboardInput`, `ModifiersChanged`,
-  `Ime`, `CursorMoved`, `CursorEntered`, `CursorLeft`, `MouseWheel`, `MouseInput`,
-  `PinchGesture`, `RotationGesture`, `Touch`, `ScaleFactorChanged`, `ThemeChanged`,
-  `Occluded`, `RedrawRequested`.
-- `DeviceEvent`: `Added`, `Removed`, `MouseMotion`, `MouseWheel`, `Motion`, `Button`, `Key`.
-- `KeyEvent` (`physicalKey`, `logicalKey`, `text`, `location`, `state`, `repeat`),
-  `ElementState`, `MouseButton`, `MouseScrollDelta` (`LineDelta`, `PixelDelta`), `TouchPhase`,
-  `Touch`, `Ime` (`Enabled`, `Preedit`, `Commit`, `Disabled`), `StartCause`, `DeviceId`.
-- A `str` in an event (key text, IME text, file paths) is valid during the callback only.
+- Desktop and Notification Center widgets (WidgetKit) need an app extension in Swift, so a library cannot provide them.
+- Notifications need a bundle identifier. The first one may be lost while the user is asked for permission.
+- `Window.setIcon` returns false: a window has no icon there. The buttons of dialogs are in English.
 
-Keyboard (src/keyboard.xl): `KeyCode` (194 physical keys: the full US layout, the
-international keys, navigation, numpad, media, F1-F35), `NamedKey`, `Key` (`Named`,
-`Character`, `Dead`, `Unidentified`), `PhysicalKey`, `KeyLocation`, `ModifiersState`
-(`shift`, `control`, `alt`, `superKey`), `Modifiers` (with left/right bits), and the helpers
-`keyCodeName`, `namedKeyName`, `keyLocationOf`, `namedKeyOf`, `usLayoutText`.
+Windows:
 
-Sizes (src/dpi.xl): `PhysicalSize`, `LogicalSize`, `PhysicalPosition`, `PhysicalPositionF64`,
-`LogicalPosition`, `Size`, `Position`, with `toLogical`/`toPhysical` and `logical(w, h)`,
-`physical(w, h)`. Events report physical pixels; positions are from the top-left, y down.
+- While the user moves or resizes a window or has a menu open, Windows runs its own loop. Events and redraws go on;
+  `aboutToWait`, `proxyWakeUp` and `WaitUntil` wait until it ends.
+- A window with a parent is minimized and destroyed with it. A key pressed with Alt has no text.
+
+Linux:
+
+- Optional libraries, loaded when present: libXrandr (monitors), libXcursor (cursor images), libXi (`MouseMotion`, locked
+  cursor), libXext (`setCursorHitTest`), libXss (`idleNanos`, `keepAwake`). `xdg-open` opens URLs and paths.
+- Copied text is gone when the program ends, unless a clipboard manager runs. Reading waits for the program that owns the
+  clipboard, about a second for one that does not answer.
+- The scale factor (`Xft.dpi`) and the theme (`GTK_THEME`) are read, but their changes are not reported.
+- Transparency is chosen when the window is created.
+
+Not on any platform: exclusive fullscreen (a change of the video mode), a choice of monitor for fullscreen, and pen
+pressure. `suspended` and `memoryWarning` are never called.
 
 ## Building
-
-A program imports `"github.com/hasirciogluhq/xl-window"` and is built with `xl`:
 
 ```
 xl pkg install
@@ -127,91 +139,29 @@ xl run examples/window.xl
 xl build examples/window.xl --target x86_64-pc-windows-msvc -o window.exe
 ```
 
-- macOS programs are built on a Mac, because they link AppKit.
-- Linux programs link libX11 (Debian and Ubuntu: `libx11-dev`) through the C runtime:
+- Programs for macOS are built on a Mac, because they link AppKit.
+- Programs for Linux are built on Linux and link libX11 (Debian and Ubuntu: `libx11-dev`):
   `xl build examples/window.xl --crt dynamic --link-arg -lX11 -o window`.
 
-Examples: examples/window.xl (one window, `--frames N`), examples/input_logger.xl (prints
-every event, `--seconds N`, `--poll`), examples/multi_window.xl (several windows, `--auto`).
-
-Tests:
+## Tests
 
 ```
-xl test                       # the unit tests
-test/run.sh                   # what CI runs: also type-checks every backend
-xvfb-run -a test/run.sh       # Linux: also opens the example windows on a virtual X server
-xl run test/macos_events.xl   # macOS, needs a GUI session
+xl test --test             # the unit tests (Linux: add --crt dynamic --link-arg -lX11)
+test/run.sh                # what CI runs: unit tests and a type-check of every backend; on Windows also real windows
+test/run.sh --gui          # macOS: also the examples and the end-to-end test in real windows
+xvfb-run -a test/run.sh    # Linux: the same on a virtual X server
 ```
 
-The key tables of every backend are pure functions (src/platform/keymap), so their tests run
-on any host.
-
-## Backends
-
-docs/backend.md is the contract between the core (src/core.xl, src/event_loop.xl) and a
-backend.
-
-- macOS: AppKit through the Objective-C runtime. The NSWindow subclass, the NSView subclass
-  (keyboard, mouse, scroll, gestures, drag and drop, cursor rects, NSTextInputClient for IME)
-  and the window delegate are built at start-up with objc_allocateClassPair; their methods
-  are xlang functions. The loop pumps NSApp's queue itself. Each objc_msgSend prototype has
-  its own declaration (`@mangle("objc_msgSend")`), with objc_msgSend_stret for NSRect results
-  on x86_64.
-- Windows: Win32, per-monitor DPI awareness v2, a WndProc in xlang, raw input for mouse
-  motion, WM_DPICHANGED, WM_DROPFILES, dark mode through DWM.
-- Linux: Xlib with EWMH hints (fullscreen, maximize, above/below, attention, move), XIM for
-  text, Xft.dpi for the scale factor, an eventfd to wake the loop.
-
-## Missing
-
-- Windows and X11 have not run yet: they are compiled and linked only (macOS is the only
-  backend checked at run time).
-- Wayland: no backend. It needs libwayland-client (wl_display, wl_registry, wl_compositor,
-  xdg_wm_base and xdg_toplevel for windows, wl_seat with wl_pointer and wl_keyboard, xkbcommon
-  for keymaps, fractional-scale and xdg-decoration protocols) and a dynamic ELF link.
-- Exclusive fullscreen (video mode changes) and monitor selection for fullscreen.
-- Window icons, resize increments, content protection, blur, window menus, custom cursor
-  images, touch events (only gestures on macOS), tablet pressure.
-- IME: macOS reports `Preedit` and `Commit` with the cursor at the end of the composed text;
-  Windows and X11 report no `Ime` events (X11 delivers composed text as key text).
-- Windows: transparent windows, `HoveredFile`, `CursorGrabMode.Locked`.
-- X11: `DeviceEvent.MouseMotion` (needs XInput2), `CursorGrabMode.Locked`, drag and drop of
-  files, the system theme (always Light), `ScaleFactorChanged` (Xft.dpi is read once),
-  `setTransparent` after creation, `enabledButtons`, Xcursor themes, several monitors (needs
-  XRandR).
-- Windows: the close button cannot be disabled through `enabledButtons`; Windows 10 1607 or
-  newer is required.
-- macOS: `CursorGrabMode.Confined` (AppKit has no confinement).
-- `suspended` and `memoryWarning` are never sent (desktop platforms).
+`docs/architecture.md` describes the layout of the source and the contract of a backend.
 
 ## Releases
 
-Releases are made by [release-please](https://github.com/googleapis/release-please) from [Conventional Commits](https://www.conventionalcommits.org/) on `main` (`feat: ...`, `fix: ...`). It keeps a release pull request open; merging it writes `CHANGELOG.md`, tags the merge commit and creates the GitHub release.
+Releases are made by [release-please](https://github.com/googleapis/release-please) from
+[Conventional Commits](https://www.conventionalcommits.org/) on `main` (`feat: ...`, `fix: ...`). It keeps a release pull
+request open; merging it writes `CHANGELOG.md`, tags the merge commit and creates the GitHub release.
 
-## Compiler issues
+## Compiler issue
 
-Found while writing this package, with xlc main at commit e89c97e:
-
-- On arm64 (AAPCS64), a `@repr(c)` struct made of nested float structs is passed and returned
-  wrongly in `declare` calls: `struct R { o: P, s: S }` with `P` and `S` two `f64` pairs is
-  not treated as a homogeneous float aggregate. The flat form `{ x, y, w, h: f64 }` works, as
-  does the nested form on x86_64. The macOS backend therefore declares NSRect flat.
-  Reproduction (librt.dylib from `R echo_rect(R r) { return r; }` in C, with `R` the same
-  nested struct): the program prints garbage on arm64 and `10 20 30 40` on x86_64.
-
-  ```
-  from "std" import println
-  @repr(c) struct P { x: f64, y: f64 }
-  @repr(c) struct S { w: f64, h: f64 }
-  @repr(c) struct R { o: P, s: S }
-  @library("rt") declare fn echo_rect(r: R) -> R
-  @entry fn main() -> i32 {
-      local e = echo_rect(R { o: P { x: 10.0, y: 20.0 }, s: S { w: 30.0, h: 40.0 } })
-      println("{} {} {} {}", e.o.x, e.o.y, e.s.w, e.s.h)
-      return 0
-  }
-  ```
-- An `export(c)` function that takes or returns a struct by value cannot be a function value
-  (E0778, documented). An Objective-C method that returns an NSRect or takes an NSRange needs
-  one; the macOS backend reaches the symbol through a second `@mangle("name") declare fn`
-  without parameters and takes its address.
+With xlc 1.0.0-rc.22 on arm64, a `@repr(c)` struct made of nested float structs is passed and returned wrongly in `declare`
+calls: `struct R { o: P, s: S }` with `P` and `S` two `f64` pairs is not treated as a homogeneous float aggregate. The flat
+form `{ x, y, w, h: f64 }` works, so the macOS backend declares NSRect flat.

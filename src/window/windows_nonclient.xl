@@ -1,0 +1,145 @@
+// The messages with which Windows asks a window about its frame: the size of the client area, the limits, the steps of
+// a live resize, the resize edges of a window without a frame, the place in the z order and a change of the DPI; and
+// the move of the windows it owns. The window procedure calls these; the arithmetic is in windows_geometry.xl.
+
+from "std" import Vec
+from "../dpi" import PhysicalSize
+from "../event" import WindowEvent
+from "index" import WindowLevel
+from "windows_geometry" import Extent, snapExtent, hitEdge
+from "../platform/windows/state" import WinState, scaleOf, dpiOf, zeroRect, stillOpen
+from "../platform/windows/frame" import outerSizeFor, extentOf, isFrameless, isFullscreen, hasNormalSize, coverMonitor
+from "windows_proc" import classNameWide
+import * from "../platform/windows/win32"
+
+@library("user32") declare fn GetSystemMetricsForDpi(index: i32, dpi: u32) -> i32
+@library("user32") declare fn MonitorFromRect(rect: *WinRect, flags: u32) -> *void
+
+@library("user32") declare fn FindWindowExW(parent: *void, after: *void, cls: *u16, title: *u16) -> *void
+@library("user32") declare fn GetWindow(hwnd: *void, cmd: u32) -> *void
+
+/// GetWindow: the owner of a window (winuser.h).
+const GW_OWNER: u32 = 4
+/// The width of a resize border is that of the frame and of the padding around it (winuser.h).
+const SM_CXFRAME: i32 = 32
+const SM_CXPADDEDBORDER: i32 = 92
+
+/// WM_NCCALCSIZE: a window without a frame gives all of itself to the client area. False leaves the message to Windows.
+export fn wholeClientArea(st: *WinState, lp: isize) -> bool {
+    if !isFrameless(st) { return false }
+    // Both forms of the message begin with the rectangle of the window, which becomes that of the client area.
+    if IsZoomed(st.hwnd) != 0 {
+        // Windows places a maximized window with its frame outside the monitor. This one has none to hide.
+        local r = lp as usize as *WinRect
+        local info = MonitorInfoExW {
+            cbSize: 104, rcMonitor: zeroRect(), rcWork: zeroRect(), flags: 0, device: [0; 32]
+        }
+        if GetMonitorInfoW(MonitorFromRect(r, MONITOR_DEFAULTTONEAREST), &info) != 0 { *r = info.rcWork }
+    }
+    return true
+}
+
+/// WM_NCHITTEST of a window without a frame: its outer pixels resize it, the rest is client area.
+export fn framelessHit(st: *WinState, lp: isize) -> isize {
+    if !st.resizable || IsZoomed(st.hwnd) != 0 { return HTCLIENT }
+    local r = zeroRect()
+    GetWindowRect(st.hwnd, &r)
+    local dpi = dpiOf(st.hwnd)
+    local border = GetSystemMetricsForDpi(SM_CXFRAME, dpi) + GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi)
+    // Signed words: a monitor to the left of the primary one has negative coordinates.
+    local x = (lp & 0xFFFF) as u16 as i16 as i32
+    local y = ((lp >> 16) & 0xFFFF) as u16 as i16 as i32
+    return hitEdge(x - r.left, y - r.top, Extent { w: r.right - r.left, h: r.bottom - r.top }, border)
+}
+
+/// WM_GETMINMAXINFO: the limits of the client area as limits of the window. The minimum wins over a smaller maximum.
+export fn applyLimits(st: *WinState, lp: isize) {
+    if isFullscreen(st) { return }
+    local info = lp as usize as *MinMaxInfoW
+    local scale = scaleOf(st.hwnd)
+    local lo = extentOf(st.minInner, scale)
+    local hi = extentOf(st.maxInner, scale)
+    local frame = outerSizeFor(st, Extent { w: 0, h: 0 }, dpiOf(st.hwnd))
+    if lo.w > 0 { info.minTrackSize.x = lo.w + frame.w }
+    if lo.h > 0 { info.minTrackSize.y = lo.h + frame.h }
+    if hi.w > 0 { info.maxTrackSize.x = (hi.w < lo.w ? lo.w : hi.w) + frame.w }
+    if hi.h > 0 { info.maxTrackSize.y = (hi.h < lo.h ? lo.h : hi.h) + frame.h }
+}
+
+/// WM_SIZING: snaps the window rectangle the user drags to the resize increments and the aspect ratio. The edge that is
+/// not dragged stays where it is. False when there is nothing to snap to.
+export fn snapSizing(st: *WinState, edge: u32, r: *WinRect) -> bool {
+    if st.increments.isNone() && st.aspect.isNone() { return false }
+    local scale = scaleOf(st.hwnd)
+    local frame = outerSizeFor(st, Extent { w: 0, h: 0 }, dpiOf(st.hwnd))
+    local asked = Extent { w: r.right - r.left - frame.w, h: r.bottom - r.top - frame.h }
+    // A drag of the top or the bottom sets the height; every other one the width.
+    local heightLeads = edge == WMSZ_TOP || edge == WMSZ_BOTTOM
+    local size = snapExtent(asked, heightLeads, extentOf(st.increments, scale), extentOf(st.aspect, scale),
+        extentOf(st.minInner, scale), extentOf(st.maxInner, scale))
+    if edge == WMSZ_LEFT || edge == WMSZ_TOPLEFT || edge == WMSZ_BOTTOMLEFT {
+        r.left = r.right - size.w - frame.w
+    } else {
+        r.right = r.left + size.w + frame.w
+    }
+    if edge == WMSZ_TOP || edge == WMSZ_TOPLEFT || edge == WMSZ_TOPRIGHT {
+        r.top = r.bottom - size.h - frame.h
+    } else {
+        r.bottom = r.top + size.h + frame.h
+    }
+    return true
+}
+
+/// WM_WINDOWPOSCHANGING: an AlwaysOnBottom window stays at the bottom when it is activated.
+export fn keepLevel(st: *WinState, lp: isize) {
+    if st.level != WindowLevel.AlwaysOnBottom { return }
+    local pos = lp as usize as *WindowPosW
+    if (pos.flags & SWP_NOZORDER) == 0 { pos.after = HWND_BOTTOM }
+}
+
+/// Moves the windows this one owns (`setParent`) along with it; Windows only keeps them above it. `at` is the new outer
+/// position. A maximized, minimized or fullscreen owner leaves them where they are.
+export fn moveOwned(st: *WinState, at: WinPoint) {
+    if !hasNormalSize(st) { return }
+    local dx = at.x - st.placedAt.x
+    local dy = at.y - st.placedAt.y
+    st.placedAt = at
+    if dx == 0 && dy == 0 { return }
+    // Collected first: a move sends events, and a callback may close any of the windows.
+    local owned = Vec<*void>()
+    local w = FindWindowExW(nil, nil, classNameWide(), nil)
+    while w != nil {
+        if GetWindow(w, GW_OWNER) == st.hwnd { owned.push(w) }
+        w = FindWindowExW(nil, w, classNameWide(), nil)
+    }
+    for each in owned {
+        local r = zeroRect()
+        if GetWindowRect(*each, &r) == 0 { continue }
+        SetWindowPos(*each, 0, r.left + dx, r.top + dy, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE)
+    }
+}
+
+/// WM_DPICHANGED: the event comes first, with the client size of the rectangle Windows suggests; the resize to it sends
+/// `Resized`. A fullscreen window covers its monitor instead.
+export fn dpiChanged(st: *WinState, wp: usize, lp: isize) {
+    local dpi = (wp & 0xFFFF) as u32
+    local r = lp as usize as *WinRect
+    local outer = Extent { w: r.right - r.left, h: r.bottom - r.top }
+    local frame = outerSizeFor(st, Extent { w: 0, h: 0 }, dpi)
+    local w = outer.w > frame.w ? outer.w - frame.w : 0
+    local h = outer.h > frame.h ? outer.h - frame.h : 0
+    // Read before the callback: the rectangle belongs to the message.
+    local left = r.left
+    local top = r.top
+    if isFullscreen(st) {
+        coverMonitor(st)
+        local now = zeroRect()
+        GetClientRect(st.hwnd, &now)
+        w = now.right
+        h = now.bottom
+    }
+    local inner = PhysicalSize { width: w as u32, height: h as u32 }
+    st.input.emit(WindowEvent.ScaleFactorChanged((dpi as f64) / 96.0, inner))
+    if !stillOpen(st) || isFullscreen(st) { return }
+    SetWindowPos(st.hwnd, 0, left, top, outer.w, outer.h, SWP_NOZORDER | SWP_NOACTIVATE)
+}

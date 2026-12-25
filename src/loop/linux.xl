@@ -1,0 +1,204 @@
+// The X11 event loop backend: opens the connection, waits for the server or for `wakeUp`, and hands each X event to the
+// module that owns it. `pump` handles the events that are queued when it starts and never waits longer than it is told.
+
+from "std" import Option
+from "std/str" import fromC
+import "../core" as core
+from "../error" import OsError, osError
+from "../event" import AppEvent
+from "../handle" import RawDisplayHandle
+from "../platform/linux/syscalls" import sysMonotonicNanos, sysEventFd, sysEventFdSignal, sysEventFdDrain,
+    sysWaitReadable
+from "../platform/linux/text" import parseXftDpi
+from "../platform/linux/xlib" import XEventBuf, emptyEvent, XInitThreads, XOpenDisplay, XCloseDisplay, XDefaultScreen,
+    XRootWindow, XDefaultVisual, XConnectionNumber, XSetErrorHandler, XPending, XNextEvent, XFilterEvent,
+    XRefreshKeyboardMapping, XkbSetDetectableAutoRepeat, XResourceManagerString, XSetLocaleModifiers, XSupportsLocale,
+    XOpenIM, XCloseIM, evI32, evU64, X_KEY_PRESS, X_KEY_RELEASE, X_BUTTON_PRESS, X_BUTTON_RELEASE, X_MOTION_NOTIFY,
+    X_ENTER_NOTIFY, X_LEAVE_NOTIFY, X_FOCUS_IN, X_FOCUS_OUT, X_EXPOSE, X_VISIBILITY_NOTIFY, X_DESTROY_NOTIFY,
+    X_CONFIGURE_NOTIFY, X_PROPERTY_NOTIFY, X_SELECTION_CLEAR, X_SELECTION_REQUEST, X_SELECTION_NOTIFY, X_CLIENT_MESSAGE,
+    X_MAPPING_NOTIFY, X_GENERIC_EVENT
+from "../platform/linux/state" import X11State, XWin, xs, setXs, internAtoms, recordXError, winOf, freeRetired
+from "../input/linux" import onKey, onButton, onMotion, onCrossing, onFocus
+from "../cursor/linux" import startRawMotion, followRawMotion, onGenericEvent
+from "../shortcut/linux" import onRootKey, forgetShortcuts
+from "../monitor/linux" import watchMonitors, onMonitorEvent
+from "../window/linux_events" import onConfigure, onExpose, onVisibility, onDestroy, onClientMessage, onProperty
+from "../window/linux_drop" import onDropData, forgetDrag
+from "../clipboard/linux" import onSelectionClear, onSelectionRequest, onForeignProperty, forgetClipboard
+from "../system/linux" import reapChildren
+
+/// The C library's setlocale. The category LC_CTYPE is 0 in glibc and in musl.
+@library("c") declare fn setlocale(category: i32, locale: *u8) -> *u8
+const LC_CTYPE = 0
+
+/// The offset of `visualid` in the C struct Visual (LP64).
+const VISUAL_ID = 8
+
+/// The eventfd `wakeUp` signals, -1 before the first `init`. It is never closed: another thread may be in `wakeUp`
+/// while the loop shuts down, and a closed number could by then belong to another file.
+global gWakeFd: i32 = -1
+
+/// Opens the display and sets up what belongs to the connection. Gives an error when the server cannot be reached.
+export fn init() -> Option<OsError> {
+    if xs() != nil { return Option.None }
+    if __builtin_atomicLoad(&gWakeFd, MemoryOrder.acquire) < 0 {
+        local fd = sysEventFd()
+        if fd < 0 { return Option.Some(osError("cannot create the wake descriptor")) }
+        __builtin_atomicStore(&gWakeFd, fd, MemoryOrder.release)
+    }
+    // Before every other Xlib call: a renderer may use the connection from its own thread.
+    XInitThreads()
+    local d = XOpenDisplay(nil)
+    if d == nil { return Option.Some(osError("cannot open the X display")) }
+    local s = new X11State()
+    s.display = d
+    s.screen = XDefaultScreen(d)
+    s.root = XRootWindow(d, s.screen)
+    s.rootVisualId = evU64(XDefaultVisual(d, s.screen) as *u8, VISUAL_ID)
+    s.randrEvent = -1
+    XSetErrorHandler(recordXError)
+    internAtoms(s)
+    local database = XResourceManagerString(d)
+    local scale = database == nil ? 0.0 : parseXftDpi(fromC(database))
+    s.scale = scale > 0.0 ? scale : 1.0
+    openInputMethod(s)
+    // Auto-repeat then comes as presses only, so a release is always a release.
+    XkbSetDetectableAutoRepeat(d, 1, nil)
+    setXs(s)
+    watchMonitors()
+    startRawMotion(s)
+    return Option.None
+}
+
+/// The input method works in the locale of the environment. Without one the keys are read with XLookupString.
+fn openInputMethod(s: *X11State) {
+    if setlocale(LC_CTYPE, "") == nil || XSupportsLocale() == 0 { return }
+    XSetLocaleModifiers("")
+    s.im = XOpenIM(s.display, nil, nil, nil)
+}
+
+/// The monotonic clock in nanoseconds.
+export fn nowNanos() -> i64 { return sysMonotonicNanos() }
+
+/// Makes `pump` return soon. Safe from any thread, also after `shutdown`.
+export fn wakeUp() {
+    local fd = __builtin_atomicLoad(&gWakeFd, MemoryOrder.acquire)
+    if fd >= 0 { sysEventFdSignal(fd) }
+}
+
+/// Waits up to `timeoutNanos` (negative: no limit) for an X event or `wakeUp`, then handles the queued events.
+export fn pump(timeoutNanos: i64) {
+    local s = xs()
+    if s == nil { return }
+    freeRetired()
+    reapChildren()
+    if s.stash.isEmpty() && XPending(s.display) == 0 && timeoutNanos != 0 {
+        local fd = __builtin_atomicLoad(&gWakeFd, MemoryOrder.acquire)
+        sysWaitReadable(XConnectionNumber(s.display), fd, timeoutNanos)
+        sysEventFdDrain(fd)
+    }
+    // Only what is queued now: a callback that causes a new event each time (it moves the cursor when the cursor moves)
+    // must not keep the loop from drawing.
+    local left = s.stash.length() + XPending(s.display) as usize
+    local ev = emptyEvent()
+    while left > 0 && !core.exitRequested() && nextEvent(s, &ev) {
+        left -= 1
+        dispatch(s, ev.ptr())
+    }
+    followActivation(s)
+}
+
+/// Takes the next event: first those a bounded wait put aside. False when there is none.
+fn nextEvent(s: *X11State, ev: *XEventBuf) -> bool {
+    if !s.stash.isEmpty() {
+        *ev = s.stash.remove(0)
+        return true
+    }
+    if XPending(s.display) == 0 { return false }
+    XNextEvent(s.display, ev.ptr())
+    return true
+}
+
+/// Sends `Activated` and `Deactivated` when the focus came to the windows of this program or left them. Judged after
+/// the queue, so a focus change between two of its windows is neither.
+fn followActivation(s: *X11State) {
+    local active = false
+    for slot in s.windows {
+        local x = *slot
+        if x.input.focused { active = true }
+    }
+    if active == s.appActive { return }
+    s.appActive = active
+    followRawMotion(s)
+    core.appEvent(active ? AppEvent.Activated : AppEvent.Deactivated)
+}
+
+/// Hands one X event to its owner. A handler may close its window: the record is freed at the next pump, not before.
+fn dispatch(s: *X11State, ev: *u8) {
+    // The input method keeps the events it uses for composing text.
+    if XFilterEvent(ev, 0) != 0 { return }
+    local kind = evI32(ev, 0)
+    if kind == s.randrEvent {
+        onMonitorEvent(ev)
+        return
+    }
+    switch kind {
+        case X_GENERIC_EVENT { onGenericEvent(ev) }
+        case X_MAPPING_NOTIFY { XRefreshKeyboardMapping(ev) }
+        case X_SELECTION_CLEAR { onSelectionClear(ev) }
+        case X_SELECTION_REQUEST { onSelectionRequest(ev) }
+        default {
+            // Every other event has its window at 32.
+            local win = evU64(ev, 32)
+            local x = winOf(win)
+            if x != nil {
+                windowEvent(x, kind, ev)
+            } else if win == s.root && (kind == X_KEY_PRESS || kind == X_KEY_RELEASE) {
+                onRootKey(ev, kind == X_KEY_PRESS)
+            } else if kind == X_PROPERTY_NOTIFY {
+                onForeignProperty(ev)
+            }
+        }
+    }
+}
+
+/// An event of the open window `x`.
+fn windowEvent(x: *XWin, kind: i32, ev: *u8) {
+    switch kind {
+        case X_KEY_PRESS, X_KEY_RELEASE { onKey(x, ev, kind == X_KEY_PRESS) }
+        case X_BUTTON_PRESS, X_BUTTON_RELEASE { onButton(x, ev, kind == X_BUTTON_PRESS) }
+        case X_MOTION_NOTIFY { onMotion(x, ev) }
+        case X_ENTER_NOTIFY, X_LEAVE_NOTIFY { onCrossing(x, ev, kind == X_ENTER_NOTIFY) }
+        case X_FOCUS_IN, X_FOCUS_OUT { onFocus(x, ev, kind == X_FOCUS_IN) }
+        case X_EXPOSE { onExpose(x, ev) }
+        case X_VISIBILITY_NOTIFY { onVisibility(x, ev) }
+        case X_CONFIGURE_NOTIFY { onConfigure(x, ev) }
+        case X_DESTROY_NOTIFY { onDestroy(x) }
+        case X_CLIENT_MESSAGE { onClientMessage(x, ev) }
+        case X_PROPERTY_NOTIFY { onProperty(x, ev) }
+        case X_SELECTION_NOTIFY { onDropData(x, ev) }
+        default { }
+    }
+}
+
+/// Closes the connection. The loop has closed every window before; the modules forget what belonged to the connection,
+/// so each of their functions does nothing from now on, and a later `init` starts fresh.
+export fn shutdown() {
+    local s = xs()
+    if s == nil { return }
+    freeRetired()
+    reapChildren()
+    forgetDrag()
+    forgetClipboard()
+    forgetShortcuts()
+    if s.im != nil { XCloseIM(s.im) }
+    XCloseDisplay(s.display)
+    setXs(nil)
+    delete s
+}
+
+/// The display and screen of the connection for the renderer; `Unavailable` before `init` or after `shutdown`.
+export fn rawDisplayHandle() -> RawDisplayHandle {
+    local s = xs()
+    return s == nil ? RawDisplayHandle.Unavailable : RawDisplayHandle.Xlib(s.display, s.screen)
+}

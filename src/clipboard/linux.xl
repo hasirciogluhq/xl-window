@@ -1,0 +1,288 @@
+// X11 clipboard: the CLIPBOARD selection (ICCCM chapter 2). The program that copied keeps the data and answers requests
+// for it, so the text is gone when this program ends, unless a clipboard manager took a copy. Data larger than one
+// request travels in parts (INCR) in both directions. Images are not supported: other programs pass them as PNG.
+
+from "std" import Option, String, Vec
+from "std/str" import fromParts, view
+from "../image" import Image
+from "../platform/linux/state" import X11State, Atom, xs, atomOf, waitForEvent, maxPropertyBytes
+from "../platform/linux/syscalls" import sysMonotonicNanos
+from "../platform/linux/text" import latin1ToUtf8, utf8ToLatin1
+from "../platform/linux/wm" import takeBytes, putLongs
+from "../platform/linux/xlib" import XCreateSimpleWindow, XDestroyWindow, XSelectInput, XSetSelectionOwner,
+    XGetSelectionOwner, XConvertSelection, XChangeProperty, XSendEvent, XFlush, emptyEvent, evI32, evU64, evPutI32,
+    evPutU64, X_CURRENT_TIME, X_SELECTION_NOTIFY, X_PROPERTY_NOTIFY, X_PROPERTY_NEW_VALUE, X_PROPERTY_DELETE,
+    X_PROP_MODE_REPLACE, X_PROP_MODE_APPEND, MASK_PROPERTY_CHANGE, XA_ATOM, XA_INTEGER, XA_STRING
+from "linux_codec" import parseUriList
+
+/// The longest selection that is read.
+const MAX_READ = 64 << 20
+/// The wait for one step of another program, and for a whole transfer in parts. The loop stands still meanwhile.
+const STEP_NANOS = 1000000000
+const TRANSFER_NANOS = 5000000000
+/// The largest part of a transfer.
+const MAX_PART = 256 << 10
+/// A transfer whose reader has not taken a part for this long is dropped.
+const STALLED_NANOS = 10000000000
+
+/// Text on its way to another program in parts: each part is written when the reader deleted the one before.
+class Transfer {
+    requestor: u64
+    property: u64
+    target: u64
+    text: String
+    sent: usize
+    /// The time of the last part.
+    active: i64
+}
+
+/// What this program has on the clipboard.
+class Owner {
+    /// The hidden window that owns the selection.
+    window: u64
+    owned: bool
+    /// The server time at which the selection was taken.
+    time: u64
+    text: String
+    transfers: Vec<*Transfer>
+
+    fn drop(self) {
+        for t in self.transfers { delete *t }
+    }
+}
+
+global gOwner: *Owner = nil
+
+fn owner() -> *Owner {
+    if gOwner == nil { gOwner = new Owner() }
+    return gOwner
+}
+
+/// The connection closes: the selection and the window go with it.
+export fn forgetClipboard() {
+    if gOwner != nil { delete gOwner }
+    gOwner = nil
+}
+
+fn hiddenWindow(s: *X11State) -> u64 {
+    local w = XCreateSimpleWindow(s.display, s.root, 0, 0, 1, 1, 0, 0, 0)
+    XSelectInput(s.display, w, MASK_PROPERTY_CHANGE)
+    return w
+}
+
+/// True while this program owns the clipboard. The server is asked, because the event of the loss may still be coming.
+fn owns(s: *X11State) -> bool {
+    local o = owner()
+    return o.owned && XGetSelectionOwner(s.display, atomOf(Atom.Clipboard)) == o.window
+}
+
+// ---- writing --------------------------------------------------------------------------------------
+
+/// The time of the server now: that of the event which an empty addition to a property causes. 0 when no answer comes.
+fn serverTime(s: *X11State, win: u64) -> u64 {
+    local ev = emptyEvent()
+    local empty: u8 = 0
+    local property = atomOf(Atom.XlTime)
+    XChangeProperty(s.display, win, property, XA_STRING, 8, X_PROP_MODE_APPEND, &empty as *void, 0)
+    local deadline = sysMonotonicNanos() + STEP_NANOS
+    while waitForEvent(s, win, X_PROPERTY_NOTIFY, deadline, &ev) {
+        if evU64(ev.ptr(), 40) == property { return evU64(ev.ptr(), 48) }
+    }
+    return 0
+}
+
+/// Takes the clipboard with a copy of `text`.
+export fn writeText(text: str) -> bool {
+    local s = xs()
+    if s == nil { return false }
+    local o = owner()
+    if o.window == 0 { o.window = hiddenWindow(s) }
+    local time = serverTime(s, o.window)
+    if time == 0 { return false }
+    XSetSelectionOwner(s.display, atomOf(Atom.Clipboard), o.window, time)
+    if XGetSelectionOwner(s.display, atomOf(Atom.Clipboard)) != o.window { return false }
+    o.owned = true
+    o.time = time
+    o.text = String(text)
+    return true
+}
+
+export fn writeImage(image: *Image) -> bool { return false }
+
+/// Empties the clipboard, whoever owns it.
+export fn clear() -> bool {
+    local s = xs()
+    if s == nil { return false }
+    XSetSelectionOwner(s.display, atomOf(Atom.Clipboard), 0, X_CURRENT_TIME)
+    owner().owned = false
+    owner().text = String()
+    return XGetSelectionOwner(s.display, atomOf(Atom.Clipboard)) == 0
+}
+
+/// SelectionClear: another program took the selection. An event from before this program took it again does not count.
+export fn onSelectionClear(ev: *u8) {
+    if evU64(ev, 40) != atomOf(Atom.Clipboard) || owns(xs()) { return }
+    owner().owned = false
+    owner().text = String()
+}
+
+/// SelectionRequest: another program asks for the clipboard. The answer is a SelectionNotify; its property is
+/// 0 for a refusal.
+export fn onSelectionRequest(ev: *u8) {
+    local s = xs()
+    local requestor = evU64(ev, 40)
+    local target = evU64(ev, 56)
+    // A program older than ICCCM gives no property; the target then names it.
+    local property = evU64(ev, 64) != 0 ? evU64(ev, 64) : target
+    local served = evU64(ev, 48) == atomOf(Atom.Clipboard) && owner().owned && serve(s, requestor, property, target)
+    local reply = emptyEvent()
+    local p = reply.ptr()
+    evPutI32(p, 0, X_SELECTION_NOTIFY)
+    evPutU64(p, 32, requestor)
+    evPutU64(p, 40, evU64(ev, 48))
+    evPutU64(p, 48, target)
+    evPutU64(p, 56, served ? property : 0)
+    evPutU64(p, 64, evU64(ev, 72))
+    XSendEvent(s.display, requestor, 0, 0, p)
+    XFlush(s.display)
+}
+
+/// Writes the clipboard as `target` into the property of the requestor. False for a target that is not offered.
+fn serve(s: *X11State, requestor: u64, property: u64, target: u64) -> bool {
+    local o = owner()
+    local utf8 = atomOf(Atom.Utf8String)
+    local plain = atomOf(Atom.PlainUtf8)
+    if target == atomOf(Atom.Targets) {
+        local offered: [i64; 5] = [target as i64, atomOf(Atom.Timestamp) as i64, utf8 as i64, plain as i64, XA_STRING]
+        putLongs(requestor, property, XA_ATOM, &offered[0], 5)
+        return true
+    }
+    if target == atomOf(Atom.Timestamp) {
+        local time: [i64; 1] = [o.time as i64]
+        putLongs(requestor, property, XA_INTEGER, &time[0], 1)
+        return true
+    }
+    if target != utf8 && target != plain && target != XA_STRING { return false }
+    sendText(s, requestor, property, target, target == XA_STRING ? utf8ToLatin1(o.text.asStr()) : o.text.clone())
+    return true
+}
+
+fn partSize(s: *X11State) -> usize {
+    local most = maxPropertyBytes(s)
+    return most < MAX_PART ? most : MAX_PART
+}
+
+fn putPart(s: *X11State, requestor: u64, property: u64, target: u64, part: str) {
+    XChangeProperty(s.display, requestor, property, target, 8, X_PROP_MODE_REPLACE, part.ptr as *void, part.len as i32)
+}
+
+/// Writes the text at once when it fits, else announces a transfer: the property then has the type INCR and the size.
+fn sendText(s: *X11State, requestor: u64, property: u64, target: u64, text: String) {
+    if text.length() <= partSize(s) {
+        putPart(s, requestor, property, target, text.asStr())
+        return
+    }
+    dropStalled(s)
+    local size: [i64; 1] = [text.length() as i64]
+    local t = new Transfer()
+    t.requestor = requestor
+    t.property = property
+    t.target = target
+    t.text = text
+    t.active = sysMonotonicNanos()
+    owner().transfers.push(t)
+    XSelectInput(s.display, requestor, MASK_PROPERTY_CHANGE)
+    putLongs(requestor, property, atomOf(Atom.Incr), &size[0], 1)
+}
+
+/// PropertyNotify of a window that is not one of this program's: the reader of a transfer took a part; the next goes.
+export fn onForeignProperty(ev: *u8) {
+    local s = xs()
+    if evI32(ev, 56) != X_PROPERTY_DELETE || gOwner == nil { return }
+    for slot, i in gOwner.transfers {
+        local t = *slot
+        if t.requestor != evU64(ev, 32) || t.property != evU64(ev, 40) { continue }
+        local rest = t.text.length() - t.sent
+        local n = rest < partSize(s) ? rest : partSize(s)
+        // The part after the last one is empty, which ends the transfer.
+        putPart(s, t.requestor, t.property, t.target, view(t.text.asStr(), t.sent, n))
+        t.sent += n
+        t.active = sysMonotonicNanos()
+        if n == 0 { endTransfer(s, i) }
+        XFlush(s.display)
+        return
+    }
+}
+
+fn endTransfer(s: *X11State, i: usize) {
+    local t = owner().transfers.remove(i)
+    local more = false
+    for slot in owner().transfers {
+        local other = *slot
+        if other.requestor == t.requestor { more = true }
+    }
+    if !more { XSelectInput(s.display, t.requestor, 0) }
+    delete t
+}
+
+/// Drops the transfers whose reader is gone.
+fn dropStalled(s: *X11State) {
+    local now = sysMonotonicNanos()
+    local i: usize = 0
+    while i < owner().transfers.length() {
+        local t = *owner().transfers.get(i)
+        if now - t.active > STALLED_NANOS { endTransfer(s, i) } else { i += 1 }
+    }
+}
+
+// ---- reading --------------------------------------------------------------------------------------
+
+/// The text as UTF-8, or as Latin-1 from a program that has no other form.
+export fn readText() -> Option<String> {
+    local s = xs()
+    if s == nil { return Option.None }
+    // This program cannot answer a request of its own while it waits for the answer.
+    if owns(s) { return Option.Some(owner().text.clone()) }
+    local bytes = Vec<u8>()
+    if fetch(s, atomOf(Atom.Utf8String), &bytes) { return Option.Some(String(textOf(&bytes))) }
+    if fetch(s, XA_STRING, &bytes) { return Option.Some(latin1ToUtf8(textOf(&bytes))) }
+    return Option.None
+}
+
+export fn readFiles() -> Vec<String> {
+    local s = xs()
+    local bytes = Vec<u8>()
+    if s == nil || owns(s) || !fetch(s, atomOf(Atom.UriList), &bytes) { return Vec<String>() }
+    return parseUriList(textOf(&bytes))
+}
+
+export fn readImage() -> Option<Image> { return Option.None }
+
+fn textOf(bytes: *Vec<u8>) -> str { return bytes.isEmpty() ? "" : fromParts(bytes.get(0), bytes.length()) }
+
+/// Reads the clipboard as `target` into `out`. False when nobody owns it, the owner refuses, or it is too slow.
+/// Each request has its own window, so an answer that comes too late cannot be taken for that of the next request.
+fn fetch(s: *X11State, target: u64, out: *Vec<u8>) -> bool {
+    out.clear()
+    if XGetSelectionOwner(s.display, atomOf(Atom.Clipboard)) == 0 { return false }
+    local win = hiddenWindow(s)
+    defer XDestroyWindow(s.display, win)
+    local property = atomOf(Atom.XlSelection)
+    XConvertSelection(s.display, atomOf(Atom.Clipboard), target, property, win, X_CURRENT_TIME)
+    local start = sysMonotonicNanos()
+    local ev = emptyEvent()
+    if !waitForEvent(s, win, X_SELECTION_NOTIFY, start + STEP_NANOS, &ev) || evU64(ev.ptr(), 56) == 0 { return false }
+    local kind = takeBytes(win, property, out, MAX_READ)
+    if kind != atomOf(Atom.Incr) { return kind != 0 }
+    // Taking the announcement deleted it, which starts the transfer. The owner writes a part after each deletion.
+    while true {
+        local now = sysMonotonicNanos()
+        if now - start > TRANSFER_NANOS { return false }
+        if !waitForEvent(s, win, X_PROPERTY_NOTIFY, now + STEP_NANOS, &ev) { return false }
+        if evU64(ev.ptr(), 40) != property || evI32(ev.ptr(), 56) != X_PROPERTY_NEW_VALUE { continue }
+        local before = out.length()
+        if takeBytes(win, property, out, MAX_READ) == 0 { return false }
+        if out.length() == before { return true }
+    }
+    return false
+}
