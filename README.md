@@ -56,6 +56,31 @@ class App : ApplicationHandler {
 }
 ```
 
+A program with a loop of its own, such as a game, takes the events itself instead of calling `runApp`:
+
+```
+fn run(el: *EventLoop) {
+    while true {
+        while true {
+            switch el.pollEvent() {
+                case Option.Some(ev) {
+                    switch ev {
+                        case Event.Window(id, windowEvent) { handle(id, &windowEvent) }
+                        case Event.ExitRequested { return }
+                        default { }
+                    }
+                }
+                case Option.None { break }
+            }
+        }
+        step()
+    }
+}
+```
+
+`pollEvent` never waits. `waitEvent(timeoutNanos)` waits for an event that long, with -1 without a limit. Both give a window
+that asked for a redraw one `RedrawRequested` before the `None`. A window is made with `createWindow(&attrs)`.
+
 More in `examples/`: `window.xl` (one window), `multi_window.xl`, `input_logger.xl` (prints every event) and `desktop.xl`
 (menu bar, context menu, tray icon, Dock, clipboard, global shortcut).
 
@@ -65,7 +90,7 @@ Everything is exported from `src/index.xl`; the `index.xl` of each folder docume
 
 | Module | What it has |
 | --- | --- |
-| `loop` | `EventLoop`, `ActiveEventLoop`, `ApplicationHandler`, `ControlFlow`, `EventLoopProxy` |
+| `loop` | `EventLoop` with `runApp`, or `pollEvent` and `waitEvent` that return an `Event`; `ActiveEventLoop`, `ApplicationHandler`, `ControlFlow`, `EventLoopProxy` |
 | `window` | `Window`, `WindowAttributes`: size, position, state, title bar, icon, theme, transparency, material, level, parent |
 | `event` | `WindowEvent`, `DeviceEvent`, `AppEvent` |
 | `input` | `KeyCode`, `NamedKey`, `Key`, `Modifiers`, and `Accelerator` with `parseAccelerator(&String("CmdOrCtrl+Shift+K"))` |

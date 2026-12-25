@@ -30,8 +30,10 @@ struct WindowEntry {
 }
 
 class LoopState {
-    /// Delivers one message to the application; nil while no loop runs.
+    /// Delivers one message to the application; nil while no loop runs, and while the application pulls.
     deliver: fn(*Message)
+    /// The application takes the messages itself with `next`: every message is queued.
+    pulling: bool
     /// Says why the current iteration started.
     startCause: fn() -> StartCause
     /// The handler is running: new messages are queued.
@@ -66,10 +68,20 @@ export fn start(deliver: fn(*Message), startCause: fn() -> StartCause) {
     s.startPending = true
 }
 
+/// Starts queueing: every message waits for `next`.
+export fn startPulling() { state().pulling = true }
+
+/// Takes the oldest queued message.
+export fn next() -> Option<Message> { return state().queue.popFront() }
+
+/// True while a message waits for `next`.
+export fn messageQueued() -> bool { return !state().queue.isEmpty() }
+
 /// Ends delivery. Messages posted from now on are dropped.
 export fn stop() {
     local s = state()
     s.deliver = nil
+    s.pulling = false
     s.queue.clear()
 }
 
@@ -122,8 +134,8 @@ export fn endIteration() { state().startPending = true }
 
 fn post(m: Message) {
     local s = state()
-    if s.deliver == nil { return }
-    if s.busy {
+    if s.deliver == nil && !s.pulling { return }
+    if s.busy || s.pulling {
         s.queue.pushBack(m)
         return
     }

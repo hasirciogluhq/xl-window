@@ -53,6 +53,9 @@ as `backend.name(...)`.
 - `windowClosed(id)`: the platform destroyed the window without `Window.close`.
 - `requestExit()`, `exitRequested()`.
 
+A backend does not know who takes the events. `runApp` registers a handler with `start`, and an event goes to it at once.
+`pollEvent` calls `startPulling`: every event is queued then, and `next` takes the oldest.
+
 ## Contract of a backend
 
 The index is the contract: a backend exports each function the index calls, with that signature. These points are not
