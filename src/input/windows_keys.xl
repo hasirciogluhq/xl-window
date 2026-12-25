@@ -14,9 +14,6 @@ from "../platform/windows/state" import WinState, stillOpen
 from "../platform/windows/wide" import fromWide
 import * from "../platform/windows/win32"
 
-@library("user32") declare fn GetMessageTime() -> i32
-@library("user32") declare fn MapVirtualKeyW(code: u32, kind: u32) -> u32
-
 const WM_QUIT: u32 = 0x0012
 const PM_NOREMOVE: u32 = 0
 /// MapVirtualKeyW: a virtual key to its scan code, with the E0 or E1 prefix in the second byte.

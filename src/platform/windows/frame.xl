@@ -17,14 +17,6 @@ from "display" import readSystemTheme, monitorInfoOf, describeMonitor
 from "display_mode" import ModeChange
 import * from "win32"
 
-@library("user32") declare fn GetMenu(hwnd: *void) -> *void
-@library("gdi32") declare fn CreateRectRgn(left: i32, top: i32, right: i32, bottom: i32) -> *void
-@library("dwmapi") declare fn DwmEnableBlurBehindWindow(hwnd: *void, blur: *BlurBehind) -> i32
-
-/// DWM_BLURBEHIND (dwmapi.h).
-@repr(c)
-struct BlurBehind { flags: u32, enable: i32, region: *void, transitionOnMaximized: i32 }
-
 const DWM_BB_ENABLE: u32 = 1
 const DWM_BB_BLURREGION: u32 = 2
 

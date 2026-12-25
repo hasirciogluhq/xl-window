@@ -3,52 +3,10 @@
 
 from "std" import Option, String
 from "../image" import Color, rgb
-from "../platform/windows/com" import comInit, CoTaskMemFree, S_OK
+from "../platform/windows/com" import comInit, S_OK
 from "../platform/windows/messages" import atRelease, servicesReleased
 from "../platform/windows/wide" import toWide, fromWideZ, fullPath
 import * from "../platform/windows/win32"
-
-/// SHELLEXECUTEINFOW (shellapi.h), 112 bytes on x64.
-@repr(c)
-export struct ShellExecuteInfoW {
-    cbSize: u32
-    fMask: u32
-    hwnd: *void
-    lpVerb: *u16
-    lpFile: *u16
-    lpParameters: *u16
-    lpDirectory: *u16
-    nShow: i32
-    hInstApp: *void
-    lpIDList: *void
-    lpClass: *u16
-    hkeyClass: *void
-    dwHotKey: u32
-    hIcon: *void
-    hProcess: *void
-}
-
-/// LASTINPUTINFO (winuser.h).
-@repr(c)
-struct LastInputInfo { cbSize: u32, dwTime: u32 }
-
-/// REASON_CONTEXT (minwinbase.h) with a simple string: the union takes 24 bytes on x64, the string is its first word.
-@repr(c)
-export struct ReasonContext { version: u32, flags: u32, reason: *u16, rest: [usize; 2] }
-
-@library("shell32") declare fn ShellExecuteExW(info: *ShellExecuteInfoW) -> i32
-@library("shell32")
-declare fn SHParseDisplayName(name: *u16, ctx: *void, pidl: *void, attrsIn: u32, attrsOut: *u32) -> i32
-@library("shell32") declare fn SHOpenFolderAndSelectItems(folder: *void, count: u32, items: *void, flags: u32) -> i32
-@library("user32") declare fn MessageBeep(kind: u32) -> i32
-@library("user32") declare fn GetLastInputInfo(info: *LastInputInfo) -> i32
-@library("user32") declare fn EnumThreadWindows(tid: u32, proc: usize, param: isize) -> i32
-@library("kernel32") declare fn GetTickCount() -> u32
-@library("kernel32")
-declare fn GetUserPreferredUILanguages(flags: u32, count: *u32, buf: *u16, units: *u32) -> i32
-@library("kernel32") declare fn PowerCreateRequest(context: *ReasonContext) -> *void
-@library("kernel32") declare fn PowerSetRequest(request: *void, kind: i32) -> i32
-@library("dwmapi") declare fn DwmGetColorizationColor(color: *u32, opaque: *i32) -> i32
 
 /// No message box of the shell when the file cannot be opened: the caller gets false.
 const SEE_MASK_FLAG_NO_UI: u32 = 0x400

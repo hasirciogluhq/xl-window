@@ -17,10 +17,6 @@ const WM_HOTKEY = 0x0312
 const WS_EX_TOOLWINDOW = 0x00000080
 const MSGFLT_ALLOW = 1
 
-@library("user32") declare fn RegisterWindowMessageW(name: *u16) -> u32
-@library("user32")
-declare fn ChangeWindowMessageFilterEx(hwnd: *void, msg: u32, action: u32, status: *void) -> i32
-
 /// The window of the services, nil until `messageWindow` made it.
 global gMessageWindow: *void = nil
 /// The atom of its class, 0 while the class is not registered.

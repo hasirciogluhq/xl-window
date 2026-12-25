@@ -30,9 +30,6 @@ from "../input/windows_pen" import handlePointer
 import "../cursor/windows" as cursor
 import * from "../platform/windows/win32"
 
-@library("user32") declare fn SetTimer(hwnd: *void, id: usize, ms: u32, proc: *void) -> usize
-@library("user32") declare fn KillTimer(hwnd: *void, id: usize) -> i32
-
 /// The timer of the loops Windows runs itself, and its period: the shortest that SetTimer takes.
 const REDRAW_TIMER: usize = 1
 const REDRAW_PERIOD_MS: u32 = 10

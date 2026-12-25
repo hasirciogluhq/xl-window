@@ -8,12 +8,7 @@
 
 from "std" import Result
 from "messages" import atRelease, servicesReleased
-from "win32" import Guid
-
-@library("ole32") declare fn OleInitialize(reserved: *void) -> i32
-@library("ole32") declare fn OleUninitialize()
-@library("ole32") declare fn CoCreateInstance(clsid: *Guid, outer: *void, ctx: u32, iid: *Guid, obj: *void) -> i32
-@library("ole32") export declare fn CoTaskMemFree(p: *void)
+from "win32" import Guid, OleInitialize, OleUninitialize, CoCreateInstance
 
 /// The GUID {a-b-c-hhhh-hhhhhhhhhhhh}, with the last two groups in `tail` as they are written.
 export fn guid(a: u32, b: u16, c: u16, tail: u64) -> Guid {

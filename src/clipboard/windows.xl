@@ -14,21 +14,6 @@ from "../platform/windows/messages" import messageWindow
 from "../platform/windows/wide" import toWide, copyWide, fromWide
 import * from "../platform/windows/win32"
 
-@library("user32") declare fn OpenClipboard(owner: *void) -> i32
-@library("user32") declare fn CloseClipboard() -> i32
-@library("user32") declare fn EmptyClipboard() -> i32
-@library("user32") declare fn SetClipboardData(format: u32, mem: *void) -> *void
-@library("user32") declare fn GetClipboardData(format: u32) -> *void
-@library("user32") declare fn RegisterClipboardFormatW(name: *u16) -> u32
-@library("kernel32") declare fn GlobalAlloc(flags: u32, bytes: usize) -> *void
-@library("kernel32") declare fn GlobalLock(mem: *void) -> *void
-@library("kernel32") declare fn GlobalUnlock(mem: *void) -> i32
-@library("kernel32") declare fn GlobalSize(mem: *void) -> usize
-@library("kernel32") declare fn GlobalFree(mem: *void) -> *void
-@library("kernel32") declare fn Sleep(ms: u32)
-@library("shlwapi") declare fn SHCreateMemStream(bytes: *u8, size: u32) -> *void
-@library("windowscodecs") declare fn WICConvertBitmapSource(format: *Guid, source: *void, out: *void) -> i32
-
 const CF_UNICODETEXT: u32 = 13
 const CF_HDROP: u32 = 15
 const CF_DIBV5: u32 = 17
@@ -48,35 +33,6 @@ const SLOT_GET_FRAME: usize = 13
 const SLOT_GET_SIZE: usize = 3
 const SLOT_COPY_PIXELS: usize = 7
 const PNG_SIGNATURE: [u8; 8] = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]
-
-/// BITMAPV5HEADER (wingdi.h), 124 bytes.
-@repr(c)
-export struct BitmapV5Header {
-    bV5Size: u32
-    bV5Width: i32
-    bV5Height: i32
-    bV5Planes: u16
-    bV5BitCount: u16
-    bV5Compression: u32
-    bV5SizeImage: u32
-    bV5XPelsPerMeter: i32
-    bV5YPelsPerMeter: i32
-    bV5ClrUsed: u32
-    bV5ClrImportant: u32
-    bV5RedMask: u32
-    bV5GreenMask: u32
-    bV5BlueMask: u32
-    bV5AlphaMask: u32
-    bV5CSType: u32
-    bV5Endpoints: [u8; 36]
-    bV5GammaRed: u32
-    bV5GammaGreen: u32
-    bV5GammaBlue: u32
-    bV5Intent: u32
-    bV5ProfileData: u32
-    bV5ProfileSize: u32
-    bV5Reserved: u32
-}
 
 // ---- the clipboard ------------------------------------------------------------------------------------------------
 

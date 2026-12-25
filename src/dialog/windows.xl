@@ -6,14 +6,11 @@
 
 from "std" import Vec, String, Option, Result
 from "../error" import OsError
-from "../platform/windows/com" import guid, createObject, comSlot, comRelease, CoTaskMemFree, S_OK
+from "../platform/windows/com" import guid, createObject, comSlot, comRelease, S_OK
 from "../platform/windows/messages" import hwndOf
 from "../platform/windows/wide" import toWide, fromWideZ, fullPath
 import * from "../platform/windows/win32"
 from "index" import MessageDialog, MessageChoice, MessageButtons, MessageLevel, FileDialog, FileFilter
-
-@library("user32") declare fn MessageBoxW(hwnd: *void, text: *u16, caption: *u16, kind: u32) -> i32
-@library("shell32") declare fn SHCreateItemFromParsingName(path: *u16, ctx: *void, iid: *Guid, item: *void) -> i32
 
 // MessageBoxW (winuser.h).
 const MB_OK: u32 = 0x0
@@ -56,10 +53,6 @@ const FOS_NOREADONLYRETURN: u32 = 0x8000
 const SIGDN_FILESYSPATH: u32 = 0x80058000
 /// 0x800704C7, HRESULT_FROM_WIN32(ERROR_CANCELLED): the user closed the dialog.
 const HRESULT_CANCELLED: i32 = -2147023673
-
-/// COMDLG_FILTERSPEC (shtypes.h).
-@repr(c)
-struct ComdlgFilterSpec { pszName: *u16, pszSpec: *u16 }
 
 /// What a file dialog asks for.
 export enum Ask: i32 { File, Files, Folder, SaveAs }

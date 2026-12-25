@@ -15,18 +15,6 @@ from "../shortcut/windows" import vkOfKey, modifiersNow
 from "index" import Menu, MenuEntry, MenuCommand, StandardAction
 import * from "../platform/windows/win32"
 
-@library("user32") declare fn GetMenu(hwnd: *void) -> *void
-@library("user32") declare fn CreatePopupMenu() -> *void
-@library("user32") declare fn CreateMenu() -> *void
-@library("user32") declare fn AppendMenuW(menu: *void, flags: u32, id: usize, text: *u16) -> i32
-@library("user32") declare fn ModifyMenuW(menu: *void, id: u32, flags: u32, newId: usize, text: *u16) -> i32
-@library("user32") declare fn DestroyMenu(menu: *void) -> i32
-@library("user32") declare fn SetMenu(hwnd: *void, menu: *void) -> i32
-@library("user32") declare fn DrawMenuBar(hwnd: *void) -> i32
-@library("user32") declare fn CheckMenuItem(menu: *void, id: u32, flags: u32) -> u32
-@library("user32")
-declare fn TrackPopupMenuEx(menu: *void, flags: u32, x: i32, y: i32, hwnd: *void, params: *void) -> i32
-
 const MF_STRING: u32 = 0x0000
 const MF_POPUP: u32 = 0x0010
 const MF_SEPARATOR: u32 = 0x0800

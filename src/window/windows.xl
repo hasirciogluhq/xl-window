@@ -36,8 +36,6 @@ import "windows_show" as show
 import "../input/windows_ime" as ime
 import "../cursor/windows" as cursor
 
-@library("user32") declare fn RedrawWindow(hwnd: *void, rect: *WinRect, region: *void, flags: u32) -> i32
-
 /// RedrawWindow: erase the client area now, and paint it again (winuser.h).
 const RDW_INVALIDATE: u32 = 0x0001
 const RDW_ERASE: u32 = 0x0004

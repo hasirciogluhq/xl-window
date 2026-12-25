@@ -18,39 +18,6 @@ from "../platform/windows/wide" import copyWide
 import * from "../platform/windows/win32"
 from "index" import TrayRect
 
-/// The sizes of szTip, szInfo and szInfoTitle in units, the NUL included. Longer text is cut between characters.
-const TIP_UNITS = 128
-const INFO_UNITS = 256
-const TITLE_UNITS = 64
-
-/// NOTIFYICONDATAW (shellapi.h), 976 bytes on x64.
-@repr(c)
-export struct NotifyIconDataW {
-    cbSize: u32
-    hWnd: *void
-    uID: u32
-    uFlags: u32
-    uCallbackMessage: u32
-    hIcon: *void
-    szTip: [u16; TIP_UNITS]
-    dwState: u32
-    dwStateMask: u32
-    szInfo: [u16; INFO_UNITS]
-    /// A union with uTimeout, which Windows no longer reads.
-    uVersion: u32
-    szInfoTitle: [u16; TITLE_UNITS]
-    dwInfoFlags: u32
-    guidItem: [u8; 16]
-    hBalloonIcon: *void
-}
-
-/// NOTIFYICONIDENTIFIER (shellapi.h), 40 bytes on x64.
-@repr(c)
-export struct NotifyIconIdentifier { cbSize: u32, hWnd: *void, uID: u32, guidItem: [u8; 16] }
-
-@library("shell32") declare fn Shell_NotifyIconW(message: u32, data: *NotifyIconDataW) -> i32
-@library("shell32") declare fn Shell_NotifyIconGetRect(id: *NotifyIconIdentifier, rect: *WinRect) -> i32
-
 const NIM_ADD: u32 = 0
 const NIM_MODIFY: u32 = 1
 const NIM_DELETE: u32 = 2

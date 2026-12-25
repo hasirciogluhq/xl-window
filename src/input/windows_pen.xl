@@ -1,5 +1,5 @@
-// The pen of a Windows tablet or touch screen: WM_POINTER* as `WindowEvent.Pen`. The messages go on to DefWindowProcW, which
-// makes the mouse messages of them, so a program that knows no pen can be used with one.
+// The pen of a Windows tablet or touch screen: WM_POINTER* as `WindowEvent.Pen`. The messages go on to DefWindowProcW,
+// which makes the mouse messages of them, so a program that knows no pen can be used with one.
 
 from "std" import Option
 from "../dpi" import PhysicalPositionF64

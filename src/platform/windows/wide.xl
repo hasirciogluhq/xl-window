@@ -2,8 +2,7 @@
 
 from "std" import Vec, String, fromParts
 from "text" import utf8ToUtf16, utf16ToUtf8
-
-@library("kernel32") declare fn GetFullPathNameW(path: *u16, cap: u32, out: *u16, filePart: *void) -> u32
+from "win32" import GetFullPathNameW
 
 /// `text` as UTF-16 with a NUL at the end; pass `.get(0)` to a W function. A NUL inside `text` ends it for Windows.
 export fn toWide(text: *String) -> Vec<u16> {

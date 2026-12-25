@@ -48,7 +48,10 @@ while IFS= read -r file; do
   esac
   tests+=("$file")
 done < <(grep -rl '^@test fn' src | sort)
-if xl test --test ${flags[@]+"${flags[@]}"} "${tests[@]}"; then
+# The programs of the Windows backend share the clipboard and the global shortcuts of the desktop, so they run one by one.
+jobs=()
+[ $system != windows ] || jobs=(-j 1)
+if xl test --test ${jobs[@]+"${jobs[@]}"} ${flags[@]+"${flags[@]}"} "${tests[@]}"; then
   echo "ok   [unit tests]"
 else
   echo "FAIL [unit tests]"; fail=1
