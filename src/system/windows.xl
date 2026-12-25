@@ -44,7 +44,6 @@ declare fn SHParseDisplayName(name: *u16, ctx: *void, pidl: *void, attrsIn: u32,
 @library("user32") declare fn GetLastInputInfo(info: *LastInputInfo) -> i32
 @library("user32") declare fn EnumThreadWindows(tid: u32, proc: usize, param: isize) -> i32
 @library("kernel32") declare fn GetTickCount() -> u32
-@library("kernel32") declare fn CloseHandle(h: *void) -> i32
 @library("kernel32")
 declare fn GetUserPreferredUILanguages(flags: u32, count: *u32, buf: *u16, units: *u32) -> i32
 @library("kernel32") declare fn PowerCreateRequest(context: *ReasonContext) -> *void

@@ -9,7 +9,7 @@
 
 from "std" import Vec, String, Option, Result
 from "../image" import Image, MAX_IMAGE_SIDE
-from "../platform/windows/com" import Guid, guid, createObject, comSlot, comRelease, S_OK
+from "../platform/windows/com" import guid, createObject, comSlot, comRelease, S_OK
 from "../platform/windows/messages" import messageWindow
 from "../platform/windows/wide" import toWide, copyWide, fromWide
 import * from "../platform/windows/win32"

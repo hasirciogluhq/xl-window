@@ -3,7 +3,7 @@
 // A callback borrows its event: the texts in it (key text, IME text, a dropped file path) go with
 // the event when the callback returns. `clone()` a text to keep it.
 
-from "std" import String
+from "std" import Option, String
 from "dpi" import PhysicalSize, PhysicalPosition, PhysicalPositionF64
 from "input/keyboard" import PhysicalKey, Key, KeyLocation, Modifiers
 from "platform/names" import memberName
@@ -49,6 +49,28 @@ export struct Touch {
     force: f64
     /// Stays the same for the whole life of one finger on the surface.
     id: u64
+}
+
+/// How far a pen leans from upright, in degrees from -90 to 90: `x` to the right, `y` towards the user.
+export struct PenTilt { x: f64, y: f64 }
+
+/// A pen on or above the surface.
+export struct Pen {
+    device: DeviceId
+    /// `Started` when the tip touches the surface and `Ended` when it leaves it; `Moved` for the rest, also above it.
+    phase: TouchPhase
+    /// The tip touches the surface.
+    inContact: bool
+    location: PhysicalPositionF64
+    /// From 0.0 to 1.0. `None`, as for `tilt` and `rotation`, when the pen does not measure it.
+    pressure: Option<f64>
+    tilt: Option<PenTilt>
+    /// The turn around its own axis in degrees, clockwise from 0 to 359.
+    rotation: Option<f64>
+    /// The user holds the end with the eraser, or its button.
+    eraser: bool
+    /// The button on the side is held.
+    barrelButton: bool
 }
 
 /// Input method (IME) events, for composed text such as Chinese, Japanese or Korean.
@@ -127,6 +149,8 @@ export enum WindowEvent {
     RotationGesture(DeviceId, f32, TouchPhase)
     /// A touch screen event.
     Touch(Touch)
+    /// A pen event (Windows). The pen also moves the cursor and clicks, as a mouse does.
+    Pen(Pen)
     /// The scale factor changed (the window moved to another monitor, or the user changed the
     /// display settings). The size is the new inner size the platform suggests.
     ScaleFactorChanged(f64, PhysicalSize)
@@ -142,6 +166,7 @@ export enum WindowEvent {
 /// cursor position.
 @memberName
 export enum DeviceEvent {
+    /// The device was plugged in (Windows); also sent for each one that is there when the loop starts.
     Added
     Removed
     /// Relative mouse motion, in unaccelerated device units where the platform has them.
@@ -175,7 +200,48 @@ export enum AppEvent {
     OpenUrl(String)
     /// Monitors were added, removed or changed.
     MonitorsChanged
+    /// The system is about to sleep (Windows). It waits about two seconds for the callback.
+    SystemSuspended
+    /// The system woke up (Windows).
+    SystemResumed
 }
+
+/// Identifies a gamepad while it is connected.
+export struct GamepadId { id: u64 }
+
+/// A button of a gamepad. The four in the right half are named by their place: `South` is A on an Xbox pad.
+@memberName
+export enum GamepadButton: i32 {
+    South, East, West, North
+    LeftShoulder, RightShoulder
+    /// A press on the stick.
+    LeftStick, RightStick
+    Back, Start
+    DpadUp, DpadDown, DpadLeft, DpadRight
+}
+
+/// The sticks go from -1.0 to 1.0, right and up positive, and the triggers from 0.0 to 1.0.
+@memberName
+export enum GamepadAxis: i32 { LeftX, LeftY, RightX, RightY, LeftTrigger, RightTrigger }
+
+/// An event of a gamepad.
+@memberName
+export enum GamepadEvent {
+    Connected
+    Disconnected
+    Button(GamepadButton, ElementState)
+    /// The new position of an axis. A stick at rest is seldom at exactly 0.0.
+    Axis(GamepadAxis, f64)
+}
+
+/// The name of a gamepad event, for logs.
+export fn gamepadEventName(ev: *GamepadEvent) -> String { return nameOfGamepadEvent(ev) }
+
+/// The name of a gamepad button ("South", "DpadUp").
+export fn gamepadButtonName(b: GamepadButton) -> String { return nameOfGamepadButton(&b) }
+
+/// The name of a gamepad axis ("LeftX").
+export fn gamepadAxisName(a: GamepadAxis) -> String { return nameOfGamepadAxis(&a) }
 
 /// The name of an application event, for logs.
 export fn appEventName(ev: *AppEvent) -> String { return nameOfAppEvent(ev) }

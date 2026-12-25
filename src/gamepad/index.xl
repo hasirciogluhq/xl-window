@@ -1,0 +1,23 @@
+// Gamepads. They tell what happens with `ApplicationHandler.gamepadEvent` or `Event.Gamepad`: a pad that is there when the
+// loop starts sends `Connected` first. Input comes only while a window of the program is in front; when none is, held
+// buttons are released and the axes go back to 0.
+//
+// Windows has them through XInput, up to four. The other platforms have none yet: no events, and `rumbleGamepad` is
+// unsupported.
+
+from "std" import Result, String
+from "../error" import OsError, unsupported
+from "../event" import GamepadId
+#if os == "windows"
+import "windows" as backend
+#endif
+
+/// Runs the motors of a gamepad until the next call, 0.0 to 1.0 each: `strong` is the low, heavy one and `weak` the high,
+/// light one. 0.0 for both stops them.
+export fn rumbleGamepad(id: GamepadId, strong: f64, weak: f64) -> Result<(), OsError> {
+#if os == "windows"
+    return backend.rumble(id, strong, weak)
+#else
+    return Result.Err(unsupported(String("gamepads are not supported on this platform")))
+#endif
+}

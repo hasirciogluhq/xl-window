@@ -1,0 +1,75 @@
+// The pen of a Windows tablet or touch screen: WM_POINTER* as `WindowEvent.Pen`. The messages go on to DefWindowProcW, which
+// makes the mouse messages of them, so a program that knows no pen can be used with one.
+
+from "std" import Option
+from "../dpi" import PhysicalPositionF64
+from "../event" import WindowEvent, Pen, PenTilt, TouchPhase
+from "windows_raw" import deviceIdOf
+from "../platform/windows/state" import WinState
+import * from "../platform/windows/win32"
+
+const PT_PEN: u32 = 3
+const POINTER_FLAG_INCONTACT: u32 = 0x00000004
+const POINTER_FLAG_CANCELED: u32 = 0x00008000
+const PEN_FLAG_BARREL: u32 = 0x00000001
+const PEN_FLAG_INVERTED: u32 = 0x00000002
+const PEN_FLAG_ERASER: u32 = 0x00000004
+const PEN_MASK_PRESSURE: u32 = 0x00000001
+const PEN_MASK_ROTATION: u32 = 0x00000002
+const PEN_MASK_TILT: u32 = 0x0000000C
+const MOST_PRESSURE: f64 = 1024.0
+
+/// WM_POINTERDOWN, WM_POINTERUPDATE, WM_POINTERUP and WM_POINTERCAPTURECHANGED. Nothing for a pointer that is no pen.
+export fn handlePointer(st: *WinState, msg: u32, wp: usize) {
+    local id = (wp & 0xFFFF) as u32
+    local kind: u32 = 0
+    if GetPointerType(id, &kind) == 0 || kind != PT_PEN { return }
+    local empty: [u64; 15] = [0; 15]
+    local info = &empty[0] as *void as *PointerPenInfoW
+    if GetPointerPenInfo(id, info) == 0 { return }
+
+    local phase = TouchPhase.Moved
+    switch msg {
+        case WM_POINTERDOWN {
+            phase = TouchPhase.Started
+            st.penDown = Option.Some(id)
+        }
+        case WM_POINTERUP {
+            phase = (info.pointer.flags & POINTER_FLAG_CANCELED) != 0 ? TouchPhase.Cancelled : TouchPhase.Ended
+            st.penDown = Option.None
+        }
+        case WM_POINTERCAPTURECHANGED {
+            // After the end of a stroke it says nothing new.
+            if st.penDown.isNone() { return }
+            phase = TouchPhase.Cancelled
+            st.penDown = Option.None
+        }
+        default { }
+    }
+    st.input.emit(WindowEvent.Pen(penOf(st, info, phase)))
+}
+
+fn penOf(st: *WinState, info: *PointerPenInfoW, phase: TouchPhase) -> Pen {
+    local origin = WinPoint { x: 0, y: 0 }
+    ClientToScreen(st.hwnd, &origin)
+    local mask = info.penMask
+    local pressure: Option<f64> = Option.None
+    if (mask & PEN_MASK_PRESSURE) != 0 { pressure = Option.Some((info.pressure as f64) / MOST_PRESSURE) }
+    local tilt: Option<PenTilt> = Option.None
+    if (mask & PEN_MASK_TILT) != 0 { tilt = Option.Some(PenTilt { x: info.tiltX as f64, y: info.tiltY as f64 }) }
+    local rotation: Option<f64> = Option.None
+    if (mask & PEN_MASK_ROTATION) != 0 { rotation = Option.Some(info.rotation as f64) }
+    return Pen {
+        device: deviceIdOf(info.pointer.sourceDevice),
+        phase: phase,
+        inContact: (info.pointer.flags & POINTER_FLAG_INCONTACT) != 0,
+        location: PhysicalPositionF64 {
+            x: (info.pointer.pixel.x - origin.x) as f64, y: (info.pointer.pixel.y - origin.y) as f64
+        },
+        pressure: pressure,
+        tilt: tilt,
+        rotation: rotation,
+        eraser: (info.penFlags & (PEN_FLAG_INVERTED | PEN_FLAG_ERASER)) != 0,
+        barrelButton: (info.penFlags & PEN_FLAG_BARREL) != 0
+    }
+}

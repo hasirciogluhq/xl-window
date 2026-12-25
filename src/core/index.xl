@@ -8,7 +8,7 @@
 // Everything here runs on the thread of the event loop, except `requestWake`.
 
 from "std" import Vec, Deque, Option
-from "../event" import WindowEvent, DeviceEvent, AppEvent, StartCause
+from "../event" import WindowEvent, DeviceEvent, GamepadEvent, AppEvent, StartCause
 
 /// One callback of the application, as data.
 export enum Message {
@@ -17,6 +17,8 @@ export enum Message {
     Window(u64, WindowEvent)
     /// The device id and the event.
     Device(u64, DeviceEvent)
+    /// The gamepad id and the event.
+    Gamepad(u64, GamepadEvent)
     App(AppEvent)
 }
 
@@ -153,6 +155,8 @@ export fn windowEvent(id: u64, ev: WindowEvent) { post(Message.Window(id, ev)) }
 /// Delivers raw input of `device` (0 when the backend cannot tell devices apart).
 export fn deviceEvent(device: u64, ev: DeviceEvent) { post(Message.Device(device, ev)) }
 
+export fn gamepadEvent(id: u64, ev: GamepadEvent) { post(Message.Gamepad(id, ev)) }
+
 /// Delivers an event that belongs to no window (a menu, the tray, a global shortcut).
 export fn appEvent(ev: AppEvent) { post(Message.App(ev)) }
 
@@ -282,7 +286,7 @@ fn record(m: *Message) {
             // Posted while the handler runs: they come after this callback.
             windowEvent(1, WindowEvent.Focused(true))
         }
-        case Message.Device { gLog.append("?") }
+        case Message.Device, Message.Gamepad { gLog.append("?") }
         case Message.Window(id, ev) {
             switch ev {
                 case WindowEvent.RedrawRequested {

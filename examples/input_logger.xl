@@ -11,7 +11,8 @@ from "std/str/num" import toI64
 from "../src" import EventLoop, ActiveEventLoop, ApplicationHandler, Window, WindowId, WindowEvent,
     DeviceEvent, DeviceId, AppEvent, StartCause, windowAttributes, logical, Key, KeyEvent, PhysicalKey, KeyCode, ElementState,
     MouseScrollDelta, Ime, ControlFlow, Fullscreen, CursorIcon, CURSOR_ICON_COUNT, CursorGrabMode, Theme, RawWindowHandle,
-    appEventName, keyCodeName, namedKeyName, mouseButtonName
+    GamepadId, GamepadEvent, appEventName, gamepadEventName, gamepadButtonName, gamepadAxisName, keyCodeName, namedKeyName,
+    mouseButtonName
 
 class Logger : ApplicationHandler {
     window: *Window
@@ -112,6 +113,10 @@ class Logger : ApplicationHandler {
             case WindowEvent.PinchGesture(_, d, phase) { println("PinchGesture {} phase {}", d, phase as i64) }
             case WindowEvent.RotationGesture(_, d, phase) { println("RotationGesture {} phase {}", d as f64, phase as i64) }
             case WindowEvent.Touch(t) { println("Touch id {} at ({}, {}) phase {}", t.id, t.location.x, t.location.y, t.phase as i64) }
+            case WindowEvent.Pen(pen) {
+                println("Pen at ({}, {}) phase {} pressure {} eraser {}", pen.location.x, pen.location.y, pen.phase as i64,
+                    pen.pressure.unwrapOr(-1.0), pen.eraser)
+            }
             case WindowEvent.ScaleFactorChanged(s, size) { println("ScaleFactorChanged {} suggested {}x{}", s, size.width as u64, size.height as u64) }
             case WindowEvent.ThemeChanged(t) { println("ThemeChanged {}", t == Theme.Dark ? "dark" : "light") }
             case WindowEvent.Occluded(o) { println("Occluded {}", o) }
@@ -174,7 +179,19 @@ class Logger : ApplicationHandler {
             }
             case DeviceEvent.Button(b, s) { println("[device {}] Button {} {}", device.id, b as u64, s == ElementState.Pressed ? "pressed" : "released") }
             case DeviceEvent.MouseWheel(_) { println("[device {}] MouseWheel", device.id) }
+            case DeviceEvent.Added { println("[device {}] Added", device.id) }
+            case DeviceEvent.Removed { println("[device {}] Removed", device.id) }
             default { }
+        }
+    }
+
+    override fn gamepadEvent(self, el: *ActiveEventLoop, id: GamepadId, ev: *GamepadEvent) {
+        switch *ev {
+            case GamepadEvent.Connected, GamepadEvent.Disconnected { println("[gamepad {}] {}", id.id, gamepadEventName(ev)) }
+            case GamepadEvent.Button(b, s) {
+                println("[gamepad {}] {} {}", id.id, gamepadButtonName(b), s == ElementState.Pressed ? "pressed" : "released")
+            }
+            case GamepadEvent.Axis(a, value) { println("[gamepad {}] {} {}", id.id, gamepadAxisName(a), value) }
         }
     }
 

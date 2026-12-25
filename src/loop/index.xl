@@ -17,7 +17,7 @@ from "std" import Vec, Option, Result, Box
 import "../core" as core
 from "../core" import Message
 from "../error" import OsError
-from "../event" import WindowEvent, DeviceEvent, AppEvent, DeviceId, StartCause, Theme
+from "../event" import WindowEvent, DeviceEvent, GamepadEvent, AppEvent, DeviceId, GamepadId, StartCause, Theme
 from "../handle" import RawDisplayHandle
 from "../monitor" import MonitorInfo
 import "../monitor" as monitor
@@ -49,6 +49,8 @@ export enum Event {
     Window(WindowId, WindowEvent)
     /// Raw device input.
     Device(DeviceId, DeviceEvent)
+    /// An event of a gamepad.
+    Gamepad(GamepadId, GamepadEvent)
     /// An event of no window: a menu item, the tray, a global shortcut, the activation of the application.
     App(AppEvent)
     /// An `EventLoopProxy` woke the loop.
@@ -73,6 +75,9 @@ export class ApplicationHandler {
 
     /// Raw device input.
     virtual fn deviceEvent(self, el: *ActiveEventLoop, device: DeviceId, ev: *DeviceEvent) { }
+
+    /// An event of the gamepad `id`.
+    virtual fn gamepadEvent(self, el: *ActiveEventLoop, id: GamepadId, ev: *GamepadEvent) { }
 
     /// An event of no window: a menu item, the tray, a global shortcut, the activation of the application.
     virtual fn appEvent(self, el: *ActiveEventLoop, ev: *AppEvent) { }
@@ -158,6 +163,7 @@ fn deliver(m: *Message) {
         case Message.Start(cause) { el.handler.newEvents(el, cause) }
         case Message.Window(id, ev) { el.handler.windowEvent(el, WindowId { id: id }, &ev) }
         case Message.Device(id, ev) { el.handler.deviceEvent(el, DeviceId { id: id }, &ev) }
+        case Message.Gamepad(id, ev) { el.handler.gamepadEvent(el, GamepadId { id: id }, &ev) }
         case Message.App(ev) { el.handler.appEvent(el, &ev) }
     }
 }
@@ -186,6 +192,7 @@ fn eventOf(m: Message) -> Option<Event> {
         case Message.Start(_) { return Option.None }
         case Message.Window(id, ev) { return Option.Some(Event.Window(WindowId { id: id }, ev)) }
         case Message.Device(id, ev) { return Option.Some(Event.Device(DeviceId { id: id }, ev)) }
+        case Message.Gamepad(id, ev) { return Option.Some(Event.Gamepad(GamepadId { id: id }, ev)) }
         case Message.App(ev) { return Option.Some(Event.App(ev)) }
     }
 }

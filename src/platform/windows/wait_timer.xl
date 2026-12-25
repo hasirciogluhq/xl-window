@@ -1,0 +1,34 @@
+// The timer that ends the wait of the event loop. The timeout of a wait function counts in ticks of the system clock, up to
+// 16 ms late; a high resolution timer is exact to about half a millisecond without changing the clock of the system.
+
+import * from "win32"
+
+const CREATE_WAITABLE_TIMER_HIGH_RESOLUTION: u32 = 0x00000002
+/// The rights to set the timer and to wait for it (winnt.h).
+const TIMER_MODIFY_STATE: u32 = 0x0002
+const SYNCHRONIZE: u32 = 0x00100000
+/// A due time counts in these.
+const NANOS_PER_UNIT: i64 = 100
+
+/// A waitable timer that is given back when it is dropped.
+export class WaitTimer {
+    handle: *void
+
+    /// Without a high resolution timer, which Windows has since version 1803, `start` returns false.
+    fn init(self) {
+        self.handle = CreateWaitableTimerExW(nil, nil, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+            TIMER_MODIFY_STATE | SYNCHRONIZE)
+    }
+
+    fn drop(self) {
+        if self.handle != nil { CloseHandle(self.handle) }
+    }
+
+    /// Signals the handle once, `nanos` from now. False when the timer cannot be used.
+    fn start(self, nanos: i64) -> bool {
+        if self.handle == nil { return false }
+        // A negative time is relative. Rounded up, so that the wait never ends early.
+        local due = -(nanos / NANOS_PER_UNIT + 1)
+        return SetWaitableTimer(self.handle, &due, 0, nil, nil, 0) != 0
+    }
+}

@@ -15,6 +15,7 @@ as `backend.name(...)`.
 | `window` | `Window` and its attributes |
 | `input` | `InputState`: every rule about keyboard, mouse and focus events; backends only read native events |
 | `input/keymap` | pure key tables: native key code to `KeyCode` |
+| `gamepad` | the gamepads; the pump of the loop polls them |
 | `cursor`, `monitor`, `theme` | the mouse cursor, the monitors, light and dark |
 | `menu`, `tray`, `dock` | menu bar and context menus, tray icons, Dock and task bar |
 | `dialog`, `clipboard`, `shortcut`, `notification`, `system` | one desktop service each |
@@ -46,7 +47,7 @@ as `backend.name(...)`.
 
 ## Core functions a backend calls
 
-- `windowEvent(id, ev)`, `deviceEvent(device, ev)`, `appEvent(ev)`: deliver an event. Safe inside a native callback at any
+- `windowEvent(id, ev)`, `deviceEvent(device, ev)`, `gamepadEvent(id, ev)`, `appEvent(ev)`: deliver an event. Safe inside a native callback at any
   time: while the handler runs, the event is queued.
 - `requestRedraw(id)`: the platform asked for a repaint. `redrawNow(id)`: sends a pending redraw at once, for a platform
   that runs its own loop during a live resize.
@@ -78,6 +79,14 @@ of `Window`.
   `destroy` closes the `InputState` and puts the record on a list that the next `pump` and `shutdown` free. Code that goes
   on after sending an event MUST NOT touch the native window without checking that the record is still open.
 - A `Window` may be destroyed after `shutdown`.
+
+## Windows
+
+- The Win32 declarations are in `platform/windows/win32.xl`. A struct is `@repr(c)` and a `staticAssert` holds its size.
+- What the system gives back is a class with `drop`: `FileDrops` (the OLE drop target), `ModeChange` (the video mode),
+  `WaitTimer`, `Gamepads`. The window record holds the first two until WM_DESTROY.
+- The message-only window of the loop gets what belongs to no window: raw input, devices, sleep, display changes.
+- An API that Windows 10 1607 does not have is taken with `GetProcAddress`; without it the feature is `unsupported`.
 
 ## Rules for the events
 

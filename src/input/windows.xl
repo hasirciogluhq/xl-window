@@ -1,31 +1,16 @@
-// Mouse, touch, raw motion, dropped files and focus of a Windows window. The window procedure calls these with the
-// wParam and the lParam of its message; each reads the native data and calls `InputState`, which keeps the rules. The
-// keyboard is in windows_keys.xl, the input method in windows_ime.xl.
+// Mouse, touch and focus of a Windows window. The window procedure calls these with the wParam and the lParam of its
+// message; each reads the native data and calls `InputState`, which keeps the rules. The keyboard is in windows_keys.xl,
+// the input method in windows_ime.xl, the pen in windows_pen.xl and the raw input in windows_raw.xl.
 
-import "../core" as core
 from "../dpi" import PhysicalPositionF64
-from "../event" import WindowEvent, DeviceEvent, DeviceId, MouseButton, MouseScrollDelta, TouchPhase, Touch
-from "index" import elementState
+from "../event" import WindowEvent, DeviceId, MouseButton, MouseScrollDelta, TouchPhase, Touch
 from "windows_keys" import syncModifiers
 from "../platform/windows/state" import WinState, clientSize, stillOpen
-from "../platform/windows/wide" import fromWide, zeroUnits
 import * from "../platform/windows/win32"
 import "../cursor/windows" as cursor
 
 /// The contacts read from one WM_TOUCH; digitizers report ten or fewer for most screens.
 const MOST_CONTACTS: usize = 32
-
-/// RAWMOUSE (winuser.h) as offsets into a RAWINPUT, after its header of 24 bytes.
-const RAW_FLAGS: usize = 24
-const RAW_BUTTON_FLAGS: usize = 28
-const RAW_BUTTON_DATA: usize = 30
-const RAW_LAST_X: usize = 36
-const RAW_LAST_Y: usize = 40
-
-/// The button bits of RAWMOUSE: two for each of the five buttons, the press first, then the wheels.
-const RAW_BUTTONS: u32 = 5
-const RI_MOUSE_WHEEL: u32 = 0x0400
-const RI_MOUSE_HWHEEL: u32 = 0x0800
 
 /// WM_SETFOCUS and WM_KILLFOCUS. The modifiers that are already down are told before `Focused(true)`; `InputState`
 /// resets them before `Focused(false)`.
@@ -101,7 +86,7 @@ export fn handleButton(st: *WinState, msg: u32, wp: usize) {
 }
 
 /// A wheel distance in lines: one notch is 120 units.
-fn notches(delta: i32) -> f32 { return (delta as f32) / (WHEEL_DELTA as f32) }
+export fn notches(delta: i32) -> f32 { return (delta as f32) / (WHEEL_DELTA as f32) }
 
 /// WM_MOUSEWHEEL and WM_MOUSEHWHEEL. Windows counts a tilt to the right as positive; the event wants the direction the
 /// content moves, which is the other one.
@@ -112,53 +97,7 @@ export fn handleWheel(st: *WinState, msg: u32, wp: usize) {
     st.input.wheel(delta, TouchPhase.Moved)
 }
 
-/// WM_INPUT: the motion, the buttons and the wheel of the mouse as device events. A device with absolute coordinates (a
-/// tablet, a remote desktop) has no motion to tell. The loop asks for the input of the mouse only, and gets it while a
-/// window of the program has the focus.
-export fn handleRawInput(lp: isize) {
-    // RAWINPUT holds pointers, so the buffer has their alignment.
-    local raw: [u64; 32] = [0; 32]
-    local size: u32 = 256
-    local got = GetRawInputData(lp as usize, RID_INPUT, &raw[0] as *void, &size, RAW_HEADER_SIZE)
-    if got == 0xFFFFFFFF || got < RAW_LAST_Y as u32 + 4 { return }
-    local base = &raw[0] as usize
-    if (base as *u32)[0] != RIM_TYPEMOUSE { return }
-
-    local dx = ((base + RAW_LAST_X) as *i32)[0]
-    local dy = ((base + RAW_LAST_Y) as *i32)[0]
-    local absolute = (((base + RAW_FLAGS) as *u16)[0] & MOUSE_MOVE_ABSOLUTE) != 0
-    if !absolute && (dx != 0 || dy != 0) { core.deviceEvent(0, DeviceEvent.MouseMotion(dx as f64, dy as f64)) }
-
-    local flags = ((base + RAW_BUTTON_FLAGS) as *u16)[0] as u32
-    for b in 0..RAW_BUTTONS {
-        local press = 1 as u32 << (b * 2)
-        if (flags & press) != 0 { core.deviceEvent(0, DeviceEvent.Button(b, elementState(true))) }
-        if (flags & (press << 1)) != 0 { core.deviceEvent(0, DeviceEvent.Button(b, elementState(false))) }
-    }
-    local lines = notches(((base + RAW_BUTTON_DATA) as *i16)[0] as i32)
-    if (flags & RI_MOUSE_WHEEL) != 0 {
-        core.deviceEvent(0, DeviceEvent.MouseWheel(MouseScrollDelta.LineDelta(0.0, lines)))
-    }
-    if (flags & RI_MOUSE_HWHEEL) != 0 {
-        core.deviceEvent(0, DeviceEvent.MouseWheel(MouseScrollDelta.LineDelta(-lines, 0.0)))
-    }
-}
-
-// ---- files and touch --------------------------------------------------------------------------
-
-/// WM_DROPFILES: one `DroppedFile` for each path. `InputState` sends nothing more once a callback closed the window.
-export fn handleDrop(st: *WinState, wp: usize) {
-    local drop = wp as *void
-    local count = DragQueryFileW(drop, 0xFFFFFFFF, nil, 0)
-    for i in 0..count {
-        // The length comes without the NUL that the copy gets.
-        local len = DragQueryFileW(drop, i, nil, 0) as usize
-        local path = zeroUnits(len + 1)
-        DragQueryFileW(drop, i, path.get(0), (len + 1) as u32)
-        st.input.emit(WindowEvent.DroppedFile(fromWide(path.get(0), len)))
-    }
-    DragFinish(drop)
-}
+// ---- touch ------------------------------------------------------------------------------------
 
 /// WM_TOUCH: one `Touch` for each contact. The message is not passed on, so Windows makes no mouse messages of it.
 export fn handleTouch(st: *WinState, wp: usize, lp: isize) {

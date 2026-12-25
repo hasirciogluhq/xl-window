@@ -92,10 +92,11 @@ Everything is exported from `src/index.xl`; the `index.xl` of each folder docume
 | --- | --- |
 | `loop` | `EventLoop` with `runApp`, or `pollEvent` and `waitEvent` that return an `Event`; `ActiveEventLoop`, `ApplicationHandler`, `ControlFlow`, `EventLoopProxy` |
 | `window` | `Window`, `WindowAttributes`: size, position, state, title bar, icon, theme, transparency, material, level, parent |
-| `event` | `WindowEvent`, `DeviceEvent`, `AppEvent` |
+| `event` | `WindowEvent`, `DeviceEvent`, `GamepadEvent`, `AppEvent` |
 | `input` | `KeyCode`, `NamedKey`, `Key`, `Modifiers`, and `Accelerator` with `parseAccelerator(&String("CmdOrCtrl+Shift+K"))` |
 | `cursor` | `CursorIcon`, `CursorGrabMode`; the window has the functions, also for a cursor image |
-| `monitor`, `theme` | `availableMonitors`, `primaryMonitor`, `systemTheme` |
+| `gamepad` | `rumbleGamepad`; the events come to `ApplicationHandler.gamepadEvent` or as `Event.Gamepad` |
+| `monitor`, `theme` | `availableMonitors`, `primaryMonitor`, `videoModes`, `systemTheme` |
 | `menu` | `Menu`, `StandardAction`, `setAppMenu`, `setWindowMenu`, `showContextMenu`, `setMenuItem*` |
 | `tray` | `createTrayIcon`, `TrayIcon`: the menu bar on macOS, the notification area on Windows |
 | `dock` | `setDockIcon`, `setDockBadge`, `setDockProgress`, `setDockMenu`, `setDockVisible`, `setTaskbarOverlay` |
@@ -132,7 +133,12 @@ Rules that hold on every platform:
 | Title bar style `Overlay` | yes | no | no |
 | Background material | yes | Windows 11 22H2 | no |
 | `CursorGrabMode.Confined` | no | yes | yes |
-| `HoveredFile` | yes | no, only `DroppedFile` | yes |
+| Files dragged onto a window | yes | yes | yes |
+| Pen: pressure, tilt, eraser | no | yes | no |
+| Gamepads | no | XInput, up to four, with rumble | no |
+| A `DeviceId` for each mouse | no | yes, in `DeviceEvent` | no |
+| Exclusive fullscreen (`setExclusiveFullscreen`) | no | yes | no |
+| `SystemSuspended`, `SystemResumed` | no | yes | no |
 
 macOS:
 
@@ -143,7 +149,12 @@ macOS:
 Windows:
 
 - While the user moves or resizes a window or has a menu open, Windows runs its own loop. Events and redraws go on;
-  `aboutToWait`, `proxyWakeUp` and `WaitUntil` wait until it ends.
+  `aboutToWait`, `proxyWakeUp`, `WaitUntil` and the gamepads wait until it ends.
+- A pen sends `WindowEvent.Pen` and also moves the cursor and clicks, so a program that ignores the event can be used with
+  one.
+- Exclusive fullscreen takes one of the `videoModes` of a monitor. The user's mode comes back, and the window is minimized,
+  while another program is in front.
+- `WaitUntil` is exact to about half a millisecond from Windows 10 1803 on, and up to 16 ms late before it.
 - A window with a parent is minimized and destroyed with it. A key pressed with Alt has no text.
 
 Linux:
@@ -155,8 +166,7 @@ Linux:
 - The scale factor (`Xft.dpi`) and the theme (`GTK_THEME`) are read, but their changes are not reported.
 - Transparency is chosen when the window is created.
 
-Not on any platform: exclusive fullscreen (a change of the video mode), a choice of monitor for fullscreen, and pen
-pressure. `suspended` and `memoryWarning` are never called.
+Not on any platform: a choice of monitor for fullscreen. `suspended` and `memoryWarning` are never called.
 
 ## Building
 

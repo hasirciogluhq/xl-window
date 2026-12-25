@@ -6,7 +6,7 @@
 
 from "std" import Vec, String, Option, Result
 from "../error" import OsError
-from "../platform/windows/com" import Guid, guid, createObject, comSlot, comRelease, CoTaskMemFree, S_OK
+from "../platform/windows/com" import guid, createObject, comSlot, comRelease, CoTaskMemFree, S_OK
 from "../platform/windows/messages" import hwndOf
 from "../platform/windows/wide" import toWide, fromWideZ, fullPath
 import * from "../platform/windows/win32"

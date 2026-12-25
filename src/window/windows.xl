@@ -10,7 +10,7 @@
 // - setBackgroundColor ignores the alpha of the colour.
 // - A window with a parent is also minimized and destroyed with it.
 // - Locked clips the cursor to one pixel; the motion comes as DeviceEvent.MouseMotion.
-// - HoveredFile and HoveredFileCancelled are not sent (they need an OLE drop target); DroppedFile is.
+// - No file can be dropped when the application made the thread of the loop a multithreaded COM apartment.
 
 from "std" import Option, Result, String
 from "../dpi" import Size, Position, PhysicalSize, PhysicalPosition, LogicalPosition, logical, positionToPhysical
@@ -18,15 +18,16 @@ from "../error" import OsError, osError
 from "../event" import Theme
 from "../handle" import RawWindowHandle
 from "../image" import Image, Color
-from "../monitor" import MonitorInfo
+from "../monitor" import MonitorInfo, VideoMode
 from "index" import WindowAttributes, Fullscreen, WindowLevel, UserAttentionType, TitlebarStyle, BackgroundMaterial,
     TabbingMode
 from "../platform/windows/state" import WinState, newRecord, liveOf, retireRecord, scaleOf, clientSize, zeroRect,
     loopWindow
 from "../platform/windows/frame" import computeStyle, applyStyle, applyEnabledButtons, setClientSize, clampToLimits,
-    applyLevel, enterFullscreen, leaveFullscreen, applyLayered, applyTransparent, applyFrameMargins, applyMaterial,
+    applyLevel, enterFullscreen, enterExclusive, leaveFullscreen, applyLayered, applyTransparent, applyFrameMargins, applyMaterial,
     resolveTheme, extentOf, isFrameless, isFullscreen
 from "../platform/windows/display" import monitorInfoOf, applyDarkMode
+from "../platform/windows/drop_target" import acceptFiles
 from "../platform/windows/icon" import iconOf
 from "../platform/windows/wide" import toWide, fromWide, zeroUnits
 import * from "../platform/windows/win32"
@@ -73,7 +74,7 @@ export fn create(attrs: *WindowAttributes, id: u64) -> Result<*void, OsError> {
         return Result.Err(OsError { code: code, message: String("CreateWindowExW failed") })
     }
     ime.detachIme(st)
-    DragAcceptFiles(hwnd, 1)
+    st.drops = acceptFiles(st)
     RegisterTouchWindow(hwnd, 0)
     applyDarkMode(hwnd, st.theme)
     applyEnabledButtons(st)
@@ -434,6 +435,12 @@ export fn setFullscreen(native: *void, mode: Fullscreen) {
     local st = liveOf(native)
     if st == nil { return }
     if mode == Fullscreen.Windowed { leaveFullscreen(st) } else { enterFullscreen(st, mode) }
+}
+
+export fn setExclusiveFullscreen(native: *void, mode: *VideoMode) -> Result<(), OsError> {
+    local st = liveOf(native)
+    if st == nil { return Result.Err(osError(String("the window is closed"))) }
+    return enterExclusive(st, mode)
 }
 
 export fn fullscreen(native: *void) -> Fullscreen {

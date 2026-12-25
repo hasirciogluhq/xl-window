@@ -1,0 +1,252 @@
+// The gamepads of Windows, through XInput. XInput has no events, so the pump of the loop calls `poll` and waits no longer
+// than `pollInterval`. A slot without a pad is slow to ask, so the slots are looked through only at the start and after a
+// device came or went (`devicesChanged`), a few times: XInput knows of a new pad a moment later than Windows.
+
+from "std" import Option, Result, String
+import "../core" as core
+from "../error" import OsError, unsupported
+from "../event" import GamepadId, GamepadEvent, GamepadButton, GamepadAxis
+from "../input" import elementState
+from "../platform/windows/wide" import toWide
+import * from "../platform/windows/win32"
+
+/// XUSER_MAX_COUNT.
+const SLOTS: usize = 4
+const ERROR_SUCCESS: u32 = 0
+const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x00000800
+const DBT_DEVTYP_DEVICEINTERFACE: u32 = 5
+/// RegisterDeviceNotificationW: devices of every kind, because pads come with drivers of several.
+const DEVICE_NOTIFY_ALL_INTERFACE_CLASSES: u32 = 0x00000004
+
+/// Between two looks at a connected pad: the most a USB pad reports is every 4 to 8 ms.
+const POLL_NANOS: i64 = 8000000
+/// Between two looks through all slots, and how many of them follow a change.
+const SCAN_NANOS: i64 = 300000000
+const SCANS: u32 = 4
+
+/// The highest value of a trigger, a stick and a motor.
+const TRIGGER_MOST: f64 = 255.0
+const STICK_MOST: f64 = 32767.0
+const MOTOR_MOST: f64 = 65535.0
+
+type GetState = fn(c)(u32, *XInputState) -> u32
+type SetState = fn(c)(u32, *XInputVibration) -> u32
+
+/// One bit of XINPUT_GAMEPAD.wButtons.
+struct ButtonBit { bit: u16, button: GamepadButton }
+
+const BUTTONS: [ButtonBit; 14] = [
+    ButtonBit { bit: 0x0001, button: GamepadButton.DpadUp },
+    ButtonBit { bit: 0x0002, button: GamepadButton.DpadDown },
+    ButtonBit { bit: 0x0004, button: GamepadButton.DpadLeft },
+    ButtonBit { bit: 0x0008, button: GamepadButton.DpadRight },
+    ButtonBit { bit: 0x0010, button: GamepadButton.Start },
+    ButtonBit { bit: 0x0020, button: GamepadButton.Back },
+    ButtonBit { bit: 0x0040, button: GamepadButton.LeftStick },
+    ButtonBit { bit: 0x0080, button: GamepadButton.RightStick },
+    ButtonBit { bit: 0x0100, button: GamepadButton.LeftShoulder },
+    ButtonBit { bit: 0x0200, button: GamepadButton.RightShoulder },
+    ButtonBit { bit: 0x1000, button: GamepadButton.South },
+    ButtonBit { bit: 0x2000, button: GamepadButton.East },
+    ButtonBit { bit: 0x4000, button: GamepadButton.West },
+    ButtonBit { bit: 0x8000, button: GamepadButton.North }
+]
+
+struct Pad {
+    connected: bool
+    rumbling: bool
+    /// What the events so far say.
+    told: XInputGamepad
+}
+
+/// XInput and the notification of new devices.
+class Gamepads {
+    library: *void
+    getState: GetState
+    setState: SetState
+    notification: *void
+    pads: [Pad; SLOTS]
+    scansLeft: u32
+    nextScan: i64
+
+    /// Ends the rumble too: the motors would run on.
+    fn drop(self) {
+        if self.library == nil { return }
+        if self.notification != nil { UnregisterDeviceNotification(self.notification) }
+        for i in 0..SLOTS {
+            if self.pads[i].rumbling { self.vibrate(i as u32, 0.0, 0.0) }
+        }
+        FreeLibrary(self.library)
+    }
+
+    fn vibrate(self, slot: u32, strong: f64, weak: f64) -> u32 {
+        local set = self.setState
+        local motors = XInputVibration { low: motorSpeed(strong), high: motorSpeed(weak) }
+        return set(slot, &motors)
+    }
+
+    /// Reads the pad of a slot and sends what changed. True when it sent something.
+    fn read(self, slot: usize, inFront: bool) -> bool {
+        local pad = &self.pads[slot]
+        local state = XInputState { packet: 0, pad: atRest() }
+        local get = self.getState
+        local there = get(slot as u32, &state) == ERROR_SUCCESS
+        if !there && !pad.connected { return false }
+        local id = slot as u64
+        local arrived = there && !pad.connected
+        if arrived {
+            pad.connected = true
+            pad.told = atRest()
+            core.gamepadEvent(id, GamepadEvent.Connected)
+        }
+        local changed = tell(id, pad, there && inFront ? state.pad : atRest())
+        if there { return arrived || changed }
+        pad.connected = false
+        pad.rumbling = false
+        core.gamepadEvent(id, GamepadEvent.Disconnected)
+        return true
+    }
+}
+
+/// The pads while the loop runs; nil otherwise and on a system without XInput.
+global gGamepads: *Gamepads = nil
+
+/// Loads XInput. `window` gets WM_DEVICECHANGE when a device comes or goes.
+export fn start(window: *void) {
+    local library = loadSystemLibrary(String("xinput1_4.dll"))
+    if library == nil { library = loadSystemLibrary(String("xinput9_1_0.dll")) }
+    if library == nil { return }
+    local get = GetProcAddress(library, "XInputGetState")
+    local set = GetProcAddress(library, "XInputSetState")
+    if get == 0 || set == 0 {
+        FreeLibrary(library)
+        return
+    }
+    local filter = DeviceInterfaceFilter {
+        size: sizeOf(DeviceInterfaceFilter) as u32,
+        deviceType: DBT_DEVTYP_DEVICEINTERFACE,
+        reserved: 0,
+        classGuid: Guid { data1: 0, data2: 0, data3: 0, data4: [0; 8] },
+        name: 0
+    }
+    local none = Pad { connected: false, rumbling: false, told: atRest() }
+    gGamepads = new Gamepads {
+        library: library,
+        getState: get as GetState,
+        setState: set as SetState,
+        notification: RegisterDeviceNotificationW(window, &filter, DEVICE_NOTIFY_ALL_INTERFACE_CLASSES),
+        pads: [none; SLOTS],
+        scansLeft: 1,
+        nextScan: 0
+    }
+}
+
+export fn stop() {
+    if gGamepads == nil { return }
+    delete gGamepads
+    gGamepads = nil
+}
+
+fn loadSystemLibrary(name: String) -> *void {
+    return LoadLibraryExW(toWide(&name).get(0), nil, LOAD_LIBRARY_SEARCH_SYSTEM32)
+}
+
+/// WM_DEVICECHANGE: the slots are looked through from the next `poll` on.
+export fn devicesChanged() {
+    if gGamepads == nil { return }
+    gGamepads.scansLeft = SCANS
+    gGamepads.nextScan = 0
+}
+
+/// How long the loop may wait before the next `poll`, `None` when only a message can bring news.
+export fn pollInterval(now: i64) -> Option<i64> {
+    local all = gGamepads
+    if all == nil { return Option.None }
+    if inFront() {
+        for i in 0..SLOTS {
+            if all.pads[i].connected { return Option.Some(POLL_NANOS) }
+        }
+    }
+    if all.scansLeft == 0 { return Option.None }
+    return Option.Some(all.nextScan > now ? all.nextScan - now : 0)
+}
+
+/// Reads the connected pads, and every slot when a look through them is due. True when it sent an event.
+export fn poll(now: i64) -> bool {
+    local all = gGamepads
+    if all == nil { return false }
+    local scan = all.scansLeft > 0 && now >= all.nextScan
+    if scan {
+        all.scansLeft -= 1
+        all.nextScan = now + SCAN_NANOS
+    }
+    local front = inFront()
+    local sent = false
+    for i in 0..SLOTS {
+        if (scan || all.pads[i].connected) && all.read(i, front) { sent = true }
+    }
+    return sent
+}
+
+export fn rumble(id: GamepadId, strong: f64, weak: f64) -> Result<(), OsError> {
+    local all = gGamepads
+    if all == nil { return Result.Err(unsupported(String("XInput is not available"))) }
+    if id.id >= SLOTS as u64 { return Result.Err(notConnected(0)) }
+    local status = all.vibrate(id.id as u32, strong, weak)
+    if status != ERROR_SUCCESS { return Result.Err(notConnected(status as i64)) }
+    all.pads[id.id as usize].rumbling = strong > 0.0 || weak > 0.0
+    return Result.Ok(())
+}
+
+fn notConnected(code: i64) -> OsError { return OsError { code: code, message: String("the gamepad is not connected") } }
+
+/// 0.0 to 1.0 as XINPUT_VIBRATION has it; what lies outside is held to it.
+fn motorSpeed(level: f64) -> u16 {
+    if !(level > 0.0) { return 0 }
+    return (level >= 1.0 ? MOTOR_MOST : level * MOTOR_MOST) as u16
+}
+
+/// A window of this program is the one in front.
+fn inFront() -> bool {
+    local process: u32 = 0
+    GetWindowThreadProcessId(GetForegroundWindow(), &process)
+    return process == GetCurrentProcessId()
+}
+
+/// A pad nobody touches.
+fn atRest() -> XInputGamepad {
+    return XInputGamepad { buttons: 0, leftTrigger: 0, rightTrigger: 0, leftX: 0, leftY: 0, rightX: 0, rightY: 0 }
+}
+
+/// Sends the differences between what was told of the pad and `now`. True when there was one.
+fn tell(id: u64, pad: *Pad, now: XInputGamepad) -> bool {
+    local before = pad.told
+    pad.told = now
+    local changed = before.buttons ^ now.buttons
+    for b in BUTTONS {
+        if (changed & b.bit) != 0 {
+            core.gamepadEvent(id, GamepadEvent.Button(b.button, elementState((now.buttons & b.bit) != 0)))
+        }
+    }
+    local moved = tellAxis(id, GamepadAxis.LeftX, stick(before.leftX), stick(now.leftX))
+    if tellAxis(id, GamepadAxis.LeftY, stick(before.leftY), stick(now.leftY)) { moved = true }
+    if tellAxis(id, GamepadAxis.RightX, stick(before.rightX), stick(now.rightX)) { moved = true }
+    if tellAxis(id, GamepadAxis.RightY, stick(before.rightY), stick(now.rightY)) { moved = true }
+    if tellAxis(id, GamepadAxis.LeftTrigger, trigger(before.leftTrigger), trigger(now.leftTrigger)) { moved = true }
+    if tellAxis(id, GamepadAxis.RightTrigger, trigger(before.rightTrigger), trigger(now.rightTrigger)) { moved = true }
+    return moved || changed != 0
+}
+
+fn tellAxis(id: u64, axis: GamepadAxis, before: f64, now: f64) -> bool {
+    if before == now { return false }
+    core.gamepadEvent(id, GamepadEvent.Axis(axis, now))
+    return true
+}
+
+/// A stick position as -1.0 to 1.0. The lowest value is one further from 0 than the highest.
+fn stick(value: i16) -> f64 {
+    local position = (value as f64) / STICK_MOST
+    return position < -1.0 ? -1.0 : position
+}
+
+fn trigger(value: u8) -> f64 { return (value as f64) / TRIGGER_MOST }

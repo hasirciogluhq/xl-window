@@ -1,0 +1,161 @@
+// Raw input of the mice as device events: motion without acceleration, buttons and wheel, with a `DeviceId` for each mouse.
+// It goes to the window of the loop while a window of the program is in front.
+//
+// A mouse with a high report rate sends thousands of these messages in a second. So each WM_INPUT also takes what is
+// waiting behind it, with one call.
+
+from "std" import Vec, String
+import "../core" as core
+from "../event" import DeviceEvent, DeviceId, MouseScrollDelta
+from "index" import elementState
+from "windows" import notches
+from "../platform/windows/wide" import fromWide, zeroUnits
+import * from "../platform/windows/win32"
+
+/// The generic desktop page and its mouse (hidusage.h).
+const HID_PAGE_GENERIC: u16 = 0x01
+const HID_USAGE_MOUSE: u16 = 0x02
+/// RegisterRawInputDevices: ends the input of the device; tells when one comes or goes (winuser.h).
+const RIDEV_REMOVE: u32 = 0x00000001
+const RIDEV_DEVNOTIFY: u32 = 0x00002000
+const RIDI_DEVICENAME: u32 = 0x20000007
+const GIDC_ARRIVAL: usize = 1
+/// What GetRawInputData, GetRawInputBuffer and GetRawInputDeviceInfoW return for a failure.
+const FAILED: u32 = 0xFFFFFFFF
+
+/// The button bits of RAWMOUSE: two for each of the five buttons, the press first, then the wheels.
+const RAW_BUTTONS: u32 = 5
+const RI_MOUSE_WHEEL: u32 = 0x0400
+const RI_MOUSE_HWHEEL: u32 = 0x0800
+
+/// 8 KiB for the waiting input, in words because RAWINPUT holds pointers: about 170 reports.
+const BUFFER_WORDS: usize = 1024
+
+/// A device that was seen. It keeps its id when it is plugged in again, because its name stays the same.
+struct RawDevice {
+    /// Nil while it is unplugged.
+    handle: *void
+    name: String
+}
+
+/// The devices; the id is the place in the list, from 1. Nil while there are none.
+global gDevices: *Vec<RawDevice> = nil
+
+/// Starts the raw input of the mice. `window` gets WM_INPUT and WM_INPUT_DEVICE_CHANGE.
+export fn start(window: *void) { listenToMice(RIDEV_DEVNOTIFY, window) }
+
+export fn stop() {
+    listenToMice(RIDEV_REMOVE, nil)
+    if gDevices != nil { delete gDevices }
+    gDevices = nil
+}
+
+fn listenToMice(flags: u32, window: *void) {
+    local mouse = RawInputDeviceW {
+        usUsagePage: HID_PAGE_GENERIC, usUsage: HID_USAGE_MOUSE, dwFlags: flags, hwndTarget: window
+    }
+    RegisterRawInputDevices(&mouse, 1, sizeOf(RawInputDeviceW) as u32)
+}
+
+// ---- devices ----------------------------------------------------------------------------------
+
+/// The id of the device behind `handle`. 0 for input that no device made, such as SendInput, and for a device without a
+/// name.
+export fn deviceIdOf(handle: *void) -> DeviceId {
+    if handle == nil { return DeviceId { id: 0 } }
+    if gDevices == nil { gDevices = new Vec<RawDevice>() }
+    for d, i in gDevices {
+        if d.handle == handle { return DeviceId { id: i as u64 + 1 } }
+    }
+    local name = nameOf(handle)
+    if name.length() == 0 { return DeviceId { id: 0 } }
+    for d, i in gDevices {
+        if d.name == name {
+            d.handle = handle
+            return DeviceId { id: i as u64 + 1 }
+        }
+    }
+    gDevices.push(RawDevice { handle: handle, name: name })
+    return DeviceId { id: gDevices.length() as u64 }
+}
+
+/// The interface name of the device, empty when Windows does not tell.
+fn nameOf(handle: *void) -> String {
+    local size: u32 = 0
+    if GetRawInputDeviceInfoW(handle, RIDI_DEVICENAME, nil, &size) == FAILED || size == 0 { return String() }
+    local units = zeroUnits(size as usize + 1)
+    local got = GetRawInputDeviceInfoW(handle, RIDI_DEVICENAME, units.get(0) as *void, &size)
+    if got == FAILED { return String() }
+    // The count has the NUL in it on some versions and not on others.
+    local length: usize = 0
+    while *units.get(length) != 0 { length += 1 }
+    return fromWide(units.get(0), length)
+}
+
+/// WM_INPUT_DEVICE_CHANGE. It also comes for each mouse that is there at the start.
+export fn handleDeviceChange(wp: usize, lp: isize) {
+    local handle = lp as usize as *void
+    if wp == GIDC_ARRIVAL {
+        local arrived = deviceIdOf(handle)
+        if arrived.id != 0 { core.deviceEvent(arrived.id, DeviceEvent.Added) }
+        return
+    }
+    if gDevices == nil { return }
+    for d, i in gDevices {
+        if d.handle == handle {
+            // Windows may give the handle to another device.
+            d.handle = nil
+            core.deviceEvent(i as u64 + 1, DeviceEvent.Removed)
+            return
+        }
+    }
+}
+
+// ---- input ------------------------------------------------------------------------------------
+
+/// WM_INPUT, with the input that waits behind it.
+export fn handleRawInput(lp: isize) {
+    local first = RawMouseInput {
+        header: RawInputHeader { kind: 0, size: 0, device: nil, wParam: 0 },
+        mouse: RawMouse { flags: 0, buttonFlags: 0, rawButtons: 0, lastX: 0, lastY: 0, extra: 0 }
+    }
+    local size = sizeOf(RawMouseInput) as u32
+    local header = sizeOf(RawInputHeader) as u32
+    if GetRawInputData(lp as usize, RID_INPUT, &first as *void, &size, header) != FAILED { sendInput(&first) }
+
+    local buffer: [u64; BUFFER_WORDS] = [0; BUFFER_WORDS]
+    size = (BUFFER_WORDS * 8) as u32
+    local count = GetRawInputBuffer(&buffer[0] as *void, &size, header)
+    if count == FAILED { return }
+    local at = &buffer[0] as usize
+    for i in 0..count {
+        local input = at as *RawMouseInput
+        // NEXTRAWINPUTBLOCK: the blocks stand at multiples of 8.
+        at += (input.header.size as usize + 7) & ~7
+        sendInput(input)
+    }
+}
+
+/// Sends the events of one report. A device with absolute coordinates (a tablet, a remote desktop) has no motion to tell.
+fn sendInput(input: *RawMouseInput) {
+    if input.header.kind != RIM_TYPEMOUSE { return }
+    local id = deviceIdOf(input.header.device).id
+    local mouse = input.mouse
+    if (mouse.flags & MOUSE_MOVE_ABSOLUTE) == 0 && (mouse.lastX != 0 || mouse.lastY != 0) {
+        core.deviceEvent(id, DeviceEvent.MouseMotion(mouse.lastX as f64, mouse.lastY as f64))
+    }
+    // The low half has the flags, the high half the distance of the wheel.
+    local flags = mouse.buttonFlags & 0xFFFF
+    for b in 0..RAW_BUTTONS {
+        local press = 1 as u32 << (b * 2)
+        if (flags & press) != 0 { core.deviceEvent(id, DeviceEvent.Button(b, elementState(true))) }
+        if (flags & (press << 1)) != 0 { core.deviceEvent(id, DeviceEvent.Button(b, elementState(false))) }
+    }
+    local lines = notches((mouse.buttonFlags >> 16) as u16 as i16 as i32)
+    if (flags & RI_MOUSE_WHEEL) != 0 {
+        core.deviceEvent(id, DeviceEvent.MouseWheel(MouseScrollDelta.LineDelta(0.0, lines)))
+    }
+    if (flags & RI_MOUSE_HWHEEL) != 0 {
+        core.deviceEvent(id, DeviceEvent.MouseWheel(MouseScrollDelta.LineDelta(-lines, 0.0)))
+    }
+}
