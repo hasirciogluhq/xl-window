@@ -129,8 +129,8 @@ fn actionOf(on: bool) -> i64 {
     // Auto-repeat comes as repeated KeyPress events, so a key release is always a release.
     XkbSetDetectableAutoRepeat(d, 1, nil)
 
-    // The visual of the root window: the one an opaque window uses.
-    local attrs: [u64; 15] = [0; 15]
+    // The visual of the root window: the one an opaque window uses. XWindowAttributes is 136 bytes (LP64), `visual` at 24.
+    local attrs: [u64; 17] = [0; 17]
     if XGetWindowAttributes(d, s.root, &attrs[0] as *void) != 0 {
         s.rootVisualId = evU32(attrs[3] as *u8, 8) as u64
     }
