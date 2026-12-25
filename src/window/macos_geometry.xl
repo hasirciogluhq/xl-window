@@ -1,0 +1,68 @@
+// The size and position of a macOS window. The library reports physical pixels from the top-left corner of
+// the primary screen; AppKit works in points from its bottom-left corner. These functions convert between the
+// two for one window.
+
+from "std" import Option
+from "../dpi" import Position, Size, PhysicalSize, PhysicalPosition, LogicalSize, positionToLogical, sizeToLogical
+from "../platform/macos/objc" import NSPoint, NSSize, sel, msgRetRect, msgRectRetRect
+from "../platform/macos/screens" import primaryScreenHeight, screenScale, screenAt, mainScreenScale, toPx, toPxU
+from "macos_record" import MacWindow
+
+/// Physical pixels per point of the screen the window is on.
+export fn scaleOf(w: *MacWindow) -> f64 { return screenScale(w.ns) }
+
+/// The client area in physical pixels.
+export fn innerSizeOf(w: *MacWindow) -> PhysicalSize {
+    local b = msgRetRect(w.view, sel("frame"))
+    local s = scaleOf(w)
+    return PhysicalSize { width: toPxU(b.width, s), height: toPxU(b.height, s) }
+}
+
+/// The frame in physical pixels.
+export fn outerSizeOf(w: *MacWindow) -> PhysicalSize {
+    local f = msgRetRect(w.ns, sel("frame"))
+    local s = scaleOf(w)
+    return PhysicalSize { width: toPxU(f.width, s), height: toPxU(f.height, s) }
+}
+
+/// The top-left corner of the frame, in physical pixels from the top-left of the primary screen.
+export fn outerPositionOf(w: *MacWindow) -> PhysicalPosition {
+    local f = msgRetRect(w.ns, sel("frame"))
+    local s = scaleOf(w)
+    return PhysicalPosition { x: toPx(f.x, s), y: toPx(primaryScreenHeight() - (f.y + f.height), s) }
+}
+
+/// The top-left corner of the client area, in physical pixels from the top-left of the primary screen.
+export fn innerPositionOf(w: *MacWindow) -> PhysicalPosition {
+    local f = msgRetRect(w.ns, sel("frame"))
+    local c = msgRectRetRect(w.ns, sel("contentRectForFrameRect:"), f)
+    local s = scaleOf(w)
+    return PhysicalPosition { x: toPx(c.x, s), y: toPx(primaryScreenHeight() - (c.y + c.height), s) }
+}
+
+/// The scale factor a new window is measured in: the one of the screen its position is on, else the main screen's.
+export fn scaleForNew(position: Option<Position>) -> f64 {
+    switch position {
+        case Option.Some(p) {
+            local screen = screenAt(p)
+            if screen != nil { return screenScale(screen) }
+            return mainScreenScale()
+        }
+        case Option.None { return mainScreenScale() }
+    }
+}
+
+/// The AppKit point of the top-left corner for a position on the desktop. A physical position is taken with
+/// the scale of the screen it is on.
+export fn topLeftPointOf(p: Position) -> NSPoint {
+    local screen = screenAt(p)
+    local s = screen == nil ? mainScreenScale() : screenScale(screen)
+    local l = positionToLogical(p, s)
+    return NSPoint { x: l.x, y: primaryScreenHeight() - l.y }
+}
+
+/// A size in points for AppKit, at `scale`.
+export fn pointSizeOf(s: Size, scale: f64) -> NSSize {
+    local l: LogicalSize = sizeToLogical(s, scale)
+    return NSSize { width: l.width, height: l.height }
+}

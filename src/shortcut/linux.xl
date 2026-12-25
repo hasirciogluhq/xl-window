@@ -1,0 +1,116 @@
+// X11 global shortcuts: a key grabbed on the root window reaches this program whichever window has the focus. CapsLock
+// and NumLock are modifiers for X, so each combination is grabbed with every mix of them.
+
+from "std" import Option, Vec
+from "../core" import appEvent
+from "../error" import OsError, osError
+from "../event" import AppEvent, ElementState
+from "../input/accelerator" import Accelerator
+from "../input/keyboard" import MOD_SHIFT, MOD_CONTROL, MOD_ALT, MOD_SUPER
+from "../input/keymap/linux" import evdevOfKey
+from "../platform/linux/state" import xs, clearXError, hadXError
+from "../platform/linux/xlib" import XGrabKey, XUngrabKey, XFlush, evU32, evU64, X_SHIFT_MASK, X_LOCK_MASK,
+    X_CONTROL_MASK, X_MOD1_MASK, X_MOD2_MASK, X_MOD4_MASK, X_GRAB_MODE_ASYNC
+
+/// An X keycode is the evdev code plus 8.
+const KEYCODE_OFFSET = 8
+
+/// The state bits that tell shortcuts apart: all but CapsLock (Lock) and NumLock (Mod2).
+const SHORTCUT_BITS = X_SHIFT_MASK | X_CONTROL_MASK | X_MOD1_MASK | X_MOD4_MASK
+
+struct Grab {
+    id: u32
+    keycode: u32
+    /// The X state bits of the modifiers.
+    mods: u32
+    /// Between the press and the release: a repeated press is not sent again.
+    down: bool
+}
+
+class GrabTable { grabs: Vec<Grab> }
+
+global gTable: *GrabTable = nil
+
+fn table() -> *GrabTable {
+    if gTable == nil { gTable = new GrabTable() }
+    return gTable
+}
+
+/// The connection closes, and its grabs go with it.
+export fn forgetShortcuts() {
+    if gTable != nil { delete gTable }
+    gTable = nil
+}
+
+/// The X state bits of `MOD_*` bits.
+export fn stateBitsOf(modifiers: u32) -> u32 {
+    local bits: u32 = 0
+    if (modifiers & MOD_SHIFT) != 0 { bits |= X_SHIFT_MASK }
+    if (modifiers & MOD_CONTROL) != 0 { bits |= X_CONTROL_MASK }
+    if (modifiers & MOD_ALT) != 0 { bits |= X_MOD1_MASK }
+    if (modifiers & MOD_SUPER) != 0 { bits |= X_MOD4_MASK }
+    return bits
+}
+
+/// Grabs or releases a combination with every mix of CapsLock and NumLock.
+fn setGrabs(keycode: u32, mods: u32, on: bool) {
+    local s = xs()
+    local locks: [u32; 4] = [0, X_LOCK_MASK, X_MOD2_MASK, X_LOCK_MASK | X_MOD2_MASK]
+    for i in 0..4 {
+        if on {
+            XGrabKey(s.display, keycode as i32, mods | locks[i], s.root, 0, X_GRAB_MODE_ASYNC, X_GRAB_MODE_ASYNC)
+        } else {
+            XUngrabKey(s.display, keycode as i32, mods | locks[i], s.root)
+        }
+    }
+    XFlush(s.display)
+}
+
+/// Registers `keys` under `id`. A registration that fails leaves no grab behind.
+export fn registerKey(id: u32, keys: Accelerator) -> Option<OsError> {
+    local s = xs()
+    if s == nil { return Option.Some(osError("the X11 connection is not open")) }
+    local evdev = evdevOfKey(keys.key)
+    if evdev == 0 { return Option.Some(osError("the key has no X11 keycode")) }
+    local keycode = evdev + KEYCODE_OFFSET
+    local mods = stateBitsOf(keys.modifiers)
+    for g in table().grabs {
+        // The server allows a second grab of the same program, but the event cannot tell the two apart.
+        if g.keycode == keycode && g.mods == mods { return Option.Some(osError("the shortcut has another id already")) }
+    }
+    clearXError(s)
+    setGrabs(keycode, mods, true)
+    if hadXError(s) {
+        setGrabs(keycode, mods, false)
+        return Option.Some(osError("another program holds the shortcut"))
+    }
+    table().grabs.push(Grab { id: id, keycode: keycode, mods: mods, down: false })
+    return Option.None
+}
+
+export fn unregister(id: u32) -> bool {
+    if xs() == nil { return false }
+    local t = table()
+    for g, i in t.grabs {
+        if g.id == id {
+            setGrabs(g.keycode, g.mods, false)
+            t.grabs.remove(i)
+            return true
+        }
+    }
+    return false
+}
+
+/// A key press or release on the root window. The release counts with any modifiers: the user may let those go first.
+export fn onRootKey(ev: *u8, pressed: bool) {
+    local keycode = evU32(ev, 84)
+    local mods = evU32(ev, 80) & SHORTCUT_BITS
+    if pressed { xs().inputTime = evU64(ev, 56) }
+    for g in table().grabs {
+        if g.keycode != keycode || g.down == pressed || (pressed && g.mods != mods) { continue }
+        g.down = pressed
+        // The callback may change the table, so the walk ends here.
+        appEvent(AppEvent.Shortcut(g.id, pressed ? ElementState.Pressed : ElementState.Released))
+        return
+    }
+}

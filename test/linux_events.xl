@@ -1,0 +1,733 @@
+// X11 end-to-end test: opens real windows and lets a second X client (test/linux_peer.xl) type, click, copy, paste and
+// drag files. Windows are closed inside their own callbacks, by another client and by the end of the loop, and the
+// library is called after the loop. Needs an X server; a window manager is optional, and what needs one is skipped
+// without it.
+//
+//   xvfb-run xl run test/linux_events.xl --crt dynamic --link-arg -lX11
+//
+// Exit status 0 when every check passed. XL_TEST_STEP_MS sets the time of a step (200), for a slow run under valgrind.
+
+from "std" import println, Option, Result, String, Vec
+from "std/os/env" import get
+from "std/thread" import threadStart, threadJoin
+from "../src" import EventLoop, ActiveEventLoop, ApplicationHandler, Window, WindowId, WindowEvent, DeviceEvent,
+    AppEvent, DeviceId, StartCause, windowAttributes, logical, Key, NamedKey, PhysicalKey, KeyCode, KeyEvent,
+    ElementState, MouseButton, MouseScrollDelta, ControlFlow, RawWindowHandle, RawDisplayHandle, Position,
+    PhysicalPosition, PhysicalSize, CursorIcon, CursorGrabMode, Fullscreen, Theme, EventLoopProxy, Ime, TitlebarStyle,
+    WindowLevel, BackgroundMaterial, Color, imageFromRgba, accelerator, MOD_CONTROL, MOD_SHIFT, BUTTON_CLOSE,
+    BUTTONS_ALL, UserAttentionType, readClipboardText,
+    writeClipboardText, readClipboardFiles, readClipboardImage, clearClipboard, registerShortcut, unregisterShortcut,
+    primaryMonitor, availableMonitors, idleNanos, keepAwake, activateApp, beep, systemTheme, preferredLanguage
+from "../src/platform/linux/state" import Atom, atomOf
+from "../src/platform/linux/wm" import propLongs, wmPresent
+from "../src/platform/linux/xlib" import XA_CARDINAL
+from "linux_peer" import Peer, Answer, startServing, stopServing
+
+/// X keycodes: the evdev code plus 8.
+const KEY_A = 38
+const KEY_B = 56
+const KEY_Z = 52
+const KEY_ENTER = 36
+const KEY_SPACE = 65
+const KEY_SHIFT = 50
+const KEY_CONTROL = 37
+const KEY_F9 = 75
+/// ControlMask | ShiftMask.
+const CONTROL_SHIFT = 5
+
+const NANOS_PER_MILLI = 1000000
+/// A clipboard text that no program passes in one piece.
+const LONG_TEXT = 1500000
+
+fn wakeFromThread(arg: *void) { (arg as *EventLoopProxy).wakeUp() }
+
+/// The X window of a `Window`, 0 when it is closed.
+fn xidOf(w: *Window) -> u64 {
+    switch w.rawWindowHandle() {
+        case RawWindowHandle.Xlib(win, _) { return win }
+        default { return 0 }
+    }
+}
+
+fn longText() -> String {
+    local out = String()
+    out.reserve(LONG_TEXT)
+    for i in 0..LONG_TEXT { out.push(b'a' + (i % 26) as u8) }
+    return out
+}
+
+/// The time a step gets, in nanoseconds.
+fn stepNanos() -> i64 {
+    local name = String("XL_TEST_STEP_MS")
+    local ms: i64 = 0
+    switch get(&name) {
+        case Option.Some(value) {
+            for c in value.asStr() { ms = ms * 10 + (c - b'0') as i64 }
+        }
+        case Option.None { }
+    }
+    return (ms == 0 ? 200 : ms) * NANOS_PER_MILLI
+}
+
+/// What the main window reported since the last `clear`.
+struct Seen {
+    pressedA: bool
+    releasedA: bool
+    textA: bool
+    upperA: bool
+    controlA: bool
+    enter: bool
+    space: bool
+    textB: bool
+    left: i32
+    right: bool
+    back: bool
+    wheel: bool
+    moved: i32
+    moveX: f64
+    imeEnabled: bool
+    imeDisabled: bool
+    resized: PhysicalSize
+    positioned: bool
+    redraws: i32
+    closeRequested: bool
+    destroyed: bool
+    theme: bool
+    hovered: i32
+    hoverCancelled: bool
+    dropped: i32
+    droppedName: bool
+}
+
+class Check : ApplicationHandler {
+    window: *Window
+    second: *Window
+    target: *Window
+    victim: *Window
+    late: *Window
+    peer: *Peer
+    proxy: EventLoopProxy
+    managed: bool
+    step: i32
+    resumeAt: i64
+    stepTime: i64
+    failures: i32
+    seen: Seen
+    initCause: bool
+    timeReached: bool
+    woke: bool
+    motion: f64
+    shortcutDown: i32
+    shortcutUp: i32
+    activated: i32
+    closedInKey: bool
+    secondDestroyed: i32
+    targetDrops: i32
+    targetDestroyed: i32
+    victimDestroyed: i32
+    long: String
+
+    fn check(self, ok: bool, what: str) {
+        if ok {
+            println("ok   {}", what)
+        } else {
+            println("FAIL {}", what)
+            self.failures += 1
+        }
+    }
+
+    /// Opens a window of 300 x 200 at `x`, `y`; nil when it could not be created.
+    fn openWindow(self, el: *ActiveEventLoop, title: str, x: i32, y: i32, active: bool) -> *Window {
+        local attrs = windowAttributes()
+        attrs.title = title
+        attrs.innerSize = Option.Some(logical(300.0, 200.0))
+        attrs.position = Option.Some(Position.Physical(PhysicalPosition { x: x, y: y }))
+        attrs.active = active
+        switch el.createWindow(&attrs) {
+            case Result.Ok(w) { return w }
+            case Result.Err(e) {
+                self.check(false, e.message)
+                return nil
+            }
+        }
+    }
+
+    override fn newEvents(self, el: *ActiveEventLoop, cause: StartCause) {
+        switch cause {
+            case StartCause.Init { self.initCause = true }
+            case StartCause.ResumeTimeReached(_) { self.timeReached = true }
+            default { }
+        }
+    }
+
+    override fn resumed(self, el: *ActiveEventLoop) {
+        self.stepTime = stepNanos()
+        self.peer = new Peer()
+        self.managed = wmPresent()
+        println("window manager: {}, XTest: {}", self.managed, self.peer.xtest != nil)
+        self.window = self.openWindow(el, "main", 100, 100, true)
+        self.second = self.openWindow(el, "second", 500, 100, false)
+        self.target = self.openWindow(el, "target", 100, 400, false)
+        self.victim = self.openWindow(el, "victim", 500, 400, false)
+        self.late = self.openWindow(el, "late", 850, 100, false)
+        if self.peer.d == nil || self.failures > 0 {
+            self.failures += 1
+            el.exit()
+            return
+        }
+        self.proxy = el.createProxy()
+        self.check(xidOf(self.window) != 0, "rawWindowHandle is Xlib")
+        switch el.rawDisplayHandle() {
+            case RawDisplayHandle.Xlib(display, _) { self.check(display != nil, "rawDisplayHandle is Xlib") }
+            default { self.check(false, "rawDisplayHandle is Xlib") }
+        }
+        local s = self.window.innerSize()
+        local scale = self.window.scaleFactor()
+        self.check(s.width as f64 == 300.0 * scale && s.height as f64 == 200.0 * scale, "innerSize")
+        self.window.setTitle("ba\xC5\x9Fl\xC4\xB1k")
+        self.check(self.window.title() == "ba\xC5\x9Fl\xC4\xB1k", "setTitle")
+        self.monitorChecks(el)
+        self.window.focus()
+        self.rest(el)
+    }
+
+    /// Lets the events come in before the next step.
+    fn rest(self, el: *ActiveEventLoop) {
+        self.resumeAt = el.nowNanos() + self.stepTime
+        el.setControlFlow(ControlFlow.WaitUntil(self.resumeAt))
+    }
+
+    fn monitorChecks(self, el: *ActiveEventLoop) {
+        local list = availableMonitors()
+        self.check(!list.isEmpty() && list.get(0).size.width > 0, "availableMonitors")
+        switch self.window.currentMonitor() {
+            case Option.Some(m) {
+                self.check(m.workSize.width > 0 && m.workSize.width <= m.size.width, "currentMonitor has a work area")
+            }
+            case Option.None { self.check(false, "currentMonitor") }
+        }
+    }
+
+    override fn aboutToWait(self, el: *ActiveEventLoop) {
+        if self.peer.d == nil { return }
+        self.peer.pump()
+        if el.nowNanos() < self.resumeAt {
+            // Short waits, so the peer answers in between.
+            el.setControlFlow(ControlFlow.WaitUntil(el.nowNanos() + 5 * NANOS_PER_MILLI))
+            return
+        }
+        self.runStep(el)
+        self.step += 1
+        self.rest(el)
+    }
+
+    fn runStep(self, el: *ActiveEventLoop) {
+        local peer = self.peer
+        local main = self.window.isOpen() ? xidOf(self.window) : 0
+        switch self.step {
+            case 0 { self.type(main) }
+            case 1 { self.inputChecks(main) }
+            case 2 { self.imeChecks(main) }
+            case 3 { self.changeWindow() }
+            case 4 { self.windowChecks() }
+            case 5 { self.stateChecks(main) }
+            case 6 { self.cursorChecks() }
+            case 7 { self.lockChecks() }
+            case 8 {
+                self.check(writeClipboardText("caf\xC3\xA9 \xE2\x82\xAC"), "writeClipboardText")
+                self.check(self.clipboardIs("caf\xC3\xA9 \xE2\x82\xAC"), "the own text is read back")
+                peer.request("UTF8_STRING")
+            }
+            case 9 {
+                self.check(peer.done && peer.receivedText() == "caf\xC3\xA9 \xE2\x82\xAC", "another client reads UTF-8")
+                peer.request("STRING")
+            }
+            case 10 {
+                self.check(peer.done && peer.receivedText() == "caf\xE9 ?", "another client reads Latin-1")
+                peer.request("image/png")
+            }
+            case 11 {
+                self.check(peer.done && peer.refused, "an image is refused")
+                peer.request("TARGETS")
+            }
+            case 12 {
+                self.check(peer.done && peer.received.length() == 40, "TARGETS lists five targets")
+                self.long = longText()
+                self.check(writeClipboardText(self.long.asStr()), "a long text is written")
+                peer.request("UTF8_STRING")
+            }
+            // The transfer gets a second step.
+            case 13 { }
+            case 14 {
+                self.check(peer.done && peer.inParts, "a long text goes in parts")
+                self.check(peer.receivedText() == self.long.asStr(), "a long text arrives complete")
+                self.clipboardReads()
+            }
+            case 15 {
+                self.seen.hovered = 0
+                peer.drag(main, false)
+            }
+            case 16 {
+                self.check(self.seen.hovered == 2 && peer.status == 1, "HoveredFile for two files, accepted")
+                peer.leave(main)
+            }
+            case 17 {
+                self.check(self.seen.hoverCancelled, "HoveredFileCancelled")
+                peer.drag(main, true)
+            }
+            case 18 {
+                self.check(self.seen.dropped == 2 && self.seen.droppedName, "DroppedFile for two files")
+                self.check(peer.finished == 1, "the drop is finished")
+                peer.drag(xidOf(self.target), true)
+            }
+            case 19 {
+                self.check(self.targetDrops == 1 && !self.target.isOpen(), "no more files after close in DroppedFile")
+                self.check(self.targetDestroyed == 1, "Destroyed of the closed window")
+                self.shortcutStart(main)
+            }
+            case 20 { self.shortcutChecks() }
+            case 21 { self.second.focus() }
+            case 22 {
+                self.check(self.second.hasFocus() && !self.window.hasFocus(), "focus moves to the second window")
+                peer.tap(xidOf(self.second), KEY_Z)
+            }
+            case 23 {
+                self.check(self.closedInKey, "a window is closed in its own key event")
+                self.check(self.secondDestroyed == 1, "Destroyed of the second window")
+                peer.destroyWindow(xidOf(self.victim))
+                peer.message(main, "WM_PROTOCOLS", [peer.atom("WM_DELETE_WINDOW") as i64, 0, 0, 0, 0])
+                peer.message(main, "WM_PROTOCOLS", [peer.atom("_NET_WM_PING") as i64, 0, main as i64, 0, 0])
+            }
+            case 24 {
+                self.check(self.victimDestroyed == 1, "Destroyed when another client destroys the window")
+                self.callDead()
+                self.check(self.seen.closeRequested, "CloseRequested")
+                self.check(peer.pong, "the ping is answered")
+                self.check(self.window.isOpen(), "CloseRequested does not close")
+                self.window.close()
+                self.window.close()
+                self.check(!self.window.isOpen(), "close")
+            }
+            case 25 {
+                self.check(self.seen.destroyed, "Destroyed")
+                self.check(self.initCause && self.timeReached, "start causes")
+                self.check(self.activated > 0, "Activated")
+                el.exit()
+            }
+            default { }
+        }
+    }
+
+    fn type(self, main: u64) {
+        self.check(self.window.hasFocus(), "focus")
+        self.check(!self.second.hasFocus(), "active: false takes no focus")
+        local at = self.window.innerPosition()
+        self.peer.moveTo(main, at.x + 50, at.y + 50)
+        self.peer.tap(main, KEY_A)
+        self.peer.tap(main, KEY_ENTER)
+        self.peer.tap(main, KEY_SPACE)
+        // Sent events carry no modifiers, so these need XTest.
+        if self.peer.xtest != nil {
+            self.peer.key(main, KEY_SHIFT, true)
+            self.peer.tap(main, KEY_A)
+            self.peer.key(main, KEY_SHIFT, false)
+            self.peer.key(main, KEY_CONTROL, true)
+            self.peer.tap(main, KEY_A)
+            self.peer.key(main, KEY_CONTROL, false)
+        }
+        self.peer.click(main, 1)
+        self.peer.click(main, 3)
+        self.peer.click(main, 4)
+        self.peer.click(main, 8)
+    }
+
+    fn inputChecks(self, main: u64) {
+        self.check(self.seen.pressedA && self.seen.releasedA && self.seen.textA, "KeyA with its text")
+        self.check(self.seen.enter, "Named(Enter)")
+        self.check(self.seen.space, "Named(Space) with its text")
+        if self.peer.xtest != nil {
+            self.check(self.seen.upperA, "Shift+A types A")
+            self.check(self.seen.controlA, "Ctrl+A is Character(a) without text")
+        }
+        self.check(self.seen.moved > 0 && self.seen.moveX == 50.0, "CursorMoved")
+        self.check(self.seen.left == 2 && self.seen.right && self.seen.back, "mouse buttons")
+        self.check(self.seen.wheel, "MouseWheel")
+        self.window.setImeAllowed(true)
+        self.window.setImeCursorArea(Position.Physical(PhysicalPosition { x: 10, y: 10 }), logical(2.0, 16.0))
+        self.peer.tap(main, KEY_B)
+    }
+
+    fn imeChecks(self, main: u64) {
+        self.check(self.seen.imeEnabled, "Ime.Enabled")
+        self.check(self.seen.textB, "a key keeps its text with Ime events on")
+        self.window.setImeAllowed(false)
+    }
+
+    fn changeWindow(self) {
+        self.check(self.seen.imeDisabled, "Ime.Disabled")
+        self.seen.redraws = 0
+        self.window.requestInnerSize(logical(340.0, 260.0))
+        self.window.setOuterPosition(Position.Physical(PhysicalPosition { x: 130, y: 120 }))
+        self.window.requestRedraw()
+        local waker = threadStart(wakeFromThread, &self.proxy as *void)
+        threadJoin(waker)
+    }
+
+    fn windowChecks(self) {
+        local scale = self.window.scaleFactor()
+        self.check(self.seen.resized.width as f64 == 340.0 * scale, "Resized")
+        local at = self.window.outerPosition()
+        self.check(self.seen.positioned && at.x == 130 && at.y == 120, "Moved to the outer position")
+        self.check(self.seen.redraws > 0, "RedrawRequested")
+        self.check(self.woke, "proxyWakeUp from a thread")
+        if self.managed {
+            local inner = self.window.innerSize()
+            self.check(self.window.outerSize().height > inner.height, "the frame counts in outerSize")
+            self.window.setMaximized(true)
+        }
+    }
+
+    /// The properties the window API writes, read back from the server.
+    fn stateChecks(self, main: u64) {
+        local w = self.window
+        if self.managed {
+            self.check(w.isMaximized(), "setMaximized")
+            w.setMaximized(false)
+            w.setFullscreen(Fullscreen.Borderless)
+        }
+        local v: [i64; 8] = [0; 8]
+        w.setDecorations(false)
+        propLongs(main, atomOf(Atom.MotifWmHints), 0, &v[0], 5)
+        self.check(!w.isDecorated() && v[0] == 3 && v[2] == 0, "setDecorations(false)")
+        w.setDecorations(true)
+        self.check(w.setEnabledButtons(BUTTON_CLOSE) && w.enabledButtons() == BUTTON_CLOSE, "setEnabledButtons")
+        w.setEnabledButtons(BUTTONS_ALL)
+        w.setTheme(Option.Some(Theme.Dark))
+        self.check(w.theme() == Theme.Dark, "setTheme")
+        w.setTheme(Option.None)
+        w.setMinInnerSize(Option.Some(logical(100.0, 90.0)))
+        propLongs(main, 40, 0, &v[0], 8)
+        self.check((v[0] & 16) != 0 && v[5] as f64 == 100.0 * w.scaleFactor(), "setMinInnerSize in WM_NORMAL_HINTS")
+        w.setMinInnerSize(Option.None)
+        w.setMaxInnerSize(Option.Some(logical(900.0, 700.0)))
+        w.setMaxInnerSize(Option.None)
+        self.check(w.setAspectRatio(Option.Some(logical(4.0, 3.0))) && w.setAspectRatio(Option.None), "setAspectRatio")
+        self.check(w.setResizeIncrements(Option.Some(logical(10.0, 10.0))), "setResizeIncrements")
+        w.setResizeIncrements(Option.None)
+        w.setResizable(false)
+        self.check(!w.isResizable(), "setResizable(false)")
+        w.setResizable(true)
+        self.iconChecks(main)
+        w.setOpacity(0.5)
+        propLongs(main, atomOf(Atom.NetWmOpacity), XA_CARDINAL, &v[0], 1)
+        self.check((v[0] & 0xFFFFFFFF) == 0x80000000, "setOpacity writes the property")
+        w.setOpacity(1.0)
+        self.check(w.setBackgroundColor(Color { r: 255, g: 0, b: 0, a: 255 }), "setBackgroundColor")
+        self.check(!w.setBackgroundMaterial(BackgroundMaterial.Window), "a material is refused")
+        self.check(!w.setTitlebarStyle(TitlebarStyle.Overlay), "the Overlay title bar is refused")
+        w.setWindowLevel(WindowLevel.AlwaysOnTop)
+        w.setWindowLevel(WindowLevel.Normal)
+        w.requestUserAttention(Option.Some(UserAttentionType.Critical))
+        w.requestUserAttention(Option.None)
+        self.check(!w.dragWindow(), "dragWindow without a pressed button")
+        self.check(self.late.setParent(w) && self.late.setParent(nil), "setParent")
+        self.late.setVisible(false)
+        self.check(!self.late.isVisible(), "setVisible(false)")
+        self.late.setVisible(true)
+        self.check(self.late.isVisible() && !self.late.hasFocus(), "setVisible(true)")
+    }
+
+    fn iconChecks(self, main: u64) {
+        switch imageFromRgba(2, 2, "aaaaaaaaaaaaaaaa") {
+            case Result.Ok(image) {
+                local v: [i64; 6] = [0; 6]
+                self.check(self.window.setIcon(&image), "setIcon")
+                propLongs(main, atomOf(Atom.NetWmIcon), XA_CARDINAL, &v[0], 6)
+                self.check(v[0] == 2 && v[1] == 2 && v[5] as u32 == 0x61616161, "_NET_WM_ICON")
+                self.check(self.window.setIcon(nil), "setIcon(nil)")
+                // A window manager may put its own icon there at once (openbox does).
+                self.check(self.managed || propLongs(main, atomOf(Atom.NetWmIcon), XA_CARDINAL, &v[0], 6) == 0,
+                    "the icon is removed")
+                println("setCursorImage: {}", self.window.setCursorImage(&image, 0, 0))
+            }
+            case Result.Err(_) { self.check(false, "imageFromRgba") }
+        }
+    }
+
+    fn cursorChecks(self) {
+        local w = self.window
+        if self.managed {
+            self.check(w.fullscreen() == Fullscreen.Borderless, "setFullscreen")
+            w.setFullscreen(Fullscreen.Windowed)
+        }
+        w.setCursorIcon(CursorIcon.Pointer)
+        w.setCursorVisible(false)
+        w.setCursorVisible(true)
+        self.check(w.setCursorPosition(Position.Physical(PhysicalPosition { x: 40, y: 30 })), "setCursorPosition")
+        self.check(w.setCursorGrab(CursorGrabMode.Confined), "Confined")
+        self.check(w.setCursorGrab(CursorGrabMode.None), "the cursor is let go")
+        if !w.setCursorGrab(CursorGrabMode.Locked) {
+            println("skip Locked: no XInput2")
+            return
+        }
+        self.motion = 0.0
+        self.seen.moved = 0
+        for i in 0..3 { self.peer.moveBy(7, 0) }
+    }
+
+    fn lockChecks(self) {
+        if self.peer.xtest != nil && self.motion != 0.0 {
+            self.check(self.motion == 21.0, "MouseMotion while locked")
+            self.check(self.seen.moved == 0, "no CursorMoved while locked")
+        } else {
+            println("skip motion while locked")
+        }
+        self.check(self.window.setCursorGrab(CursorGrabMode.None), "the locked cursor is let go")
+    }
+
+    fn clipboardIs(self, expected: str) -> bool {
+        switch readClipboardText() {
+            case Option.Some(text) { return text.equals(expected) }
+            case Option.None { return false }
+        }
+    }
+
+    /// Reads what another client owns. The calls wait for it, so it answers from its own thread and connection.
+    fn clipboardReads(self) {
+        local owner = new Peer()
+        defer delete owner
+        owner.text = String("from \xC3\xA9 peer")
+        self.readFrom(owner, Answer.Text, "from \xC3\xA9 peer", "text of another client")
+        self.readFrom(owner, Answer.Latin, "caf\xC3\xA9", "Latin-1 text of another client")
+        owner.text = longText()
+        self.readFrom(owner, Answer.Parts, owner.text.clone().asStr(), "text in parts")
+        owner.takeClipboard(Answer.Refuse)
+        local t = startServing(owner)
+        self.check(readClipboardText().isNone(), "a refusal gives None")
+        self.check(readClipboardImage().isNone(), "no image")
+        stopServing(t)
+        owner.takeClipboard(Answer.Files)
+        t = startServing(owner)
+        local files = readClipboardFiles()
+        self.check(files.length() == 2 && files.get(0).equals("/tmp/one file"), "readClipboardFiles")
+        stopServing(t)
+        // Nobody answers: each of the two forms is waited for one second.
+        owner.takeClipboard(Answer.Silent)
+        self.check(readClipboardText().isNone(), "a silent owner gives None")
+        self.check(clearClipboard() && readClipboardText().isNone(), "clearClipboard")
+        self.check(writeClipboardText("mine") && self.clipboardIs("mine"), "the clipboard is taken again")
+    }
+
+    fn readFrom(self, owner: *Peer, answer: Answer, expected: str, what: str) {
+        owner.takeClipboard(answer)
+        local t = startServing(owner)
+        self.check(self.clipboardIs(expected), what)
+        stopServing(t)
+    }
+
+    fn shortcutStart(self, main: u64) {
+        local keys = accelerator(MOD_CONTROL | MOD_SHIFT, KeyCode.F9)
+        self.peer.holdKey(KEY_F9, CONTROL_SHIFT, true)
+        self.check(registerShortcut(6, keys).isSome(), "a shortcut another client holds is refused")
+        self.peer.holdKey(KEY_F9, CONTROL_SHIFT, false)
+        self.check(registerShortcut(7, keys).isNone(), "registerShortcut")
+        self.check(registerShortcut(8, keys).isSome(), "the same shortcut under another id is refused")
+        self.window.focus()
+        self.peer.key(main, KEY_CONTROL, true)
+        self.peer.key(main, KEY_SHIFT, true)
+        self.peer.tap(main, KEY_F9)
+        self.peer.key(main, KEY_SHIFT, false)
+        self.peer.key(main, KEY_CONTROL, false)
+    }
+
+    fn shortcutChecks(self) {
+        if self.peer.xtest != nil {
+            self.check(self.shortcutDown == 1 && self.shortcutUp == 1, "Shortcut pressed and released once")
+            self.check(self.window.hasFocus(), "the shortcut leaves the focus")
+        }
+        self.check(unregisterShortcut(7) && !unregisterShortcut(7), "unregisterShortcut")
+    }
+
+    /// The server destroyed this window, and the application does not know yet: each call must do nothing.
+    fn callDead(self) {
+        local w = self.victim
+        w.setTitle("gone")
+        w.setVisible(false)
+        w.setVisible(true)
+        w.requestInnerSize(logical(50.0, 50.0))
+        w.focus()
+        w.setCursorIcon(CursorIcon.Text)
+        self.check(!w.setCursorGrab(CursorGrabMode.Confined), "a destroyed window grabs nothing")
+        w.outerPosition()
+        w.close()
+        self.check(!w.isOpen() && self.victimDestroyed == 1, "one Destroyed for a destroyed window")
+    }
+
+    override fn proxyWakeUp(self, el: *ActiveEventLoop) { self.woke = true }
+
+    override fn deviceEvent(self, el: *ActiveEventLoop, device: DeviceId, ev: *DeviceEvent) {
+        switch *ev {
+            case DeviceEvent.MouseMotion(dx, _) { self.motion += dx }
+            default { }
+        }
+    }
+
+    override fn appEvent(self, el: *ActiveEventLoop, ev: *AppEvent) {
+        switch *ev {
+            case AppEvent.Shortcut(id, state) {
+                if id != 7 { return }
+                if state == ElementState.Pressed { self.shortcutDown += 1 } else { self.shortcutUp += 1 }
+            }
+            case AppEvent.Activated { self.activated += 1 }
+            default { }
+        }
+    }
+
+    override fn windowEvent(self, el: *ActiveEventLoop, id: WindowId, ev: *WindowEvent) {
+        if id == self.window.id() { self.mainEvent(ev) }
+        if id == self.second.id() { self.secondEvent(ev) }
+        if id == self.target.id() { self.targetEvent(ev) }
+        if id == self.victim.id() {
+            switch *ev {
+                case WindowEvent.Destroyed { self.victimDestroyed += 1 }
+                default { }
+            }
+        }
+    }
+
+    /// The second window closes itself in the event of a key.
+    fn secondEvent(self, ev: *WindowEvent) {
+        switch *ev {
+            case WindowEvent.KeyboardInput(_, k, _) {
+                if k.state == ElementState.Pressed && k.text == "z" {
+                    self.second.close()
+                    self.closedInKey = !self.second.isOpen()
+                }
+            }
+            case WindowEvent.Destroyed { self.secondDestroyed += 1 }
+            default { }
+        }
+    }
+
+    /// The target of the drag closes itself at the first of two files.
+    fn targetEvent(self, ev: *WindowEvent) {
+        switch *ev {
+            case WindowEvent.DroppedFile(_) {
+                self.targetDrops += 1
+                self.target.close()
+            }
+            case WindowEvent.Destroyed { self.targetDestroyed += 1 }
+            default { }
+        }
+    }
+
+    fn mainEvent(self, ev: *WindowEvent) {
+        switch *ev {
+            case WindowEvent.KeyboardInput(_, k, _) { self.onKey(&k) }
+            case WindowEvent.MouseInput(_, state, b) {
+                switch b {
+                    case MouseButton.Left { self.seen.left += 1 }
+                    case MouseButton.Right { self.seen.right = true }
+                    case MouseButton.Back { self.seen.back = true }
+                    default { }
+                }
+            }
+            case WindowEvent.MouseWheel(_, delta, _) {
+                switch delta {
+                    case MouseScrollDelta.LineDelta(_, y) { self.seen.wheel = y == 1.0 }
+                    default { }
+                }
+            }
+            case WindowEvent.CursorMoved(_, p) {
+                self.seen.moved += 1
+                self.seen.moveX = p.x
+            }
+            case WindowEvent.Resized(s) { self.seen.resized = s }
+            case WindowEvent.Moved(_) { self.seen.positioned = true }
+            case WindowEvent.RedrawRequested { self.seen.redraws += 1 }
+            case WindowEvent.CloseRequested { self.seen.closeRequested = true }
+            case WindowEvent.Destroyed { self.seen.destroyed = true }
+            case WindowEvent.HoveredFile(_) { self.seen.hovered += 1 }
+            case WindowEvent.HoveredFileCancelled { self.seen.hoverCancelled = true }
+            case WindowEvent.DroppedFile(path) {
+                self.seen.dropped += 1
+                if path == "/tmp/one file" { self.seen.droppedName = true }
+            }
+            case WindowEvent.Ime(ime) {
+                switch ime {
+                    case Ime.Enabled { self.seen.imeEnabled = true }
+                    case Ime.Disabled { self.seen.imeDisabled = true }
+                    default { }
+                }
+            }
+            default { }
+        }
+    }
+
+    fn onKey(self, k: *KeyEvent) {
+        local down = k.state == ElementState.Pressed
+        switch k.physicalKey {
+            case PhysicalKey.Code(c) {
+                if c == KeyCode.KeyB && k.text == "b" { self.seen.textB = true }
+                if c == KeyCode.KeyA && down && k.text == "A" { self.seen.upperA = true }
+                if c == KeyCode.KeyA && down && k.text == "a" { self.seen.textA = true }
+                if c == KeyCode.KeyA && down { self.seen.pressedA = true }
+                if c == KeyCode.KeyA && !down { self.seen.releasedA = true }
+            }
+            default { }
+        }
+        switch k.logicalKey {
+            case Key.Named(n) {
+                if n == NamedKey.Enter { self.seen.enter = true }
+                if n == NamedKey.Space && k.text == " " { self.seen.space = true }
+            }
+            case Key.Character(text) {
+                if down && text == "a" && k.text == "" { self.seen.controlA = true }
+            }
+            default { }
+        }
+    }
+
+    /// The connection is closed: each call must answer as documented and touch nothing.
+    fn afterLoop(self) {
+        self.check(!self.late.isOpen() && self.late.innerSize().width == 0, "the loop closed the window left open")
+        self.late.setTitle("closed")
+        self.check(xidOf(self.late) == 0, "a closed window has no handle")
+        self.check(readClipboardText().isNone() && !writeClipboardText("x") && !clearClipboard(),
+            "clipboard after the loop")
+        self.check(readClipboardFiles().isEmpty(), "clipboard files after the loop")
+        self.check(availableMonitors().isEmpty() && primaryMonitor().isNone(), "monitors after the loop")
+        local keys = accelerator(MOD_CONTROL, KeyCode.F9)
+        self.check(registerShortcut(1, keys).isSome() && !unregisterShortcut(1), "shortcuts after the loop")
+        self.check(idleNanos().isNone() && !keepAwake(true, "test") && !activateApp(), "system after the loop")
+        beep()
+        self.proxy.wakeUp()
+        systemTheme()
+        preferredLanguage()
+    }
+}
+
+@entry fn main() -> i32 {
+    // The loop is heap allocated: `runApp` keeps its address in a global while it runs.
+    local el = new EventLoop()
+    defer delete el
+    if !el.isAvailable() {
+        println("FAIL no display")
+        return 1
+    }
+    local app = new Check()
+    defer delete app
+    el.runApp(app as *ApplicationHandler)
+    if app.late != nil { app.afterLoop() }
+    local windows = [app.window, app.second, app.target, app.victim, app.late]
+    for w in windows {
+        if *w != nil { delete *w }
+    }
+    if app.peer != nil { delete app.peer }
+    if app.failures > 0 {
+        println("{} check(s) failed", app.failures)
+        return 1
+    }
+    println("all checks passed")
+    return 0
+}

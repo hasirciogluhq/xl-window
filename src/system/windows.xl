@@ -1,0 +1,223 @@
+// Desktop services of the Windows backend: opening paths and URLs, the accent color, the language, the idle time,
+// keeping the display awake, and bringing the application to the front.
+
+from "std" import Option, String
+from "../image" import Color, rgb
+from "../platform/windows/com" import comInit, CoTaskMemFree, S_OK
+from "../platform/windows/messages" import atRelease, servicesReleased
+from "../platform/windows/wide" import toWide, fromWideZ, fullPath
+import * from "../platform/windows/win32"
+
+/// SHELLEXECUTEINFOW (shellapi.h), 112 bytes on x64.
+@repr(c)
+export struct ShellExecuteInfoW {
+    cbSize: u32
+    fMask: u32
+    hwnd: *void
+    lpVerb: *u16
+    lpFile: *u16
+    lpParameters: *u16
+    lpDirectory: *u16
+    nShow: i32
+    hInstApp: *void
+    lpIDList: *void
+    lpClass: *u16
+    hkeyClass: *void
+    dwHotKey: u32
+    hIcon: *void
+    hProcess: *void
+}
+
+/// LASTINPUTINFO (winuser.h).
+@repr(c)
+struct LastInputInfo { cbSize: u32, dwTime: u32 }
+
+/// REASON_CONTEXT (minwinbase.h) with a simple string: the union takes 24 bytes on x64, the string is its first word.
+@repr(c)
+export struct ReasonContext { version: u32, flags: u32, reason: *u16, rest: [usize; 2] }
+
+@library("shell32") declare fn ShellExecuteExW(info: *ShellExecuteInfoW) -> i32
+@library("shell32")
+declare fn SHParseDisplayName(name: *u16, ctx: *void, pidl: *void, attrsIn: u32, attrsOut: *u32) -> i32
+@library("shell32") declare fn SHOpenFolderAndSelectItems(folder: *void, count: u32, items: *void, flags: u32) -> i32
+@library("user32") declare fn MessageBeep(kind: u32) -> i32
+@library("user32") declare fn GetLastInputInfo(info: *LastInputInfo) -> i32
+@library("user32") declare fn EnumThreadWindows(tid: u32, proc: usize, param: isize) -> i32
+@library("kernel32") declare fn GetTickCount() -> u32
+@library("kernel32") declare fn CloseHandle(h: *void) -> i32
+@library("kernel32")
+declare fn GetUserPreferredUILanguages(flags: u32, count: *u32, buf: *u16, units: *u32) -> i32
+@library("kernel32") declare fn PowerCreateRequest(context: *ReasonContext) -> *void
+@library("kernel32") declare fn PowerSetRequest(request: *void, kind: i32) -> i32
+@library("dwmapi") declare fn DwmGetColorizationColor(color: *u32, opaque: *i32) -> i32
+
+/// No message box of the shell when the file cannot be opened: the caller gets false.
+const SEE_MASK_FLAG_NO_UI: u32 = 0x400
+/// The call is complete when it returns, so the application may exit right after it.
+const SEE_MASK_NOASYNC: u32 = 0x100
+/// MB_OK: the default sound of MessageBeep.
+const BEEP_DEFAULT: u32 = 0
+/// Languages as names ("tr-TR"), not as hexadecimal numbers.
+const MUI_LANGUAGE_NAME: u32 = 8
+const LANGUAGES_UNITS = 512
+const POWER_REQUEST_CONTEXT_VERSION: u32 = 0
+const POWER_REQUEST_CONTEXT_SIMPLE_STRING: u32 = 1
+const POWER_REQUEST_DISPLAY_REQUIRED: i32 = 0
+const POWER_REQUEST_SYSTEM_REQUIRED: i32 = 1
+const INVALID_HANDLE_VALUE: usize = 0xFFFFFFFFFFFFFFFF
+
+/// True when the shell may get `text` as a file or a URL. A quote would end the argument in the command line of the
+/// program that opens it, and a NUL would cut off what the caller checked. Neither a file name nor a valid URL has a
+/// quote or a control character.
+export fn isPlain(text: str) -> bool {
+    for c in text {
+        if c < 0x20 || c == 0x7F || c == b'"' { return false }
+    }
+    return true
+}
+
+/// Runs the shell's "open" on a URL or a path.
+fn shellOpen(target: str) -> bool {
+    if !isPlain(target) { return false }
+    // Some handlers of the shell are COM objects. The others work without it, so a failure is no reason to stop.
+    comInit()
+    local verb = toWide("open")
+    local file = toWide(target)
+    local info = ShellExecuteInfoW {
+        cbSize: sizeOf(ShellExecuteInfoW) as u32,
+        fMask: SEE_MASK_FLAG_NO_UI | SEE_MASK_NOASYNC,
+        hwnd: nil,
+        lpVerb: verb.get(0),
+        lpFile: file.get(0),
+        lpParameters: nil,
+        lpDirectory: nil,
+        nShow: SW_SHOWNORMAL,
+        hInstApp: nil,
+        lpIDList: nil,
+        lpClass: nil,
+        hkeyClass: nil,
+        dwHotKey: 0,
+        hIcon: nil,
+        hProcess: nil
+    }
+    return ShellExecuteExW(&info) != 0
+}
+
+/// Opens a URL; the index lets only http, https and mailto through.
+export fn open(url: str) -> bool { return shellOpen(url) }
+
+export fn openPath(path: str) -> bool { return shellOpen(path) }
+
+/// Selects the file in its folder in the Explorer.
+export fn reveal(path: str) -> bool {
+    if !isPlain(path) || !comInit() { return false }
+    local full = fullPath(path)
+    local item: *void = nil
+    if SHParseDisplayName(full.get(0), nil, &item as *void, 0, nil) != S_OK || item == nil { return false }
+    defer CoTaskMemFree(item)
+    // Without a list of items the call opens the parent folder and selects the item itself.
+    return SHOpenFolderAndSelectItems(item, 0, nil, 0) == S_OK
+}
+
+export fn beep() { MessageBeep(BEEP_DEFAULT) }
+
+/// The accent color of the settings, or the color of the window frames, which Windows derives from it.
+export fn accentColor() -> Option<Color> {
+    local key = toWide("Software\\Microsoft\\Windows\\DWM")
+    local name = toWide("AccentColor")
+    local abgr: u32 = 0
+    local size: u32 = 4
+    if RegGetValueW(HKEY_CURRENT_USER as usize as *void, key.get(0), name.get(0), RRF_RT_REG_DWORD, nil, &abgr as *void,
+        &size) == 0 {
+        return Option.Some(rgb(abgr as u8, (abgr >> 8) as u8, (abgr >> 16) as u8))
+    }
+    local argb: u32 = 0
+    local opaque: i32 = 0
+    if DwmGetColorizationColor(&argb, &opaque) != S_OK { return Option.None }
+    return Option.Some(rgb((argb >> 16) as u8, (argb >> 8) as u8, argb as u8))
+}
+
+/// The first language of the user's list for the interface. The regional format may be of another language.
+export fn preferredLanguage() -> Option<String> {
+    local languages: [u16; LANGUAGES_UNITS] = [0; LANGUAGES_UNITS]
+    local count: u32 = 0
+    local units: u32 = LANGUAGES_UNITS
+    if GetUserPreferredUILanguages(MUI_LANGUAGE_NAME, &count, &languages[0], &units) == 0 || count == 0 {
+        return Option.None
+    }
+    return Option.Some(fromWideZ(&languages[0]))
+}
+
+/// Nanoseconds since the last input in any program.
+export fn idleNanos() -> Option<i64> {
+    local info = LastInputInfo { cbSize: sizeOf(LastInputInfo) as u32, dwTime: 0 }
+    if GetLastInputInfo(&info) == 0 { return Option.None }
+    // Both are 32-bit tick counts that wrap after 49 days; their difference in 32 bits is right across the wrap.
+    local millis: u32 = GetTickCount() - info.dwTime
+    return Option.Some((millis as i64) * 1000000)
+}
+
+/// The power request while the display is kept awake, nil otherwise.
+global gAwake: *void = nil
+/// `releaseServices` will end the request.
+global gAwakeEnds: bool = false
+
+/// Keeps the display and the system awake. `reason` is what `powercfg /requests` shows.
+export fn keepAwake(awake: bool, reason: str) -> bool {
+    if servicesReleased() { return false }
+    // The new request comes before the old one ends, so there is no gap when only the reason changes.
+    local old = gAwake
+    if awake {
+        local request = powerRequest(reason)
+        if request == nil { return false }
+        gAwake = request
+        if !gAwakeEnds { atRelease(endAwake) }
+        gAwakeEnds = true
+    } else {
+        gAwake = nil
+    }
+    if old != nil { CloseHandle(old) }
+    return true
+}
+
+/// A request that holds the display and the system on until its handle is closed; nil when Windows refuses it.
+fn powerRequest(reason: str) -> *void {
+    local text = toWide(reason)
+    local context = ReasonContext {
+        version: POWER_REQUEST_CONTEXT_VERSION, flags: POWER_REQUEST_CONTEXT_SIMPLE_STRING, reason: text.get(0),
+        rest: [0; 2]
+    }
+    local request = PowerCreateRequest(&context)
+    if request == nil || request as usize == INVALID_HANDLE_VALUE { return nil }
+    if PowerSetRequest(request, POWER_REQUEST_DISPLAY_REQUIRED) == 0
+        || PowerSetRequest(request, POWER_REQUEST_SYSTEM_REQUIRED) == 0 {
+        CloseHandle(request)
+        return nil
+    }
+    return request
+}
+
+fn endAwake() {
+    if gAwake != nil { CloseHandle(gAwake) }
+    gAwake = nil
+}
+
+/// Brings a visible window of the application to the front, restored when it is minimized. Windows allows it only while
+/// the application may take the foreground, for example after a click on its tray icon.
+export fn activate() -> bool {
+    local hwnd: *void = nil
+    EnumThreadWindows(GetCurrentThreadId(), firstVisible as usize, &hwnd as *void as isize)
+    if hwnd == nil { return false }
+    if IsIconic(hwnd) != 0 { ShowWindow(hwnd, SW_RESTORE) }
+    return SetForegroundWindow(hwnd) != 0
+}
+
+/// A WNDENUMPROC that stores the first visible window at `out` and ends the enumeration there.
+export(c) fn firstVisible(hwnd: *void, out: isize) -> i32 {
+    if IsWindowVisible(hwnd) == 0 { return 1 }
+    *(out as usize as **void) = hwnd
+    return 0
+}
+
+/// Windows does not hide an application as a whole.
+export fn hide() -> bool { return false }

@@ -1,0 +1,365 @@
+// Menus of the Windows backend: the menu bar of a window, context menus and the menu of a tray icon. A `Menu` is copied
+// into a tree of HMENUs. WM_COMMAND carries a command id of 16 bits, so each item gets one of its own, and a record
+// here maps it back to the application's id. The records are also what `setItem*` and the shortcuts search.
+
+from "std" import Vec, String, Option
+from "../dpi" import Position, positionToPhysical
+from "../handle" import RawWindowHandle
+from "../core" import requestExit, appEvent
+from "../event" import AppEvent
+from "../input/keyboard" import MOD_SHIFT, MOD_CONTROL, MOD_ALT, MOD_SUPER, keyCodeName, usLayoutText
+from "../input/accelerator" import Accelerator
+from "../platform/windows/messages" import hwndOf
+from "../platform/windows/wide" import toWide
+from "../shortcut/windows" import vkOfKey, modifiersNow
+from "index" import Menu, MenuEntry, MenuCommand, StandardAction
+import * from "../platform/windows/win32"
+
+@library("user32") declare fn GetMenu(hwnd: *void) -> *void
+@library("user32") declare fn CreatePopupMenu() -> *void
+@library("user32") declare fn CreateMenu() -> *void
+@library("user32") declare fn AppendMenuW(menu: *void, flags: u32, id: usize, text: *u16) -> i32
+@library("user32") declare fn ModifyMenuW(menu: *void, id: u32, flags: u32, newId: usize, text: *u16) -> i32
+@library("user32") declare fn DestroyMenu(menu: *void) -> i32
+@library("user32") declare fn SetMenu(hwnd: *void, menu: *void) -> i32
+@library("user32") declare fn DrawMenuBar(hwnd: *void) -> i32
+@library("user32") declare fn CheckMenuItem(menu: *void, id: u32, flags: u32) -> u32
+@library("user32")
+declare fn TrackPopupMenuEx(menu: *void, flags: u32, x: i32, y: i32, hwnd: *void, params: *void) -> i32
+
+const MF_STRING: u32 = 0x0000
+const MF_POPUP: u32 = 0x0010
+const MF_SEPARATOR: u32 = 0x0800
+const MF_CHECKED: u32 = 0x0008
+const MF_UNCHECKED: u32 = 0x0000
+const TPM_RETURNCMD: u32 = 0x0100
+const TPM_RIGHTBUTTON: u32 = 0x0002
+/// Bit 30 of the lParam of a key message: the key was already down.
+const KEY_REPEAT_BIT: isize = 0x40000000
+/// Command ids run from 1 to this one; from 0xF000 on they are the commands of the system menu (SC_SIZE...).
+const COMMAND_LAST: u32 = 0xEFFF
+
+/// The tree an item belongs to.
+struct Tree {
+    /// The HMENU at the top.
+    root: *void
+    /// The window the standard items act on; nil for a tray icon.
+    window: *void
+    /// The tree is the menu bar of `window`.
+    bar: bool
+}
+
+/// One item of a living menu.
+struct ItemRec {
+    /// The application's id; it counts only when `action` is None.
+    appId: u32
+    /// The id WM_COMMAND carries, unique among the living items.
+    cmd: u32
+    /// The HMENU the item is in, and its tree.
+    owner: *void
+    tree: Tree
+    action: Option<StandardAction>
+    enabled: bool
+    checked: bool
+    shortcut: Option<Accelerator>
+}
+
+global gItems: *Vec<ItemRec> = nil
+global gNextCmd: u32 = 1
+/// The popup that is open now, nil when none is.
+global gTracked: *void = nil
+/// The open popup was given back while it was open: it is destroyed when it closes.
+global gReleaseTracked: bool = false
+
+/// The records of every living menu. The list itself lives until the process ends.
+fn items() -> *Vec<ItemRec> {
+    if gItems == nil { gItems = new Vec<ItemRec>() }
+    return gItems
+}
+
+fn itemOf(cmd: u32) -> *ItemRec {
+    for r in *items() {
+        if r.cmd == cmd { return r }
+    }
+    return nil
+}
+
+/// A command id no living item has, 0 when all are taken.
+fn newCmd() -> u32 {
+    for i in 0..COMMAND_LAST {
+        local cmd = gNextCmd
+        gNextCmd = gNextCmd == COMMAND_LAST ? 1 : gNextCmd + 1
+        if itemOf(cmd) == nil { return cmd }
+    }
+    return 0
+}
+
+/// The shown form of a shortcut: "Ctrl+Shift+K", "Alt+F4", "Ctrl+,".
+export fn acceleratorText(acc: Accelerator) -> String {
+    local out = String()
+    if (acc.modifiers & MOD_CONTROL) != 0 { out.append("Ctrl+") }
+    if (acc.modifiers & MOD_ALT) != 0 { out.append("Alt+") }
+    if (acc.modifiers & MOD_SHIFT) != 0 { out.append("Shift+") }
+    if (acc.modifiers & MOD_SUPER) != 0 { out.append("Win+") }
+    local typed = usLayoutText(acc.key, false)
+    if typed.len == 1 && typed[0] > b' ' {
+        out.append(String(typed).toUpperAscii())
+    } else {
+        out.append(keyCodeName(acc.key))
+    }
+    return out
+}
+
+/// The text of an item as Windows reads it: the shortcut stands after a tab, and a single "&" would underline the next
+/// letter. A tab or a NUL in the title becomes a space, because they would end the title there.
+export fn itemText(title: str, shortcut: Option<Accelerator>) -> String {
+    local out = String()
+    for c in title {
+        if c == b'&' { out.push(b'&') }
+        out.push(c == b'\t' || c == 0 ? b' ' : c)
+    }
+    switch shortcut {
+        case Option.Some(acc) {
+            out.append("\t")
+            out.append(acceleratorText(acc))
+        }
+        case Option.None { }
+    }
+    return out
+}
+
+/// Copies the entries of `menu` into the HMENU `h`. An entry Windows refuses is left out.
+fn fill(h: *void, menu: *Menu, tree: *Tree) {
+    for e in menu.entries {
+        switch *e {
+            case MenuEntry.Command(c) {
+                addItem(h, tree, c.title.asStr(), ItemRec {
+                    appId: c.id, cmd: newCmd(), owner: h, tree: *tree, action: Option.None, enabled: c.enabled,
+                    checked: c.checked, shortcut: c.shortcut
+                })
+            }
+            case MenuEntry.Standard(action) {
+                local title = standardTitle(action, tree.window != nil)
+                if title.len != 0 {
+                    addItem(h, tree, title, ItemRec {
+                        appId: 0, cmd: newCmd(), owner: h, tree: *tree, action: Option.Some(action), enabled: true,
+                        checked: false, shortcut: Option.None
+                    })
+                }
+            }
+            case MenuEntry.Submenu(b) {
+                local child = b.get()
+                local sub = CreatePopupMenu()
+                if sub != nil {
+                    fill(sub, child, tree)
+                    local text = toWide(itemText(child.title.asStr(), Option.None).asStr())
+                    // The parent owns the submenu from here on.
+                    if AppendMenuW(h, MF_POPUP, sub as usize, text.get(0)) == 0 { DestroyMenu(sub) }
+                }
+            }
+            case MenuEntry.Separator { AppendMenuW(h, MF_SEPARATOR, 0, nil) }
+        }
+    }
+}
+
+fn addItem(h: *void, tree: *Tree, title: str, rec: ItemRec) {
+    if rec.cmd == 0 { return }
+    local text = toWide(itemText(title, rec.shortcut).asStr())
+    if AppendMenuW(h, MF_STRING, rec.cmd as usize, text.get(0)) == 0 { return }
+    applyState(&rec)
+    items().push(rec)
+}
+
+/// The title of a standard item, "" when Windows has no such action or it needs a window and there is none.
+fn standardTitle(action: StandardAction, hasWindow: bool) -> str {
+    switch action {
+        case StandardAction.Quit { return "Exit" }
+        case StandardAction.CloseWindow { return hasWindow ? "Close" : "" }
+        case StandardAction.Minimize { return hasWindow ? "Minimize" : "" }
+        case StandardAction.Zoom { return hasWindow ? "Maximize" : "" }
+        case StandardAction.About, StandardAction.Services, StandardAction.Hide, StandardAction.HideOthers,
+            StandardAction.ShowAll, StandardAction.ToggleFullscreen, StandardAction.BringAllToFront,
+            StandardAction.Undo, StandardAction.Redo, StandardAction.Cut, StandardAction.Copy, StandardAction.Paste,
+            StandardAction.SelectAll { return "" }
+    }
+}
+
+/// Shows the enabled and the checked state of an item in its menu.
+fn applyState(rec: *ItemRec) {
+    EnableMenuItem(rec.owner, rec.cmd, MF_BYCOMMAND | (rec.enabled ? MF_ENABLED : MF_GRAYED))
+    CheckMenuItem(rec.owner, rec.cmd, MF_BYCOMMAND | (rec.checked ? MF_CHECKED : MF_UNCHECKED))
+}
+
+/// Copies `menu` into a new HMENU, a menu bar or a popup; nil when Windows gives none. The standard items act on
+/// `window`, nil for a tray icon. The caller gives the result back with `menuRelease`.
+export fn menuBuild(menu: *Menu, bar: bool, window: *void) -> *void {
+    local root = bar ? CreateMenu() : CreatePopupMenu()
+    if root == nil { return nil }
+    local tree = Tree { root: root, window: window, bar: bar }
+    fill(root, menu, &tree)
+    return root
+}
+
+/// Destroys a tree made by `menuBuild`; nil is ignored. The popup that is open now goes when it closes.
+export fn menuRelease(root: *void) {
+    if root == nil { return }
+    if root == gTracked {
+        gReleaseTracked = true
+        return
+    }
+    forgetTree(root)
+    DestroyMenu(root)
+}
+
+/// Removes the records of a tree.
+fn forgetTree(root: *void) {
+    local list = items()
+    local i: usize = 0
+    while i < list.length() {
+        if list.get(i).tree.root == root { list.remove(i) } else { i += 1 }
+    }
+}
+
+/// Puts `menu` into the window in place of its menu bar; nil removes the bar. False when the window is not a Win32
+/// one or refuses the menu.
+export fn setWindowMenu(window: RawWindowHandle, menu: *Menu) -> bool {
+    local hwnd = hwndOf(window)
+    if hwnd == nil { return false }
+    local root: *void = nil
+    if menu != nil {
+        root = menuBuild(menu, true, hwnd)
+        if root == nil { return false }
+    }
+    // One SetMenu for the change, so the client area is resized once. It does not destroy the old bar.
+    local old = GetMenu(hwnd)
+    if SetMenu(hwnd, root) == 0 {
+        menuRelease(root)
+        return false
+    }
+    menuRelease(old)
+    return true
+}
+
+/// Forgets the menu bar of a window that is being destroyed; Windows destroys the HMENU with it.
+export fn windowDestroyed(hwnd: *void) {
+    local bar = GetMenu(hwnd)
+    if bar != nil { forgetTree(bar) }
+}
+
+/// Shows a context menu at a position of the client area and returns when it is closed. False when the window is not a
+/// Win32 one or another popup is open.
+export fn showContextMenu(window: RawWindowHandle, menu: *Menu, position: Position) -> bool {
+    local hwnd = hwndOf(window)
+    if hwnd == nil { return false }
+    local dpi = GetDpiForWindow(hwnd)
+    local scale = dpi == 0 ? 1.0 : (dpi as f64) / 96.0
+    local p = positionToPhysical(position, scale)
+    local pt = WinPoint { x: p.x, y: p.y }
+    if ClientToScreen(hwnd, &pt) == 0 { return false }
+    local root = menuBuild(menu, false, hwnd)
+    if root == nil { return false }
+    local shown = menuTrackAt(hwnd, root, pt.x, pt.y)
+    menuRelease(root)
+    return shown
+}
+
+/// Opens the popup `root` at a point of the screen, waits until it closes and carries out the item chosen. `owner`
+/// receives the messages of the menu. False when another popup is open. The caller may give `root` back at any time,
+/// also from an event that arrives while it is open.
+export fn menuTrackAt(owner: *void, root: *void, x: i32, y: i32) -> bool {
+    if gTracked != nil { return false }
+    gTracked = root
+    // The popup closes on a click elsewhere only when its owner is in the foreground and gets a message afterwards.
+    SetForegroundWindow(owner)
+    local cmd = TrackPopupMenuEx(root, TPM_RETURNCMD | TPM_RIGHTBUTTON, x, y, owner, nil)
+    PostMessageW(owner, WM_NULL, 0, 0)
+    gTracked = nil
+    local release = gReleaseTracked
+    gReleaseTracked = false
+    if cmd > 0 { activate(itemOf(cmd as u32)) }
+    if release { menuRelease(root) }
+    return true
+}
+
+/// Carries out an item: a command sends its id, a standard item acts on its window. The handler may change the menus,
+/// so nothing is read from `rec` after the event.
+fn activate(rec: *ItemRec) {
+    if rec == nil || !rec.enabled { return }
+    switch rec.action {
+        case Option.Some(action) { runStandard(action, rec.tree.window) }
+        case Option.None { appEvent(AppEvent.MenuItem(rec.appId)) }
+    }
+}
+
+fn runStandard(action: StandardAction, window: *void) {
+    switch action {
+        case StandardAction.Quit { requestExit() }
+        case StandardAction.CloseWindow { PostMessageW(window, WM_CLOSE, 0, 0) }
+        case StandardAction.Minimize { ShowWindow(window, SW_MINIMIZE) }
+        case StandardAction.Zoom { ShowWindow(window, IsZoomed(window) != 0 ? SW_RESTORE : SW_SHOWMAXIMIZED) }
+        // `standardTitle` leaves these out of the menu.
+        case StandardAction.About, StandardAction.Services, StandardAction.Hide, StandardAction.HideOthers,
+            StandardAction.ShowAll, StandardAction.ToggleFullscreen, StandardAction.BringAllToFront,
+            StandardAction.Undo, StandardAction.Redo, StandardAction.Cut, StandardAction.Copy, StandardAction.Paste,
+            StandardAction.SelectAll { }
+    }
+}
+
+/// Carries out a WM_COMMAND from the menu bar of `hwnd`. False when it comes from something else: a control has its
+/// handle in lParam, an accelerator table has 1 in the high word of wParam.
+export fn menuCommand(hwnd: *void, wParam: usize, lParam: isize) -> bool {
+    if lParam != 0 || ((wParam >> 16) & 0xFFFF) != 0 { return false }
+    local rec = itemOf((wParam & 0xFFFF) as u32)
+    if rec == nil || !rec.tree.bar || rec.tree.window != hwnd { return false }
+    activate(rec)
+    return true
+}
+
+/// Carries out the item of the menu bar whose shortcut this key message is. True when there is an enabled one: the
+/// message then must not become text. A key that repeats carries nothing out.
+export fn translateShortcut(msg: *WinMsg) -> bool {
+    if msg.message != WM_KEYDOWN && msg.message != WM_SYSKEYDOWN { return false }
+    local vk = (msg.wParam & 0xFFFFFFFF) as u32
+    local mods = modifiersNow()
+    for r in *items() {
+        if !r.tree.bar || r.tree.window != msg.hwnd || !r.enabled { continue }
+        switch r.shortcut {
+            case Option.Some(acc) {
+                if acc.modifiers == mods && vkOfKey(acc.key) == vk {
+                    if (msg.lParam & KEY_REPEAT_BIT) == 0 { activate(r) }
+                    return true
+                }
+            }
+            case Option.None { }
+        }
+    }
+    return false
+}
+
+/// Applies `change` to every living item with the application's id, and draws the menu bars it touches again. False
+/// when there is none.
+fn changeItems<F: fn(*ItemRec)>(id: u32, change: F) -> bool {
+    local found = false
+    for r in *items() {
+        if r.appId != id || r.action.isSome() { continue }
+        change(r)
+        applyState(r)
+        if r.tree.bar { DrawMenuBar(r.tree.window) }
+        found = true
+    }
+    return found
+}
+
+export fn setItemEnabled(id: u32, enabled: bool) -> bool { return changeItems(id, |r| { r.enabled = enabled }) }
+
+export fn setItemChecked(id: u32, checked: bool) -> bool { return changeItems(id, |r| { r.checked = checked }) }
+
+export fn setItemTitle(id: u32, title: str) -> bool {
+    return changeItems(id, |r| {
+        local text = toWide(itemText(title, r.shortcut).asStr())
+        ModifyMenuW(r.owner, r.cmd, MF_BYCOMMAND | MF_STRING, r.cmd as usize, text.get(0))
+    })
+}
+
+/// Windows has no menu bar of the application.
+export fn setAppMenu(menu: *Menu) -> bool { return false }

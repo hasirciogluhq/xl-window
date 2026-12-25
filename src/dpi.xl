@@ -69,17 +69,21 @@ export fn roundToI64(v: f64) -> i64 {
     return -((0.5 - v) as i64)
 }
 
-fn roundToU32(v: f64) -> u32 {
-    if v <= 0.0 { return 0 }
+/// Rounds to a pixel count: 0 for a negative number and for NaN, the largest `u32` when `v` is above it.
+export fn roundToU32(v: f64) -> u32 {
+    // Written so that NaN, which compares false with everything, gives 0.
+    if !(v > 0.0) { return 0 }
     if v >= 4294967295.0 { return 4294967295 }
     return (v + 0.5) as u32
 }
 
-fn roundToI32(v: f64) -> i32 {
-    local r = roundToI64(v)
-    if r > 2147483647 { return 2147483647 }
-    if r < -2147483648 { return -2147483648 }
-    return r as i32
+/// Rounds to a pixel position, held inside the range of `i32`; 0 for NaN.
+export fn roundToI32(v: f64) -> i32 {
+    // The range is checked before the cast: a float outside the integer range casts differently per CPU.
+    if v != v { return 0 }
+    if v >= 2147483647.0 { return 2147483647 }
+    if v <= -2147483648.0 { return -2147483648 }
+    return roundToI64(v) as i32
 }
 
 impl PhysicalSize {

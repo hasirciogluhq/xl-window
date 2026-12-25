@@ -1,0 +1,155 @@
+// Files dragged onto a window: the target side of the XDND protocol, version 5
+// (https://www.freedesktop.org/wiki/Specifications/XDND/). The source sends client messages; the paths come through the
+// XdndSelection as text/uri-list, asked for at the first position, so `HoveredFile` can name them before the drop.
+
+from "std" import Vec, String
+from "std/str" import fromParts
+from "../clipboard/linux_codec" import parseUriList
+from "../core" import intern
+from "../event" import WindowEvent
+from "../platform/linux/state" import XWin, Atom, xs, atomOf
+from "../platform/linux/wm" import propLongs, takeBytes
+from "../platform/linux/xlib" import XConvertSelection, XSendEvent, XFlush, clientMessage, evI64, evU64, XA_ATOM
+
+/// The offsets of the five longs of a ClientMessage.
+const DATA_0 = 56
+const DATA_1 = 64
+const DATA_2 = 72
+const DATA_3 = 80
+
+/// The most types read from the list of a source that offers more than three.
+const MAX_TYPES = 64
+/// The longest list of paths taken, in bytes.
+const MAX_LIST = 1 << 20
+
+/// The drag over one of the windows. There is one pointer, so there is one drag.
+class Drag {
+    /// The window under the pointer, 0 when nothing is dragged.
+    target: u64
+    source: u64
+    /// The source offers files.
+    files: bool
+    asked: bool
+    /// The paths came and were sent as `HoveredFile`.
+    hovered: bool
+    /// The drop came before the paths did.
+    dropped: bool
+    paths: Vec<String>
+}
+
+global gDrag: *Drag = nil
+
+fn drag() -> *Drag {
+    if gDrag == nil { gDrag = new Drag() }
+    return gDrag
+}
+
+/// Ends the drag, if there is one.
+export fn forgetDrag() {
+    if gDrag != nil { delete gDrag }
+    gDrag = nil
+}
+
+/// A ClientMessage that is not from the window manager.
+export fn onDropMessage(x: *XWin, ev: *u8) {
+    local kind = evU64(ev, 40)
+    local source = evU64(ev, DATA_0)
+    if kind == atomOf(Atom.XdndEnter) {
+        forgetDrag()
+        local d = drag()
+        d.target = x.win
+        d.source = source
+        d.files = offersFiles(ev, source)
+        return
+    }
+    local d = drag()
+    // Messages of a drag that ended, or that never entered this window.
+    if d.target != x.win || d.source != source { return }
+    if kind == atomOf(Atom.XdndPosition) {
+        if d.files && !d.asked { askForPaths(x, evU64(ev, DATA_3)) }
+        reply(d, Atom.XdndStatus, d.files)
+    } else if kind == atomOf(Atom.XdndLeave) {
+        endHover(x)
+    } else if kind == atomOf(Atom.XdndDrop) {
+        if !d.files {
+            finish(x)
+            return
+        }
+        d.dropped = true
+        if !d.asked {
+            askForPaths(x, evU64(ev, DATA_2))
+        } else if d.hovered {
+            finish(x)
+        }
+    }
+}
+
+/// True when the source of an XdndEnter offers text/uri-list: among the three types of the message, or in the list the
+/// source keeps in a property when it has more.
+fn offersFiles(ev: *u8, source: u64) -> bool {
+    local wanted = atomOf(Atom.UriList)
+    if (evI64(ev, DATA_1) & 1) == 0 {
+        return evU64(ev, DATA_2) == wanted || evU64(ev, DATA_3) == wanted || evU64(ev, DATA_3 + 8) == wanted
+    }
+    local types: [i64; MAX_TYPES] = [0; MAX_TYPES]
+    local n = propLongs(source, atomOf(Atom.XdndTypeList), XA_ATOM, &types[0], MAX_TYPES)
+    for i in 0..n {
+        if types[i] as u64 == wanted { return true }
+    }
+    return false
+}
+
+fn askForPaths(x: *XWin, time: u64) {
+    local s = xs()
+    drag().asked = true
+    XConvertSelection(s.display, atomOf(Atom.XdndSelection), atomOf(Atom.UriList), atomOf(Atom.XlDrop), x.win, time)
+    XFlush(s.display)
+}
+
+/// SelectionNotify for a window: the paths came, or the source refused.
+export fn onDropData(x: *XWin, ev: *u8) {
+    local d = drag()
+    if evU64(ev, 40) != atomOf(Atom.XdndSelection) || d.target != x.win || d.hovered { return }
+    local bytes = Vec<u8>()
+    // The property is 0 when the source refused.
+    if evU64(ev, 56) != 0 && takeBytes(x.win, atomOf(Atom.XlDrop), &bytes, MAX_LIST) == atomOf(Atom.UriList)
+        && !bytes.isEmpty() {
+        d.paths = parseUriList(fromParts(bytes.get(0), bytes.length()))
+    }
+    d.hovered = true
+    if d.dropped {
+        finish(x)
+        return
+    }
+    // The callback may close the window, which does not end the drag: `d` stays valid.
+    for path in d.paths { x.input.emit(WindowEvent.HoveredFile(intern(path.asStr()))) }
+}
+
+/// The pointer left the window, or the source gave up.
+fn endHover(x: *XWin) {
+    local told = drag().hovered && !drag().paths.isEmpty()
+    forgetDrag()
+    if told { x.input.emit(WindowEvent.HoveredFileCancelled) }
+}
+
+/// Tells the source that the drop is over, then sends the paths.
+fn finish(x: *XWin) {
+    local d = drag()
+    reply(d, Atom.XdndFinished, !d.paths.isEmpty())
+    for path in d.paths { x.input.emit(WindowEvent.DroppedFile(intern(path.asStr()))) }
+    forgetDrag()
+}
+
+/// Sends XdndStatus or XdndFinished to the source. Both have the target, whether it accepts, and the action at the same
+/// place or not at all: the status has an empty rectangle between them.
+fn reply(d: *Drag, kind: Atom, accepted: bool) {
+    local s = xs()
+    local action = accepted ? atomOf(Atom.XdndActionCopy) as i64 : 0
+    local yes: i64 = accepted ? 1 : 0
+    local ev = clientMessage(d.source, atomOf(kind), [d.target as i64, yes, 0, 0, action])
+    if kind == Atom.XdndFinished {
+        ev = clientMessage(d.source, atomOf(kind), [d.target as i64, yes, action, 0, 0])
+    }
+    XSendEvent(s.display, d.source, 0, 0, ev.ptr())
+    XFlush(s.display)
+}

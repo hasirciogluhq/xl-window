@@ -1,0 +1,181 @@
+// macOS clipboard: NSPasteboard.
+//
+// The public functions use the general pasteboard. The `...To` and `...From` functions take the pasteboard as a
+// parameter, so a test works on a private one (`pasteboardWithUniqueName`) and never touches the user's clipboard.
+//
+// Images: a read redraws the pasteboard's image into a bitmap of our own, premultiplied RGBA, and unpremultiplies it.
+// That bitmap has no row padding and one known layout, whatever the depth or colour space of the source was. A write
+// sends PNG.
+
+from "std" import Vec, String, Option
+from "../image" import Image, MAX_IMAGE_SIDE
+from "../platform/macos/objc" import cls, sel, send, send1, msgPP, msgU, msgRetI, msgRetU, msgRect, nsRect, nsString,
+    strOf, objc_autoreleasePoolPush, objc_autoreleasePoolPop
+from "../platform/macos/app" import bitmapOf
+
+/// `NSPasteboardTypeString`.
+const TYPE_TEXT = "public.utf8-plain-text"
+/// `NSPasteboardTypePNG`.
+const TYPE_PNG = "public.png"
+/// `NSPasteboardTypeTIFF`.
+const TYPE_TIFF = "public.tiff"
+/// `NSBitmapImageFileTypePNG`.
+const BITMAP_FILE_PNG: u64 = 4
+/// `bitmapFormat` 0: alpha last and premultiplied, the layout the redraw reads.
+const FORMAT_PREMULTIPLIED: u64 = 0
+/// The designated initializer of NSBitmapImageRep.
+const INIT_BITMAP = "initWithBitmapDataPlanes:pixelsWide:pixelsHigh:bitsPerSample:samplesPerPixel:" +
+    "hasAlpha:isPlanar:colorSpaceName:bitmapFormat:bytesPerRow:bitsPerPixel:"
+
+// `objc_msgSend` prototypes this file needs and the shared ones do not have.
+@library("objc") @mangle("objc_msgSend") declare fn clipMsgUP(r: *void, s: *void, a: u64, b: *void) -> *void
+@library("objc") @mangle("objc_msgSend") declare fn clipMsgPPRetB(r: *void, s: *void, a: *void, b: *void) -> u8
+@library("objc") @mangle("objc_msgSend") declare fn clipMsgInitBitmap(r: *void, s: *void, planes: *void, w: i64, h: i64,
+    bps: i64, spp: i64, alpha: bool, planar: bool, space: *void, format: u64, rowBytes: i64, bpp: i64) -> *void
+
+fn generalPasteboard() -> *void { return send(cls("NSPasteboard"), "generalPasteboard") }
+
+// ---- text ---------------------------------------------------------------------------------------
+
+/// Replaces the pasteboard's content with `text`. False when the pasteboard refuses it.
+export fn writeTextTo(pb: *void, text: str) -> bool {
+    send(pb, "clearContents")
+    return clipMsgPPRetB(pb, sel("setString:forType:"), nsString(text), nsString(TYPE_TEXT)) != 0
+}
+
+export fn readTextFrom(pb: *void) -> Option<String> {
+    local ns = send1(pb, "stringForType:", nsString(TYPE_TEXT))
+    if ns == nil { return Option.None }
+    return Option.Some(String(strOf(ns)))
+}
+
+// ---- images -------------------------------------------------------------------------------------
+
+/// An autoreleased bitmap of `width` x `height` pixels with premultiplied RGBA, nil when there is no memory.
+fn premultipliedBitmap(width: i64, height: i64) -> *void {
+    local alloc = send(cls("NSBitmapImageRep"), "alloc")
+    local rep = clipMsgInitBitmap(alloc, sel(INIT_BITMAP.ptr), nil, width, height, 8, 4, true, false,
+        nsString("NSDeviceRGBColorSpace"), FORMAT_PREMULTIPLIED, width * 4, 32)
+    if rep == nil { return nil }
+    return send(rep, "autorelease")
+}
+
+/// One channel of a premultiplied pixel back to straight alpha, rounded to the nearest value.
+fn straight(channel: u8, alpha: u32) -> u8 {
+    if alpha == 0 { return 0 }
+    local value = (channel as u32 * 255 + alpha / 2) / alpha
+    return value > 255 ? 255 : value as u8
+}
+
+/// The pixels of `rep`, a premultiplied bitmap of `width` x `height`, as straight RGBA rows from the top.
+fn unpremultiplied(rep: *void, width: u32, height: u32) -> Image {
+    local rowBytes = msgRetI(rep, sel("bytesPerRow")) as usize
+    local data = send(rep, "bitmapData") as usize
+    local pixels = Vec<u8>()
+    pixels.reserve(width as usize * height as usize * 4)
+    for y in 0..height as usize {
+        for x in 0..width as usize {
+            local p = (data + y * rowBytes + x * 4) as *u8
+            local alpha = p[3] as u32
+            pixels.push(straight(p[0], alpha))
+            pixels.push(straight(p[1], alpha))
+            pixels.push(straight(p[2], alpha))
+            pixels.push(p[3])
+        }
+    }
+    return Image { width: width, height: height, pixels: pixels }
+}
+
+/// The image `src` drawn into a bitmap of our own. Gives nothing for a size that `Image` does not take.
+fn redrawn(src: *void) -> Option<Image> {
+    local width = msgRetI(src, sel("pixelsWide"))
+    local height = msgRetI(src, sel("pixelsHigh"))
+    if width <= 0 || height <= 0 || width > MAX_IMAGE_SIDE || height > MAX_IMAGE_SIDE { return Option.None }
+    local dst = premultipliedBitmap(width, height)
+    if dst == nil { return Option.None }
+    local context = send1(cls("NSGraphicsContext"), "graphicsContextWithBitmapImageRep:", dst)
+    if context == nil { return Option.None }
+    send(cls("NSGraphicsContext"), "saveGraphicsState")
+    send1(cls("NSGraphicsContext"), "setCurrentContext:", context)
+    msgRect(src, sel("drawInRect:"), nsRect(0.0, 0.0, width as f64, height as f64))
+    send(cls("NSGraphicsContext"), "restoreGraphicsState")
+    return Option.Some(unpremultiplied(dst, width as u32, height as u32))
+}
+
+/// The first image of `pb` as PNG or TIFF, `None` when it holds none or the data does not decode.
+export fn readImageFrom(pb: *void) -> Option<Image> {
+    local data = send1(pb, "dataForType:", nsString(TYPE_PNG))
+    if data == nil { data = send1(pb, "dataForType:", nsString(TYPE_TIFF)) }
+    if data == nil { return Option.None }
+    local src = send1(cls("NSBitmapImageRep"), "imageRepWithData:", data)
+    if src == nil { return Option.None }
+    return redrawn(src)
+}
+
+/// Puts `image` on the pasteboard as PNG.
+export fn writeImageTo(pb: *void, image: *Image) -> bool {
+    local rep = bitmapOf(image)
+    if rep == nil { return false }
+    local png = clipMsgUP(rep, sel("representationUsingType:properties:"), BITMAP_FILE_PNG, nil)
+    if png == nil { return false }
+    send(pb, "clearContents")
+    return clipMsgPPRetB(pb, sel("setData:forType:"), png, nsString(TYPE_PNG)) != 0
+}
+
+// ---- files --------------------------------------------------------------------------------------
+
+/// The paths of the file URLs on `pb`; empty when there are none.
+export fn readFilesFrom(pb: *void) -> Vec<String> {
+    local paths = Vec<String>()
+    local classes = send1(cls("NSArray"), "arrayWithObject:", cls("NSURL"))
+    local urls = msgPP(pb, sel("readObjectsForClasses:options:"), classes, nil)
+    if urls == nil { return paths }
+    for i in 0..msgRetU(urls, sel("count")) {
+        paths.push(String(strOf(send(msgU(urls, sel("objectAtIndex:"), i), "path"))))
+    }
+    return paths
+}
+
+/// Empties the pasteboard. False when it has no content to check.
+export fn clearPasteboard(pb: *void) -> bool {
+    return msgRetI(pb, sel("clearContents")) > 0
+}
+
+// ---- the general pasteboard ---------------------------------------------------------------------
+
+/// The text, `None` when the clipboard holds none.
+export fn readText() -> Option<String> {
+    local pool = objc_autoreleasePoolPush()
+    defer objc_autoreleasePoolPop(pool)
+    return readTextFrom(generalPasteboard())
+}
+
+export fn writeText(text: str) -> bool {
+    local pool = objc_autoreleasePoolPush()
+    defer objc_autoreleasePoolPop(pool)
+    return writeTextTo(generalPasteboard(), text)
+}
+
+export fn readImage() -> Option<Image> {
+    local pool = objc_autoreleasePoolPush()
+    defer objc_autoreleasePoolPop(pool)
+    return readImageFrom(generalPasteboard())
+}
+
+export fn writeImage(image: *Image) -> bool {
+    local pool = objc_autoreleasePoolPush()
+    defer objc_autoreleasePoolPop(pool)
+    return writeImageTo(generalPasteboard(), image)
+}
+
+export fn readFiles() -> Vec<String> {
+    local pool = objc_autoreleasePoolPush()
+    defer objc_autoreleasePoolPop(pool)
+    return readFilesFrom(generalPasteboard())
+}
+
+export fn clear() -> bool {
+    local pool = objc_autoreleasePoolPush()
+    defer objc_autoreleasePoolPop(pool)
+    return clearPasteboard(generalPasteboard())
+}

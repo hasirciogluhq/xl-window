@@ -1,0 +1,15 @@
+// Dialogs on Linux: X11 has none, a toolkit or the desktop portal draws them. Every function refuses.
+
+from "std" import Vec, String, Option, Result
+from "../error" import OsError, unsupported
+from "index" import MessageDialog, MessageChoice, FileDialog
+
+fn refusal() -> OsError { return unsupported("dialogs are not supported on Linux") }
+
+export fn showMessage(dialog: *MessageDialog) -> Result<MessageChoice, OsError> { return Result.Err(refusal()) }
+
+export fn openFiles(dialog: *FileDialog, many: bool) -> Result<Vec<String>, OsError> { return Result.Err(refusal()) }
+
+export fn openFolder(dialog: *FileDialog) -> Result<Option<String>, OsError> { return Result.Err(refusal()) }
+
+export fn saveFile(dialog: *FileDialog) -> Result<Option<String>, OsError> { return Result.Err(refusal()) }

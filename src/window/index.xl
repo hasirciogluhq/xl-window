@@ -1,0 +1,416 @@
+// Windows: the attributes a window is created from and the `Window` object.
+//
+// A method that returns a `bool` and changes something gives false when the platform cannot do it. Every method of a closed
+// window does nothing and returns false or the empty value.
+
+from "std" import Option, Result
+import "../core" as core
+from "../cursor" import CursorIcon, CursorGrabMode
+from "../dpi" import Size, Position, PhysicalSize, PhysicalPosition, LogicalPosition
+from "../error" import OsError
+from "../event" import Theme
+from "../handle" import RawWindowHandle, RawDisplayHandle
+from "../image" import Image, Color
+from "../monitor" import MonitorInfo
+#if os == "macos"
+import "macos" as backend
+import "../cursor/macos" as cursor
+import "../loop/macos" as platform
+#elif os == "windows"
+import "windows" as backend
+import "../cursor/windows" as cursor
+import "../loop/windows" as platform
+#elif os == "linux"
+import "linux" as backend
+import "../cursor/linux" as cursor
+import "../loop/linux" as platform
+#endif
+
+/// Identifies a window for the whole life of the event loop. Ids are never reused.
+export struct WindowId { id: u64 }
+
+export fn ==(a: *WindowId, b: *WindowId) -> bool { return a.id == b.id }
+
+/// Fullscreen mode. The video mode never changes.
+export enum Fullscreen: i32 {
+    Windowed
+    /// Covers the monitor the window is on, without a frame. On macOS the window gets its own space.
+    Borderless
+    /// macOS: covers the screen in the current space at once, without the animation. Elsewhere the same as `Borderless`.
+    Simple
+}
+
+/// Where the window sits among the other windows.
+export enum WindowLevel: i32 { AlwaysOnBottom, Normal, AlwaysOnTop }
+
+/// How strongly to ask for the user's attention.
+export enum UserAttentionType: i32 {
+    /// Until the user focuses the window (macOS: bounces the Dock icon until then).
+    Critical
+    /// Briefly (macOS: one bounce).
+    Informational
+}
+
+/// How the title bar shares the window with the content.
+export enum TitlebarStyle: i32 {
+    /// The title bar of the platform, above the client area.
+    Standard
+    /// The client area goes under a title bar without a background; the buttons stay (macOS).
+    Overlay
+    /// As `Overlay`, without the title and the buttons. The application moves the window with `dragWindow`.
+    Hidden
+}
+
+/// The translucent system material behind the client area. It shows where the renderer leaves the client area transparent.
+export enum BackgroundMaterial: i32 {
+    None
+    /// macOS: under-window background. Windows 11: Mica.
+    Window
+    /// macOS: sidebar. Windows 11: tabbed Mica.
+    Sidebar
+    /// macOS: popover. Windows 11: Acrylic.
+    Popover
+    /// macOS: HUD window. Windows 11: Acrylic.
+    Hud
+}
+
+/// Whether macOS may group the windows of the application as tabs.
+export enum TabbingMode: i32 { Automatic, Preferred, Disallowed }
+
+/// The title bar buttons of `WindowAttributes.enabledButtons`.
+export const BUTTON_CLOSE = 1
+export const BUTTON_MINIMIZE = 2
+export const BUTTON_MAXIMIZE = 4
+export const BUTTONS_ALL = 7
+
+/// Everything a window is created from. Start from `windowAttributes()` and change fields.
+export struct WindowAttributes {
+    title: str
+    /// The client area size; `None` gives 800 x 600 logical.
+    innerSize: Option<Size>
+    minInnerSize: Option<Size>
+    maxInnerSize: Option<Size>
+    /// The outer position of the top-left corner; `None` lets the platform choose.
+    position: Option<Position>
+    resizable: bool
+    enabledButtons: u32
+    maximized: bool
+    visible: bool
+    /// The client area keeps the alpha channel of what the renderer draws.
+    transparent: bool
+    decorations: bool
+    titlebar: TitlebarStyle
+    fullscreen: Fullscreen
+    windowLevel: WindowLevel
+    /// The theme of the window frame; `None` follows the system.
+    preferredTheme: Option<Theme>
+    /// The window gets focus when it is first shown.
+    active: bool
+    cursor: CursorIcon
+}
+
+/// The default attributes: title "xl-window", 800 x 600 logical, resizable, decorated, visible, active, windowed.
+export fn windowAttributes() -> WindowAttributes {
+    return WindowAttributes {
+        title: "xl-window",
+        innerSize: Option.None,
+        minInnerSize: Option.None,
+        maxInnerSize: Option.None,
+        position: Option.None,
+        resizable: true,
+        enabledButtons: BUTTONS_ALL,
+        maximized: false,
+        visible: true,
+        transparent: false,
+        decorations: true,
+        titlebar: TitlebarStyle.Standard,
+        fullscreen: Fullscreen.Windowed,
+        windowLevel: WindowLevel.Normal,
+        preferredTheme: Option.None,
+        active: true,
+        cursor: CursorIcon.Default
+    }
+}
+
+/// Creates the native window and its object, which the caller owns.
+export fn createWindow(attrs: *WindowAttributes) -> Result<*Window, OsError> {
+    local id = core.addWindow()
+    switch backend.create(attrs, id) {
+        case Result.Ok(native) {
+            local w = new Window { wid: WindowId { id: id }, native: native }
+            core.attachWindow(id, w as *void)
+            return Result.Ok(w)
+        }
+        case Result.Err(e) {
+            core.forgetWindow(id)
+            return Result.Err(e)
+        }
+    }
+}
+
+/// A window. Made by `ActiveEventLoop.createWindow`; `close` (or `delete`) destroys it.
+export class Window {
+    wid: WindowId
+    /// The record of the backend, nil once closed.
+    native: *void
+
+    fn id(self) -> WindowId { return self.wid }
+
+    /// False once the window is closed.
+    fn isOpen(self) -> bool { return self.native != nil }
+
+    /// Destroys the native window and sends `WindowEvent.Destroyed`.
+    fn close(self) {
+        if self.native == nil { return }
+        local native = self.native
+        self.native = nil
+        backend.destroy(native)
+        core.windowClosed(self.wid.id)
+        core.forgetWindow(self.wid.id)
+    }
+
+    fn drop(self) { self.close() }
+
+    // ---- drawing ----
+
+    /// Asks for one `WindowEvent.RedrawRequested`, delivered after the pending input events of this loop iteration. Several
+    /// requests in one iteration give one event.
+    fn requestRedraw(self) { core.requestRedraw(self.wid.id) }
+
+    /// Call right before presenting a frame (a hint some platforms use for pacing).
+    fn prePresentNotify(self) { }
+
+    /// Physical pixels per logical unit.
+    fn scaleFactor(self) -> f64 { return self.native == nil ? 1.0 : backend.scaleFactor(self.native) }
+
+    /// The native window, for a renderer.
+    fn rawWindowHandle(self) -> RawWindowHandle {
+        return self.native == nil ? RawWindowHandle.Unavailable : backend.rawHandle(self.native)
+    }
+
+    /// The native display connection.
+    fn rawDisplayHandle(self) -> RawDisplayHandle { return platform.rawDisplayHandle() }
+
+    // ---- title and frame ----
+
+    /// The title; valid until the next `setTitle` or the end of the loop iteration.
+    fn title(self) -> str { return self.native == nil ? "" : backend.title(self.native) }
+
+    fn setTitle(self, title: str) {
+        if self.native != nil { backend.setTitle(self.native, title) }
+    }
+
+    fn setDecorations(self, decorations: bool) {
+        if self.native != nil { backend.setDecorations(self.native, decorations) }
+    }
+
+    fn isDecorated(self) -> bool { return self.native != nil && backend.isDecorated(self.native) }
+
+    fn setTitlebarStyle(self, style: TitlebarStyle) -> bool {
+        return self.native != nil && backend.setTitlebarStyle(self.native, style)
+    }
+
+    /// Places the close button, the first of the window buttons, in the client area (macOS).
+    fn setButtonsPosition(self, position: LogicalPosition) -> bool {
+        return self.native != nil && backend.setButtonsPosition(self.native, position)
+    }
+
+    /// The `BUTTON_*` bits of the buttons that work.
+    fn setEnabledButtons(self, buttons: u32) -> bool { return self.native != nil && backend.setEnabledButtons(self.native, buttons) }
+
+    fn enabledButtons(self) -> u32 { return self.native == nil ? 0 : backend.enabledButtons(self.native) }
+
+    /// The icon in the title bar and the task bar (Windows, X11); `nil` restores the default. macOS has `setDockIcon`.
+    fn setIcon(self, icon: *Image) -> bool { return self.native != nil && backend.setIcon(self.native, icon) }
+
+    /// Marks unsaved changes: a dot in the close button (macOS).
+    fn setDocumentEdited(self, edited: bool) -> bool { return self.native != nil && backend.setDocumentEdited(self.native, edited) }
+
+    /// The file the window shows: its icon and path menu in the title bar (macOS); "" for none.
+    fn setRepresentedFile(self, path: str) -> bool { return self.native != nil && backend.setRepresentedFile(self.native, path) }
+
+    fn setTabbingMode(self, mode: TabbingMode) -> bool { return self.native != nil && backend.setTabbingMode(self.native, mode) }
+
+    // ---- look ----
+
+    /// `None` follows the system theme.
+    fn setTheme(self, theme: Option<Theme>) {
+        if self.native != nil { backend.setTheme(self.native, theme) }
+    }
+
+    fn theme(self) -> Theme { return self.native == nil ? Theme.Light : backend.theme(self.native) }
+
+    fn setTransparent(self, transparent: bool) -> bool { return self.native != nil && backend.setTransparent(self.native, transparent) }
+
+    /// The opacity of the whole window with its frame, held inside 0.0 to 1.0.
+    fn setOpacity(self, opacity: f64) -> bool {
+        // Written so that NaN gives 0.0.
+        local held = !(opacity > 0.0) ? 0.0 : opacity > 1.0 ? 1.0 : opacity
+        return self.native != nil && backend.setOpacity(self.native, held)
+    }
+
+    /// The color the client area has until the renderer draws.
+    fn setBackgroundColor(self, color: Color) -> bool { return self.native != nil && backend.setBackgroundColor(self.native, color) }
+
+    fn setBackgroundMaterial(self, material: BackgroundMaterial) -> bool {
+        return self.native != nil && backend.setBackgroundMaterial(self.native, material)
+    }
+
+    fn setShadow(self, shadow: bool) -> bool { return self.native != nil && backend.setShadow(self.native, shadow) }
+
+    /// Keeps the window out of screenshots and screen sharing, as far as the platform does that.
+    fn setContentProtected(self, protected: bool) -> bool {
+        return self.native != nil && backend.setContentProtected(self.native, protected)
+    }
+
+    // ---- size and position ----
+
+    /// The client area size in physical pixels.
+    fn innerSize(self) -> PhysicalSize {
+        return self.native == nil ? PhysicalSize { width: 0, height: 0 } : backend.innerSize(self.native)
+    }
+
+    /// The size with the frame, in physical pixels.
+    fn outerSize(self) -> PhysicalSize {
+        return self.native == nil ? PhysicalSize { width: 0, height: 0 } : backend.outerSize(self.native)
+    }
+
+    /// Asks for a new client area size. Returns true when the size changed at once; a `Resized` event follows either way when
+    /// the size changes.
+    fn requestInnerSize(self, size: Size) -> bool { return self.native != nil && backend.requestInnerSize(self.native, size) }
+
+    fn setMinInnerSize(self, size: Option<Size>) {
+        if self.native != nil { backend.setMinInnerSize(self.native, size) }
+    }
+
+    fn setMaxInnerSize(self, size: Option<Size>) {
+        if self.native != nil { backend.setMaxInnerSize(self.native, size) }
+    }
+
+    /// The client area grows and shrinks in these steps when the user resizes the window; `None` for any size.
+    fn setResizeIncrements(self, step: Option<Size>) -> bool {
+        return self.native != nil && backend.setResizeIncrements(self.native, step)
+    }
+
+    /// Keeps the ratio of width and height of the client area when the user resizes the window; `None` for any ratio.
+    fn setAspectRatio(self, ratio: Option<Size>) -> bool { return self.native != nil && backend.setAspectRatio(self.native, ratio) }
+
+    /// The top-left corner of the client area on the desktop, physical pixels.
+    fn innerPosition(self) -> PhysicalPosition {
+        return self.native == nil ? PhysicalPosition { x: 0, y: 0 } : backend.innerPosition(self.native)
+    }
+
+    /// The top-left corner of the frame on the desktop, physical pixels.
+    fn outerPosition(self) -> PhysicalPosition {
+        return self.native == nil ? PhysicalPosition { x: 0, y: 0 } : backend.outerPosition(self.native)
+    }
+
+    fn setOuterPosition(self, position: Position) {
+        if self.native != nil { backend.setOuterPosition(self.native, position) }
+    }
+
+    /// The monitor the window is mostly on.
+    fn currentMonitor(self) -> Option<MonitorInfo> { return self.native == nil ? Option.None : backend.currentMonitor(self.native) }
+
+    fn setResizable(self, resizable: bool) {
+        if self.native != nil { backend.setResizable(self.native, resizable) }
+    }
+
+    fn isResizable(self) -> bool { return self.native != nil && backend.isResizable(self.native) }
+
+    /// False keeps the user from moving the window.
+    fn setMovable(self, movable: bool) -> bool { return self.native != nil && backend.setMovable(self.native, movable) }
+
+    /// Starts moving the window with the mouse; call it on a left button press.
+    fn dragWindow(self) -> bool { return self.native != nil && backend.dragWindow(self.native) }
+
+    // ---- state ----
+
+    fn setVisible(self, visible: bool) {
+        if self.native != nil { backend.setVisible(self.native, visible) }
+    }
+
+    fn isVisible(self) -> bool { return self.native != nil && backend.isVisible(self.native) }
+
+    fn setMinimized(self, minimized: bool) {
+        if self.native != nil { backend.setMinimized(self.native, minimized) }
+    }
+
+    fn isMinimized(self) -> bool { return self.native != nil && backend.isMinimized(self.native) }
+
+    fn setMaximized(self, maximized: bool) {
+        if self.native != nil { backend.setMaximized(self.native, maximized) }
+    }
+
+    fn isMaximized(self) -> bool { return self.native != nil && backend.isMaximized(self.native) }
+
+    fn setFullscreen(self, mode: Fullscreen) {
+        if self.native != nil { backend.setFullscreen(self.native, mode) }
+    }
+
+    fn fullscreen(self) -> Fullscreen { return self.native == nil ? Fullscreen.Windowed : backend.fullscreen(self.native) }
+
+    fn setWindowLevel(self, level: WindowLevel) {
+        if self.native != nil { backend.setWindowLevel(self.native, level) }
+    }
+
+    /// Shows the window on every workspace (macOS: space).
+    fn setVisibleOnAllWorkspaces(self, everywhere: bool) -> bool {
+        return self.native != nil && backend.setVisibleOnAllWorkspaces(self.native, everywhere)
+    }
+
+    /// Keeps this window above `parent` and moves it with it; `nil` ends that. Close the child first.
+    fn setParent(self, parent: *Window) -> bool {
+        if self.native == nil || (parent != nil && (parent.native == nil || parent.native == self.native)) { return false }
+        return backend.setParent(self.native, parent == nil ? nil : parent.native)
+    }
+
+    /// Brings the window to the front and gives it keyboard focus.
+    fn focus(self) {
+        if self.native != nil { backend.focus(self.native) }
+    }
+
+    fn hasFocus(self) -> bool { return self.native != nil && backend.hasFocus(self.native) }
+
+    /// `None` stops a request that is still running.
+    fn requestUserAttention(self, kind: Option<UserAttentionType>) {
+        if self.native != nil { backend.requestUserAttention(self.native, kind) }
+    }
+
+    // ---- cursor and input ----
+
+    fn setCursorIcon(self, icon: CursorIcon) {
+        if self.native != nil { cursor.setIcon(self.native, icon) }
+    }
+
+    /// Uses `image` as the cursor; the pixel (`hotX`, `hotY`) of it points. `setCursorIcon` ends that.
+    fn setCursorImage(self, image: *Image, hotX: u32, hotY: u32) -> bool {
+        if self.native == nil || image == nil || hotX >= image.width || hotY >= image.height { return false }
+        return cursor.setImage(self.native, image, hotX, hotY)
+    }
+
+    /// Hides the cursor while it is over the client area.
+    fn setCursorVisible(self, visible: bool) {
+        if self.native != nil { cursor.setVisible(self.native, visible) }
+    }
+
+    /// Moves the cursor to a position in the client area. False when the platform refuses.
+    fn setCursorPosition(self, position: Position) -> bool { return self.native != nil && cursor.setPosition(self.native, position) }
+
+    /// False when the platform does not support the mode.
+    fn setCursorGrab(self, mode: CursorGrabMode) -> bool { return self.native != nil && cursor.setGrab(self.native, mode) }
+
+    /// False lets clicks go through the window to what is behind it.
+    fn setCursorHitTest(self, hit: bool) -> bool { return self.native != nil && backend.setCursorHitTest(self.native, hit) }
+
+    /// Turns `WindowEvent.Ime` events on or off for this window.
+    fn setImeAllowed(self, allowed: bool) {
+        if self.native != nil { backend.setImeAllowed(self.native, allowed) }
+    }
+
+    /// Where the text being composed is, so the input method shows its candidate window next to it: a position and a size in
+    /// the client area.
+    fn setImeCursorArea(self, position: Position, size: Size) {
+        if self.native != nil { backend.setImeCursorArea(self.native, position, size) }
+    }
+}

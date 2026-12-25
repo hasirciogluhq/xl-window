@@ -1,0 +1,170 @@
+// macOS notifications: UNUserNotificationCenter.
+//
+// The center exists only for a program in an application bundle with a bundle identifier. Without one every call
+// answers `unsupported`, and `currentNotificationCenter` is not called at all: it raises an exception there.
+// UserNotifications is loaded at the first call, so a program that never notifies does not load it.
+//
+// A notification is identified by the decimal text of its id. A click comes on a thread the system chooses; the
+// delegate hands the id to the main thread, because `core.appEvent` may only run there.
+
+from "std" import String, Option, Result, format
+from "../error" import OsError, unsupported
+from "../event" import AppEvent
+from "../core" import appEvent
+from "index" import Notification
+from "../platform/macos/objc" import cls, sel, send, send1, msgPP, msgPPP, strOf, nsString, objc_autoreleasePoolPush,
+    objc_autoreleasePoolPop, objc_registerClassPair
+from "../platform/macos/app" import newClass, addMethod
+from "../platform/macos/block" import BlockLiteral, BlockDescriptor, initGlobalBlock, callBlock, callBlockU64,
+    loadLibrary
+
+const USER_NOTIFICATIONS_FRAMEWORK = "/System/Library/Frameworks/UserNotifications.framework/UserNotifications"
+/// `UNAuthorizationOptionAlert | UNAuthorizationOptionSound`.
+const AUTHORIZATION_ALERT_SOUND: u64 = 6
+/// Sound, list and banner: a notification of a program in front still shows its banner.
+const PRESENTATION_SOUND_LIST_BANNER: u64 = 2 | 8 | 16
+
+// The prototypes that only this file calls.
+@library("objc") @mangle("objc_msgSend") declare fn notificationMsgUP(r: *void, s: *void, a: u64, b: *void) -> *void
+@library("objc") @mangle("objc_msgSend") declare fn notificationMsgPPB(r: *void, s: *void, a: *void, b: *void,
+    wait: bool) -> *void
+
+// ---- the completion of the authorization ---------------------------------------------------------
+
+global gAuthBlock: BlockLiteral
+global gAuthDescriptor: BlockDescriptor
+
+/// `void (^)(BOOL granted, NSError *error)`. The answer is not kept: the system drops what it does not allow.
+fn authorizationAnswered(block: *void, granted: u8, error: *void) {}
+
+fn ensureAuthBlock() {
+    if gAuthBlock.isa != nil { return }
+    initGlobalBlock(&gAuthBlock, &gAuthDescriptor, authorizationAnswered as usize)
+}
+
+// ---- the delegate ---------------------------------------------------------------------------------
+
+/// The delegate object. The center holds its delegate weakly, so it is kept here.
+global gDelegate: *void = nil
+
+/// `userNotificationCenter:willPresentNotification:withCompletionHandler:`: the banner shows in front, too.
+fn willPresent(obj: *void, cmd: *void, center: *void, notification: *void, handler: *void) {
+    callBlockU64(handler, PRESENTATION_SOUND_LIST_BANNER)
+}
+
+/// `userNotificationCenter:didReceiveNotificationResponse:withCompletionHandler:`: a click on a notification.
+fn responseReceived(obj: *void, cmd: *void, center: *void, response: *void, handler: *void) {
+    local identifier = send(send(send(response, "notification"), "request"), "identifier")
+    notificationMsgPPB(obj, sel("performSelectorOnMainThread:withObject:waitUntilDone:"), sel("xlNotificationClicked:"),
+        identifier, false)
+    callBlock(handler)
+}
+
+/// Runs on the main thread: sends the click to the application.
+fn clicked(obj: *void, cmd: *void, identifier: *void) {
+    switch idOf(strOf(identifier)) {
+        case Option.Some(id) { appEvent(AppEvent.NotificationClicked(id)) }
+        case Option.None { }
+    }
+}
+
+/// The delegate object, made at the first use.
+fn delegateObject() -> *void {
+    if gDelegate != nil { return gDelegate }
+    local c = newClass("NSObject", "XLNotificationDelegate")
+    if c != nil {
+        addMethod(c, "userNotificationCenter:willPresentNotification:withCompletionHandler:",
+            willPresent as usize, "v@:@@@?")
+        addMethod(c, "userNotificationCenter:didReceiveNotificationResponse:withCompletionHandler:",
+            responseReceived as usize, "v@:@@@?")
+        addMethod(c, "xlNotificationClicked:", clicked as usize, "v@:@")
+        objc_registerClassPair(c)
+    }
+    gDelegate = send(send(cls("XLNotificationDelegate"), "alloc"), "init")
+    return gDelegate
+}
+
+// ---- identifiers ----------------------------------------------------------------------------------
+
+/// The identifier of a notification, the decimal text of its id.
+export fn idText(id: u32) -> String {
+    return format("{}", id)
+}
+
+/// The id of an identifier made by `idText`; `None` for any other text.
+export fn idOf(text: str) -> Option<u32> {
+    if text.len == 0 || text.len > 10 { return Option.None }
+    local id: u64 = 0
+    for i in 0..text.len {
+        local c = text[i]
+        if c < b'0' || c > b'9' { return Option.None }
+        id = id * 10 + (c - b'0') as u64
+    }
+    if id > 0xFFFFFFFF { return Option.None }
+    return Option.Some(id as u32)
+}
+
+// ---- the center -----------------------------------------------------------------------------------
+
+/// The notification center, or the reason there is none.
+fn notificationCenter() -> Result<*void, OsError> {
+    if send(send(cls("NSBundle"), "mainBundle"), "bundleIdentifier") == nil {
+        return Result.Err(unsupported("notifications need an application bundle with a bundle identifier"))
+    }
+    if !loadLibrary(USER_NOTIFICATIONS_FRAMEWORK) || cls("UNUserNotificationCenter") == nil {
+        return Result.Err(unsupported("UserNotifications is not available"))
+    }
+    local center = send(cls("UNUserNotificationCenter"), "currentNotificationCenter")
+    if center == nil { return Result.Err(unsupported("the notification center is not available")) }
+    send1(center, "setDelegate:", delegateObject())
+    return Result.Ok(center)
+}
+
+/// An autoreleased instance of the class `name`.
+fn newObject(name: *u8) -> *void {
+    return send(send(send(cls(name), "alloc"), "init"), "autorelease")
+}
+
+/// Asks for permission, then sends the request of `n` with its id as identifier; a request with the same id replaces the
+/// one before. The first request may be dropped while the user has not answered the permission question.
+fn deliver(center: *void, n: *Notification) {
+    ensureAuthBlock()
+    notificationMsgUP(center, sel("requestAuthorizationWithOptions:completionHandler:"), AUTHORIZATION_ALERT_SOUND,
+        &gAuthBlock as *void)
+    local content = newObject("UNMutableNotificationContent")
+    send1(content, "setTitle:", nsString(n.title))
+    send1(content, "setBody:", nsString(n.body))
+    if n.sound { send1(content, "setSound:", send(cls("UNNotificationSound"), "defaultSound")) }
+    local identifier = idText(n.id)
+    local request = msgPPP(cls("UNNotificationRequest"), sel("requestWithIdentifier:content:trigger:"),
+        nsString(identifier.asStr()), content, nil)
+    msgPP(center, sel("addNotificationRequest:withCompletionHandler:"), request, nil)
+}
+
+/// Shows a notification. The result tells whether the request was handed over, not whether the user saw it.
+export fn show(notification: *Notification) -> Option<OsError> {
+    local pool = objc_autoreleasePoolPush()
+    defer objc_autoreleasePoolPop(pool)
+    switch notificationCenter() {
+        case Result.Err(e) { return Option.Some(e) }
+        case Result.Ok(center) {
+            deliver(center, notification)
+            return Option.None
+        }
+    }
+}
+
+/// Takes the notification `id` away, delivered or still pending. False when the platform has no center.
+export fn remove(id: u32) -> bool {
+    local pool = objc_autoreleasePoolPush()
+    defer objc_autoreleasePoolPop(pool)
+    switch notificationCenter() {
+        case Result.Err(e) { return false }
+        case Result.Ok(center) {
+            local identifiers = send1(cls("NSArray"), "arrayWithObject:", nsString(idText(id).asStr()))
+            send1(center, "removeDeliveredNotificationsWithIdentifiers:", identifiers)
+            send1(center, "removePendingNotificationRequestsWithIdentifiers:", identifiers)
+            return true
+        }
+    }
+}

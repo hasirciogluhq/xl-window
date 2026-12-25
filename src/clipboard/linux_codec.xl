@@ -1,0 +1,63 @@
+// The text/uri-list format (RFC 2483) in which X11 programs pass files, on the clipboard and in a drag. No OS call, so
+// the tests run on every host.
+
+from "std" import Option, String, Vec, split
+from "std/str" import view, startsWith
+
+/// The value of a hexadecimal digit, 16 for another character.
+fn hexValue(c: u8) -> u8 {
+    if c >= b'0' && c <= b'9' { return c - b'0' }
+    if c >= b'a' && c <= b'f' { return c - b'a' + 10 }
+    if c >= b'A' && c <= b'F' { return c - b'A' + 10 }
+    return 16
+}
+
+/// Decodes the %XX escapes of `text`. A "%" without two hexadecimal digits stays as it is.
+export fn percentDecode(text: str) -> String {
+    local out = String()
+    local i: usize = 0
+    while i < text.len {
+        if text[i] == b'%' && i + 2 < text.len {
+            local high = hexValue(text[i + 1])
+            local low = hexValue(text[i + 2])
+            if high < 16 && low < 16 {
+                out.push(high * 16 + low)
+                i += 3
+                continue
+            }
+        }
+        out.push(text[i])
+        i += 1
+    }
+    return out
+}
+
+/// The path of a `file:` URI: `file:///path`, `file://host/path` or the short `file:/path`. The host is not checked,
+/// because programs put the name of this machine there. `None` for another scheme and for a URI without a path.
+export fn uriToPath(uri: str) -> Option<String> {
+    local scheme = "file:"
+    if !startsWith(uri, scheme) { return Option.None }
+    local rest = view(uri, scheme.len, uri.len - scheme.len)
+    if startsWith(rest, "//") {
+        local slash: usize = 2
+        while slash < rest.len && rest[slash] != b'/' { slash += 1 }
+        rest = view(rest, slash, rest.len - slash)
+    }
+    if rest.len == 0 || rest[0] != b'/' { return Option.None }
+    return Option.Some(percentDecode(rest))
+}
+
+/// The paths in a list: one URI per line, ended by CRLF or LF. Lines that begin with "#" are comments, and URIs that
+/// are not files are skipped.
+export fn parseUriList(text: str) -> Vec<String> {
+    local paths = Vec<String>()
+    for line in split(text, "\n") {
+        // Some programs end the list with a zero byte.
+        local uri = line.trimEnd().replaceAll("\0", "")
+        switch uriToPath(uri.asStr()) {
+            case Option.Some(path) { paths.push(path.clone()) }
+            case Option.None { }
+        }
+    }
+    return paths
+}

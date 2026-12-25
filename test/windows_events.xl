@@ -1,0 +1,664 @@
+// Windows end-to-end test: opens windows, sends and posts the messages Windows would, drives the window methods, and
+// checks the events the handler received and the state Windows reports. Windows are closed inside their own callbacks,
+// by a menu shortcut and with their owner. Needs a desktop session (Windows, or wine64 for a smoke run); it takes a few
+// seconds.
+//
+//   xl build test/windows_events.xl --target x86_64-pc-windows-msvc -o windows_events.exe
+//
+// Exit status 0 when every check passed. The input comes as messages, not from devices, and the test neither moves nor
+// clips the cursor, so the hardware path and the cursor grab are not covered.
+//
+// Each step is an `act`, some iterations of the loop, and a `verify` of the events that came meanwhile. The events are
+// kept as text in `log`. A message sent from `act` runs the window procedure at once, while its events wait.
+
+from "std" import println, format, split, Option, Result, String
+from "../src" import EventLoop, ActiveEventLoop, ApplicationHandler, Window, WindowId, WindowEvent, AppEvent,
+    windowAttributes, logical, physical, Key, PhysicalKey, KeyEvent, ElementState, MouseScrollDelta, ControlFlow,
+    RawWindowHandle, Position, PhysicalPosition, PhysicalSize, EventLoopProxy, Ime, Fullscreen, TitlebarStyle, Menu,
+    setWindowMenu, keyCodeName, namedKeyName, mouseButtonName, windowEventName, appEventName, BUTTONS_ALL, BUTTON_CLOSE
+import * from "../src/platform/windows/win32"
+
+@library("user32") declare fn SetKeyboardState(state: *u8) -> i32
+@library("user32") declare fn GetCapture() -> *void
+
+/// Time allowed for the whole run, in nanoseconds.
+const RUN_LIMIT_NANOS: i64 = 30000000000
+/// Iterations between an `act` and its `verify`. Each waits a few milliseconds.
+const SETTLE: i32 = 8
+const TICK_NANOS: i64 = 5000000
+const LAST_STEP: i32 = 17
+
+/// The lParam of key messages: the scan code, and the E0 prefix.
+const EXTENDED: isize = 0x1000000
+
+/// The menu items of the test.
+const ITEM_PLAIN: u32 = 41
+const ITEM_CLOSE: u32 = 42
+const ITEM_ALT: u32 = 43
+/// The lParam bit of a key message that came while Alt was down.
+const ALT_DOWN: isize = 0x20000000
+
+fn hwndOf(w: *Window) -> *void {
+    switch w.rawWindowHandle() {
+        case RawWindowHandle.Win32(hwnd, inst) { return hwnd }
+        default { return nil }
+    }
+}
+
+fn scan(code: isize) -> isize { return code << 16 }
+
+fn point(x: i32, y: i32) -> isize { return ((y & 0xFFFF) << 16 | (x & 0xFFFF)) as isize }
+
+/// The logical key as text: a character as it is, a name in <>, a dead key as ^ and its number.
+fn keyText(k: Key) -> String {
+    switch k {
+        case Key.Character(text) { return String(text) }
+        case Key.Named(name) { return format("<{}>", namedKeyName(name)) }
+        case Key.Dead(c) { return format("^{}", c) }
+        case Key.Unidentified(code) { return String("?") }
+    }
+}
+
+class Check : ApplicationHandler {
+    window: *Window
+    second: *Window
+    late: *Window
+    el: *ActiveEventLoop
+    proxy: EventLoopProxy
+    mainId: u64
+    step: i32
+    settling: i32
+    acted: bool
+    deadline: i64
+    failures: i32
+    /// The events since the last `act`; those of other windows than the first begin with "2:".
+    log: String
+    redraws: i32
+    iterations: i32
+    /// `RedrawRequested` asks for the next one, and after five it closes the menu that holds the loop.
+    animate: bool
+    iterationsAtFirst: i32
+    ranInsideMenu: bool
+    /// The event name on which the second window closes itself.
+    closeOn: str
+
+    fn check(self, ok: bool, what: str) {
+        println("{} {}", ok ? "ok  " : "FAIL", what)
+        if !ok {
+            println("     step {}, events: {}", self.step, self.log.asStr())
+            self.failures += 1
+        }
+    }
+
+    fn saw(self, text: str) -> bool { return self.log.contains(text) }
+
+    fn count(self, text: str) -> usize {
+        local parts: usize = 0
+        for part in split(self.log.asStr(), text) { parts += 1 }
+        return parts - 1
+    }
+
+    fn note(self, text: str) {
+        self.log.append(text)
+        self.log.append("; ")
+    }
+
+    // ---- native messages ----
+
+    fn send(self, msg: u32, wp: usize, lp: isize) -> isize { return SendMessageW(hwndOf(self.window), msg, wp, lp) }
+
+    fn post(self, msg: u32, wp: usize, lp: isize) { PostMessageW(hwndOf(self.window), msg, wp, lp) }
+
+    fn postKey(self, vk: usize, code: isize) {
+        self.post(WM_KEYDOWN, vk, scan(code))
+        self.post(WM_KEYUP, vk, scan(code))
+    }
+
+    /// Makes the thread believe that the left Control and the right Alt are down or up, and every other key up.
+    fn holdKeys(self, control: bool, altGr: bool) {
+        local state: [u8; 256] = [0; 256]
+        if control {
+            state[VK_CONTROL as usize] = 0x80
+            state[VK_LCONTROL as usize] = 0x80
+        }
+        if altGr {
+            state[VK_MENU as usize] = 0x80
+            state[VK_RMENU as usize] = 0x80
+        }
+        SetKeyboardState(&state[0])
+    }
+
+    fn open(self, title: str) -> *Window {
+        local attrs = windowAttributes()
+        attrs.title = title
+        attrs.innerSize = Option.Some(physical(300, 200))
+        switch self.el.createWindow(&attrs) {
+            case Result.Ok(w) { return w }
+            case Result.Err(e) {
+                println("FAIL createWindow: {} (code {})", e.message, e.code)
+                self.failures += 1
+                return nil
+            }
+        }
+    }
+
+    fn sized(self, w: u32, h: u32) -> bool {
+        local s = self.window.innerSize()
+        return s.width == w && s.height == h
+    }
+
+    fn sameSizes(self) -> bool {
+        local a = self.window.innerSize()
+        local b = self.window.outerSize()
+        return a.width == b.width && a.height == b.height
+    }
+
+    // ---- the steps ----
+
+    fn act(self) {
+        local w = self.window
+        switch self.step {
+            case 0 { w.focus() }
+            case 1 {
+                self.postKey(0x41, 0x1E)
+                self.postKey(VK_RETURN, 0x1C)
+                self.post(WM_KEYDOWN, 0x42, scan(0x30))
+                self.post(WM_KEYDOWN, 0x42, scan(0x30) | 0x40000000)
+                self.post(WM_KEYUP, 0x42, scan(0x30))
+                w.setImeAllowed(true)
+                w.setImeAllowed(false)
+            }
+            case 2 { self.actText() }
+            case 3 { self.actMouse() }
+            case 4 {
+                self.check(w.requestInnerSize(physical(500, 350)) && self.sized(500, 350), "requestInnerSize is exact")
+                w.setOuterPosition(Position.Physical(PhysicalPosition { x: 260, y: 240 }))
+                w.requestRedraw()
+                w.requestRedraw()
+                self.proxy.wakeUp()
+            }
+            case 5 { self.actMenu() }
+            case 6 { self.actLimits() }
+            case 7 { self.actFrame() }
+            case 8 { self.actFullscreen() }
+            case 9 { self.actShowStates() }
+            case 10 {
+                self.send(WM_DISPLAYCHANGE, 32, point(1920, 1080))
+                self.send(WM_DISPLAYCHANGE, 32, point(1920, 1080))
+                local r = WinRect { left: 100, top: 100, right: 700, bottom: 600 }
+                self.send(WM_DPICHANGED, 144 | (144 << 16), &r as usize as isize)
+            }
+            // The system menu holds the loop until `RedrawRequested` came five times.
+            case 11 {
+                self.animate = true
+                self.redraws = 0
+                w.requestRedraw()
+                self.post(WM_SYSCOMMAND, SC_KEYMENU as usize, b' ' as isize)
+            }
+            case 12 { self.closeSecond("CloseRequested", WM_CLOSE, 0, 0) }
+            case 13 { self.closeSecond("Resized", WM_SIZE, 0, point(200, 100)) }
+            case 14 { self.closeSecond("KeyboardInput", WM_KEYDOWN, 0x5A, scan(0x2C)) }
+            case 15 { self.actOwned() }
+            case 16 { self.actAltShortcut() }
+            // The loop closes this one, and `main` deletes the object afterwards.
+            case 17 {
+                self.late = self.open("late")
+                w.close()
+                self.check(!w.isOpen() && w.title() == "", "a closed window answers")
+            }
+            default { }
+        }
+    }
+
+    fn verify(self) {
+        local w = self.window
+        switch self.step {
+            case 1 {
+                self.check(self.saw("+KeyA a [a]") && self.saw("-KeyA a []"), "a letter goes down and up")
+                self.check(self.saw("+Enter <Enter> []"), "Enter has a name and no text")
+                self.check(self.saw("+KeyB b [b]; +KeyB b [b] repeat"), "a held key repeats")
+                self.check(self.saw("ime on; ime off"), "setImeAllowed sends Enabled and Disabled")
+            }
+            case 2 { self.verifyText() }
+            case 3 { self.verifyMouse() }
+            case 4 {
+                self.check(self.saw("size 500 350"), "Resized")
+                self.check(self.saw("Moved"), "Moved")
+                self.check(self.redraws > 0, "RedrawRequested")
+                self.check(self.count("wake") == 1, "proxyWakeUp comes once")
+            }
+            case 5 { self.verifyMenu() }
+            case 7 { self.check(w.innerSize().width == 480, "the frame came back around the same client area") }
+            case 9 {
+                local once = self.count("hidden") == 1 && self.count("shown") == 1
+                self.check(once, "a minimized window is Occluded until it is restored")
+            }
+            case 10 {
+                self.check(self.count("MonitorsChanged") == 1, "a display change is told once")
+                self.check(self.saw("scale 1.5"), "WM_DPICHANGED sends ScaleFactorChanged")
+                self.check(w.outerSize().width == 600 && w.outerSize().height == 500, "and takes the suggested size")
+            }
+            case 11 {
+                self.check(self.ranInsideMenu, "redraws go on while a menu holds the loop")
+                self.animate = false
+            }
+            case 12, 13, 14 {
+                self.check(self.count("2:Destroyed") == 1, "a window closes itself in its callback")
+                self.check(!self.second.isOpen(), "it is closed")
+                delete self.second
+                self.second = nil
+            }
+            case 15 {
+                self.check(self.saw("2:Moved"), "an owned window moves with its owner")
+                self.check(self.count("2:Destroyed") == 2, "an owned window is destroyed with its owner")
+                self.check(self.second.innerSize().width == 0, "its object answers without a native window")
+                delete self.second
+                self.second = nil
+            }
+            case 16 {
+                self.holdKeys(false, false)
+                // The menu bar would hold the loop, and this would not run.
+                self.check(self.count("item 43") == 1, "an Alt shortcut does not open the menu bar")
+                self.check(!self.saw("KeyJ") && self.saw("AltRight"), "its key is taken, Alt is not")
+            }
+            case 17 { self.check(self.saw("Destroyed"), "Destroyed after close") }
+            default { }
+        }
+    }
+
+    /// Dead keys, AltGr, Control, surrogate pairs and the keys Windows treats in its own way.
+    fn actText(self) {
+        // TranslateMessage posts WM_DEADCHAR behind the press of a dead key; the layout of the test has none.
+        self.post(WM_DEADCHAR, 0x5E, scan(0x1A))
+        self.send(WM_KEYDOWN, 0xDB, scan(0x1A))
+        self.send(WM_KEYUP, 0xDB, scan(0x1A))
+        // Ctrl+Q types a control character, but the key is q.
+        self.holdKeys(true, false)
+        self.post(WM_CHAR, 0x11, scan(0x10))
+        self.send(WM_KEYDOWN, 0x51, scan(0x10))
+        // A character outside the first 65536, sent by another program.
+        self.post(WM_CHAR, 0xD83D, 0)
+        self.post(WM_CHAR, 0xDE00, 0)
+        // The input method took this key.
+        self.postKey(0xE5, 0x20)
+        // Only the release of Print Screen comes.
+        self.post(WM_KEYUP, 0x2C, scan(0x37) | EXTENDED)
+        // AltGr comes as a left Control and a right Alt with the same time.
+        self.holdKeys(true, true)
+        self.post(WM_KEYDOWN, VK_CONTROL as usize, scan(0x1D))
+        self.post(WM_KEYDOWN, VK_MENU as usize, scan(0x38) | EXTENDED)
+    }
+
+    fn verifyText(self) {
+        self.check(self.saw("+BracketLeft ^94 []") && self.saw("-BracketLeft ^94 []"), "a dead key")
+        self.check(self.saw("+? \xF0\x9F\x98\x80 [\xF0\x9F\x98\x80]"), "WM_CHAR surrogates are one character")
+        self.check(!self.saw("KeyD"), "a key of the input method is not told")
+        self.check(self.saw("+PrintScreen") && self.saw("-PrintScreen"), "Print Screen goes down and up")
+        self.check(self.saw("+KeyQ q []"), "Ctrl+Q is q without text")
+        self.check(self.saw("+AltRight <Alt> []") && !self.saw("+ControlLeft"), "AltGr is not Control")
+        self.holdKeys(false, false)
+    }
+
+    fn actMouse(self) {
+        self.send(WM_MOUSEMOVE, 0, point(50, 40))
+        self.send(WM_MOUSEMOVE, 0, point(50, 40))
+        self.send(WM_LBUTTONDOWN, 1, point(50, 40))
+        self.check(GetCapture() == hwndOf(self.window), "a held button captures the mouse")
+        self.send(WM_MOUSEMOVE, 1, point(-20, -30))
+        self.send(WM_LBUTTONUP, 0, point(-20, -30))
+        self.check(GetCapture() == nil, "its release ends the capture")
+        // A menu or another window takes the mouse while a button is down: its release never comes.
+        self.send(WM_RBUTTONDOWN, 2, point(50, 40))
+        ReleaseCapture()
+        self.send(WM_LBUTTONDOWN, 1, point(50, 40))
+        self.send(WM_LBUTTONUP, 0, point(50, 40))
+        self.check(GetCapture() == nil, "a lost capture leaves no button held")
+        self.send(WM_XBUTTONDOWN, 2 << 16, point(50, 40))
+        self.send(WM_XBUTTONUP, 2 << 16, point(50, 40))
+        self.send(WM_MOUSEWHEEL, 240 << 16, 0)
+        self.send(WM_MOUSEHWHEEL, 120 << 16, 0)
+    }
+
+    fn verifyMouse(self) {
+        self.check(self.count("at 50 40") == 1 || self.saw("CursorLeft; CursorEntered"), "a repeated move is told once")
+        self.check(self.saw("+Left") && self.saw("CursorLeft; at -20 -30; -Left"), "a drag goes on outside the window")
+        self.check(self.saw("+Forward; -Forward"), "the X buttons")
+        self.check(self.saw("wheel 0 2") && self.saw("wheel -1 0"), "both wheels")
+    }
+
+    /// A menu bar takes a part of the window, and its shortcuts take their keys.
+    fn actMenu(self) {
+        local item = Menu("&Test")
+        item.add(ITEM_PLAIN, "Plain", "F9")
+        local bar = Menu("")
+        bar.submenu(item)
+        self.check(setWindowMenu(self.window.rawWindowHandle(), &bar), "setWindowMenu")
+        self.window.requestInnerSize(physical(480, 320))
+        self.check(self.sized(480, 320), "requestInnerSize is exact with a menu bar")
+        self.window.setMinInnerSize(Option.Some(physical(480, 330)))
+        self.check(self.sized(480, 330), "so is the minimum size")
+        self.window.setMinInnerSize(Option.None)
+        self.window.setMaxInnerSize(Option.Some(physical(480, 320)))
+        self.check(self.sized(480, 320), "and the maximum size")
+        self.window.setMaxInnerSize(Option.None)
+        self.postKey(0x78, 0x43)
+        self.postKey(0x79, 0x44)
+        // A second window whose menu item closes it.
+        self.second = self.open("menu")
+        if self.second == nil { return }
+        local closing = Menu("&Close")
+        closing.add(ITEM_CLOSE, "Close", "F8")
+        local other = Menu("")
+        other.submenu(closing)
+        setWindowMenu(self.second.rawWindowHandle(), &other)
+        PostMessageW(hwndOf(self.second), WM_KEYDOWN, 0x77, scan(0x42))
+        PostMessageW(hwndOf(self.second), WM_KEYUP, 0x77, scan(0x42))
+    }
+
+    fn verifyMenu(self) {
+        self.check(self.count("item 41") == 1, "a menu shortcut chooses its item once")
+        self.check(!self.saw("F9"), "its key reaches the window neither down nor up")
+        self.check(self.saw("+F10") && self.saw("-F10"), "other keys do")
+        self.check(self.saw("item 42") && self.saw("2:Destroyed"), "a menu item closes its window")
+        setWindowMenu(self.window.rawWindowHandle(), nil)
+        delete self.second
+        self.second = nil
+    }
+
+    fn actLimits(self) {
+        local w = self.window
+        w.requestInnerSize(physical(480, 320))
+        local frameW = (w.outerSize().width - 480) as i32
+        local frameH = (w.outerSize().height - 320) as i32
+        w.setResizeIncrements(Option.Some(physical(50, 40)))
+        local r = WinRect { left: 0, top: 0, right: 412 + frameW, bottom: 333 + frameH }
+        self.send(WM_SIZING, WMSZ_BOTTOMRIGHT as usize, &r as usize as isize)
+        self.check(r.right == 400 + frameW && r.bottom == 320 + frameH, "a live resize snaps to the increments")
+        w.setResizeIncrements(Option.None)
+        w.setAspectRatio(Option.Some(physical(2, 1)))
+        r = WinRect { left: 0, top: 0, right: 400 + frameW, bottom: 333 + frameH }
+        self.send(WM_SIZING, WMSZ_TOP as usize, &r as usize as isize)
+        self.check(r.right == 666 + frameW && r.bottom == 333 + frameH, "and to the aspect ratio")
+        w.setAspectRatio(Option.None)
+    }
+
+    fn actFrame(self) {
+        local w = self.window
+        w.setDecorations(false)
+        self.check(self.sized(480, 320) && self.sameSizes(), "an undecorated window is all client area")
+        self.check(w.requestInnerSize(physical(500, 330)) && self.sized(500, 330), "and is resized exactly")
+        w.requestInnerSize(physical(480, 320))
+        local at = w.outerPosition()
+        self.check(self.send(WM_NCHITTEST, 0, point(at.x + 1, at.y + 1)) == 13, "its corner resizes it")
+        self.check(self.send(WM_NCHITTEST, 0, point(at.x + 200, at.y + 100)) == HTCLIENT, "its middle does not")
+        w.setResizable(false)
+        self.check(self.send(WM_NCHITTEST, 0, point(at.x + 1, at.y + 1)) == HTCLIENT, "nor a fixed one")
+        w.setResizable(true)
+        w.setDecorations(true)
+        self.check(self.sized(480, 320) && !self.sameSizes(), "setDecorations(true)")
+        self.check(!w.setTitlebarStyle(TitlebarStyle.Overlay), "the Overlay title bar is refused")
+        self.check(w.setTitlebarStyle(TitlebarStyle.Hidden) && self.sameSizes(), "the Hidden title bar is client area")
+        w.setTitlebarStyle(TitlebarStyle.Standard)
+        w.setEnabledButtons(BUTTONS_ALL & ~BUTTON_CLOSE)
+        self.send(WM_SYSCOMMAND, SC_CLOSE as usize, 0)
+        w.setEnabledButtons(BUTTONS_ALL)
+    }
+
+    fn actFullscreen(self) {
+        self.check(!self.saw("CloseRequested"), "a disabled close button does nothing")
+        local w = self.window
+        local monitor = PhysicalSize { width: 0, height: 0 }
+        switch w.currentMonitor() {
+            case Option.Some(m) { monitor = m.size }
+            case Option.None { }
+        }
+        w.setFullscreen(Fullscreen.Borderless)
+        self.check(self.sized(monitor.width, monitor.height) && self.sameSizes(), "fullscreen covers the monitor")
+        self.check(!w.requestInnerSize(physical(300, 200)), "and refuses another size")
+        w.setMaximized(true)
+        self.check(self.sized(monitor.width, monitor.height) && w.isMaximized(), "maximized waits for the end of it")
+        w.setFullscreen(Fullscreen.Windowed)
+        self.check(w.isMaximized() && IsZoomed(hwndOf(w)) != 0, "then the window is maximized")
+        w.setMaximized(false)
+        self.check(!w.isMaximized() && self.sized(480, 320), "and has its old size after that")
+        w.setFullscreen(Fullscreen.Borderless)
+        w.setVisible(false)
+        w.setFullscreen(Fullscreen.Windowed)
+        self.check(!w.isVisible(), "a hidden window leaves fullscreen hidden")
+        w.setVisible(true)
+        self.check(w.isVisible() && self.sized(480, 320), "and shows with its old size")
+    }
+
+    fn actShowStates(self) {
+        local w = self.window
+        w.setMaximized(true)
+        w.setVisible(false)
+        self.check(!w.isVisible() && w.isMaximized(), "a hidden window stays maximized")
+        w.setMaximized(false)
+        self.check(!w.isVisible() && !w.isMaximized(), "setMaximized does not show it")
+        w.setVisible(true)
+        self.check(w.isVisible() && !w.isMaximized() && self.sized(480, 320), "it shows as it was changed")
+        self.log.clear()
+        w.setMinimized(true)
+        self.check(w.isMinimized() && !w.isMaximized(), "setMinimized(true)")
+        w.setMaximized(true)
+        self.check(w.isMinimized() && w.isMaximized(), "a minimized window keeps the request to be maximized")
+        w.setMinimized(false)
+        self.check(!w.isMinimized() && IsZoomed(hwndOf(w)) != 0, "and is maximized when it is restored")
+        w.setMaximized(false)
+    }
+
+    /// Opens a second window that closes itself on the event `name`, and posts the message that causes it. What is
+    /// posted behind it finds no window.
+    fn closeSecond(self, name: str, msg: u32, wp: usize, lp: isize) {
+        self.second = self.open("second")
+        if self.second == nil { return }
+        self.closeOn = name
+        local hwnd = hwndOf(self.second)
+        PostMessageW(hwnd, msg, wp, lp)
+        PostMessageW(hwnd, WM_LBUTTONDOWN, 1, point(5, 5))
+        PostMessageW(hwnd, WM_KEYUP, 0x5A, scan(0x2C))
+    }
+
+    /// Alt+J from a menu bar. Windows opens the bar when Alt goes up and it saw no other key.
+    fn actAltShortcut(self) {
+        local item = Menu("&Test")
+        item.add(ITEM_ALT, "Alt", "Alt+J")
+        local bar = Menu("")
+        bar.submenu(item)
+        setWindowMenu(self.window.rawWindowHandle(), &bar)
+        self.holdKeys(false, true)
+        self.post(WM_SYSKEYDOWN, VK_MENU as usize, scan(0x38) | EXTENDED | ALT_DOWN)
+        self.post(WM_SYSKEYDOWN, 0x4A, scan(0x24) | ALT_DOWN)
+        self.post(WM_SYSKEYUP, 0x4A, scan(0x24) | ALT_DOWN)
+        self.post(WM_SYSKEYUP, VK_MENU as usize, scan(0x38) | EXTENDED)
+    }
+
+    fn actOwned(self) {
+        local owner = self.open("owner")
+        self.second = self.open("owned")
+        if owner == nil || self.second == nil { return }
+        self.check(self.second.setParent(owner), "setParent")
+        local before = self.second.outerPosition()
+        local at = owner.outerPosition()
+        owner.setOuterPosition(Position.Physical(PhysicalPosition { x: at.x + 30, y: at.y + 20 }))
+        local after = self.second.outerPosition()
+        self.check(after.x == before.x + 30 && after.y == before.y + 20, "an owned window keeps its distance")
+        delete owner
+    }
+
+    // ---- callbacks ----
+
+    override fn resumed(self, el: *ActiveEventLoop) {
+        self.el = el
+        local attrs = windowAttributes()
+        attrs.title = "xl-window e2e"
+        attrs.innerSize = Option.Some(logical(400.0, 300.0))
+        attrs.position = Option.Some(Position.Physical(PhysicalPosition { x: 200, y: 200 }))
+        switch el.createWindow(&attrs) {
+            case Result.Ok(w) { self.window = w }
+            case Result.Err(e) {
+                println("FAIL createWindow: {} (code {})", e.message, e.code)
+                self.failures += 1
+                el.exit()
+                return
+            }
+        }
+        self.mainId = self.window.id().id
+        self.check(hwndOf(self.window) != nil, "rawWindowHandle is Win32")
+        local s = self.window.innerSize()
+        local scale = self.window.scaleFactor()
+        self.check(s.width as f64 == 400.0 * scale && s.height as f64 == 300.0 * scale, "innerSize is 400x300 logical")
+        local at = self.window.outerPosition()
+        self.check(at.x == 200 && at.y == 200, "position")
+        self.check(self.window.title() == "xl-window e2e", "title")
+        self.window.setTitle("\xC3\xA7\xF0\x9F\x98\x80")
+        self.check(self.window.title() == "\xC3\xA7\xF0\x9F\x98\x80", "setTitle outside ASCII")
+        self.window.setTitle("xl-window e2e")
+        self.proxy = el.createProxy()
+        self.deadline = el.nowNanos() + RUN_LIMIT_NANOS
+    }
+
+    override fn aboutToWait(self, el: *ActiveEventLoop) {
+        if self.window == nil { return }
+        self.iterations += 1
+        el.setControlFlow(ControlFlow.WaitUntil(el.nowNanos() + TICK_NANOS))
+        if el.nowNanos() > self.deadline {
+            self.check(false, "the run ends in time")
+            el.exit()
+            return
+        }
+        if self.settling > 0 {
+            self.settling -= 1
+            return
+        }
+        if self.acted {
+            self.verify()
+            self.acted = false
+            self.step += 1
+            if self.step > LAST_STEP {
+                el.exit()
+                return
+            }
+        }
+        // Step 8 begins with a look at what step 7 left.
+        if self.step != 8 { self.log.clear() }
+        self.act()
+        self.acted = true
+        self.settling = SETTLE
+    }
+
+    override fn proxyWakeUp(self, el: *ActiveEventLoop) { self.note("wake") }
+
+    override fn appEvent(self, el: *ActiveEventLoop, ev: *AppEvent) {
+        switch *ev {
+            case AppEvent.MenuItem(item) {
+                self.note(format("item {}", item).asStr())
+                if item == ITEM_CLOSE { self.second.close() }
+            }
+            default { self.note(appEventName(ev)) }
+        }
+    }
+
+    override fn windowEvent(self, el: *ActiveEventLoop, id: WindowId, ev: *WindowEvent) {
+        if id.id != self.mainId {
+            self.note(format("2:{}", windowEventName(ev)).asStr())
+            if self.closeOn.len > 0 && windowEventName(ev) == self.closeOn {
+                self.closeOn = ""
+                self.second.close()
+            }
+            return
+        }
+        switch *ev {
+            case WindowEvent.KeyboardInput(_, k, _) { self.noteKey(&k) }
+            case WindowEvent.MouseInput(_, state, button) {
+                self.note(format("{}{}", state == ElementState.Pressed ? "+" : "-", mouseButtonName(button)).asStr())
+            }
+            case WindowEvent.CursorMoved(_, at) { self.note(format("at {} {}", at.x as i64, at.y as i64).asStr()) }
+            case WindowEvent.MouseWheel(_, delta, _) {
+                switch delta {
+                    case MouseScrollDelta.LineDelta(x, y) {
+                        self.note(format("wheel {} {}", x as i64, y as i64).asStr())
+                    }
+                    default { }
+                }
+            }
+            case WindowEvent.Resized(s) { self.note(format("size {} {}", s.width, s.height).asStr()) }
+            case WindowEvent.ScaleFactorChanged(f, _) { self.note(f == 1.5 ? "scale 1.5" : "scale") }
+            case WindowEvent.Occluded(hidden) { self.note(hidden ? "hidden" : "shown") }
+            case WindowEvent.Ime(ime) {
+                switch ime {
+                    case Ime.Enabled { self.note("ime on") }
+                    case Ime.Disabled { self.note("ime off") }
+                    default { self.note("ime text") }
+                }
+            }
+            case WindowEvent.RedrawRequested { self.redraw() }
+            default { self.note(windowEventName(ev)) }
+        }
+    }
+
+    fn noteKey(self, k: *KeyEvent) {
+        local name = "?"
+        switch k.physicalKey {
+            case PhysicalKey.Code(code) { name = keyCodeName(code) }
+            case PhysicalKey.Unidentified { }
+        }
+        local sign = k.state == ElementState.Pressed ? "+" : "-"
+        local logicalText = keyText(k.logicalKey)
+        self.note(format("{}{} {} [{}]{}", sign, name, logicalText.asStr(), k.text, k.repeat ? " repeat" : "").asStr())
+    }
+
+    fn redraw(self) {
+        self.redraws += 1
+        if !self.animate { return }
+        // The first comes before the menu opens.
+        if self.redraws == 2 { self.iterationsAtFirst = self.iterations }
+        if self.redraws == 7 {
+            self.ranInsideMenu = self.iterations == self.iterationsAtFirst
+            self.animate = false
+            self.post(WM_CANCELMODE, 0, 0)
+            return
+        }
+        self.window.requestRedraw()
+    }
+}
+
+const WM_CANCELMODE: u32 = 0x001F
+const VK_RETURN: usize = 0x0D
+
+@entry fn main() -> i32 {
+    local el = EventLoop()
+    if !el.isAvailable() {
+        println("FAIL no display")
+        return 1
+    }
+    local app = new Check()
+    defer delete app
+    el.runApp(app as *ApplicationHandler)
+
+    // The loop has shut the platform down: everything still answers.
+    app.check(app.step > LAST_STEP, "every step ran")
+    if app.late != nil {
+        app.check(!app.late.isOpen(), "the loop closes the window that is left")
+        app.late.setTitle("gone")
+        app.late.setFullscreen(Fullscreen.Borderless)
+        delete app.late
+    }
+    app.proxy.wakeUp()
+    local attrs = windowAttributes()
+    switch app.el.createWindow(&attrs) {
+        case Result.Ok(w) {
+            app.check(false, "no window opens after the loop")
+            delete w
+        }
+        case Result.Err(e) { app.check(true, "no window opens after the loop") }
+    }
+    if app.window != nil { delete app.window }
+    if app.failures > 0 {
+        println("{} check(s) failed", app.failures)
+        return 1
+    }
+    println("all checks passed")
+    return 0
+}

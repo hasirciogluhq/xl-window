@@ -5,8 +5,8 @@
 from "std" import println, Option, Result, String
 from "std/str" import eq, fromC
 from "std/str/num" import toI64
-from "../src" import EventLoop, ActiveEventLoop, ApplicationHandler, Window, WindowId, WindowEvent,
-    WindowAttributes, windowAttributes, logical, Key, NamedKey, ElementState, ControlFlow, OsError
+from "../src" import EventLoop, ActiveEventLoop, ApplicationHandler, Window, WindowId, WindowEvent, windowAttributes, logical,
+    Key, NamedKey, ElementState
 
 class App : ApplicationHandler {
     window: *Window

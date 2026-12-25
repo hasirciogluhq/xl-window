@@ -1,0 +1,153 @@
+// The macOS Dock: the icon of the application, its badge, its progress bar, its menu, and whether it is shown at all.
+//
+// The progress bar is drawn by a content view of the Dock tile: the application icon, then a track and a fill along the
+// lower part of the tile. Indeterminate progress fills the whole bar and does not move. Paused is orange, failed red.
+
+from "../handle" import RawWindowHandle
+from "../image" import Image
+from "../menu" import Menu
+from "../menu/macos" import buildMenu, unregisterMenu, releaseLater
+from "../platform/macos/app" import app, newClass, addMethod, nsImageOf, setDockMenuObject
+from "../platform/macos/objc" import cls, sel, send, msgP, msgI, msgRect, msgRetRect, nsString, nsRect, NSRect,
+    objc_registerClassPair
+from "index" import Progress
+
+/// `NSApplicationActivationPolicyRegular` and `...Accessory` (NSRunningApplication.h).
+const POLICY_REGULAR: i64 = 0
+const POLICY_ACCESSORY: i64 = 1
+
+// The bar sits in the lower tenth of the tile: its left and right margins and its height, as shares of the tile.
+const BAR_LEFT: f64 = 0.1
+const BAR_BOTTOM: f64 = 0.08
+const BAR_WIDTH: f64 = 0.8
+const BAR_HEIGHT: f64 = 0.1
+
+/// The side of the tile view, in points: the size of a Dock icon.
+const TILE_SIDE: f64 = 128.0
+
+@library("AppKit") declare fn NSRectFill(rect: NSRect)
+@library("objc") @mangle("objc_msgSend") declare fn msgIRetB(r: *void, s: *void, a: i64) -> u8
+
+/// The progress shown now. Read by `drawTile`.
+global gProgress: Progress = Progress.None
+
+/// The content view of the tile, kept for the life of the process.
+global gTileView: *void = nil
+
+/// The Dock menu this backend built; the application points at it through `setDockMenuObject`.
+global gMenu: *void = nil
+
+// ---- the icon, badge and menu -----------------------------------------------------------------
+
+/// Replaces the icon while the application runs; nil restores the icon of the bundle.
+export fn setIcon(icon: *Image) -> bool {
+    local nsApp = app()
+    if nsApp == nil { return false }
+    if icon == nil {
+        msgP(nsApp, sel("setApplicationIconImage:"), nil)
+        return true
+    }
+    local image = nsImageOf(icon, icon.width as f64, icon.height as f64)
+    if image == nil { return false }
+    msgP(nsApp, sel("setApplicationIconImage:"), image)
+    return true
+}
+
+/// The badge text on the Dock icon; "" removes it.
+export fn setBadge(text: str) -> bool {
+    local tile = send(app(), "dockTile")
+    if tile == nil { return false }
+    msgP(tile, sel("setBadgeLabel:"), text.len == 0 ? nil : nsString(text))
+    return true
+}
+
+/// Windows only: the Dock has no overlay.
+export fn setOverlay(window: RawWindowHandle, icon: *Image, description: str) -> bool { return false }
+
+/// Items above the standard ones in the Dock menu; nil removes them.
+export fn setMenu(menu: *Menu) -> bool {
+    local nsApp = app()
+    if nsApp == nil { return false }
+    local ns: *void = nil
+    if menu != nil { ns = buildMenu(menu) }
+    setDockMenuObject(ns)
+    if gMenu != nil {
+        unregisterMenu(gMenu)
+        releaseLater(gMenu)
+    }
+    gMenu = ns
+    return true
+}
+
+/// Regular: the icon is in the Dock and the application switcher. Accessory: neither, as a program of the menu bar.
+export fn setVisible(visible: bool) -> bool {
+    local nsApp = app()
+    if nsApp == nil { return false }
+    return msgIRetB(nsApp, sel("setActivationPolicy:"), visible ? POLICY_REGULAR : POLICY_ACCESSORY) != 0
+}
+
+// ---- progress ---------------------------------------------------------------------------------
+
+/// Draws a progress bar on the icon. `window` is not used on macOS.
+export fn setProgress(window: RawWindowHandle, progress: Progress) -> bool {
+    local tile = send(app(), "dockTile")
+    if tile == nil { return false }
+    gProgress = progress
+    // The view is in the tile only while there is progress: without it the tile shows the icon alone.
+    switch progress {
+        case Progress.None { msgP(tile, sel("setContentView:"), nil) }
+        case Progress.Indeterminate, Progress.Normal, Progress.Paused, Progress.Failed {
+            msgP(tile, sel("setContentView:"), tileView())
+        }
+    }
+    send(tile, "display")
+    return true
+}
+
+/// A fraction from 0.0 to 1.0; NaN counts as 0.0.
+fn clampFraction(v: f64) -> f64 {
+    if !(v > 0.0) { return 0.0 }
+    return v > 1.0 ? 1.0 : v
+}
+
+fn tileView() -> *void {
+    if gTileView == nil {
+        local alloc = send(tileViewClass(), "alloc")
+        gTileView = msgRect(alloc, sel("initWithFrame:"), nsRect(0.0, 0.0, TILE_SIDE, TILE_SIDE))
+    }
+    return gTileView
+}
+
+fn tileViewClass() -> *void {
+    local c = newClass("NSView", "XLDockTileView")
+    if c == nil { return cls("XLDockTileView") }
+    // The NSRect argument of drawRect: is not read: the bounds come from the view itself.
+    addMethod(c, "drawRect:", drawTile as usize, "v@:{CGRect={CGPoint=dd}{CGSize=dd}}")
+    objc_registerClassPair(c)
+    return c
+}
+
+fn drawTile(obj: *void, cmd: *void) {
+    local bounds = msgRetRect(obj, sel("bounds"))
+    local icon = send(app(), "applicationIconImage")
+    if icon != nil { msgRect(icon, sel("drawInRect:"), bounds) }
+    switch gProgress {
+        case Progress.None { }
+        case Progress.Indeterminate { drawBar(bounds, 1.0, "systemBlueColor") }
+        case Progress.Normal(v) { drawBar(bounds, clampFraction(v), "systemBlueColor") }
+        case Progress.Paused(v) { drawBar(bounds, clampFraction(v), "systemOrangeColor") }
+        case Progress.Failed(v) { drawBar(bounds, clampFraction(v), "systemRedColor") }
+    }
+}
+
+/// Draws the track and the filled part of it; `color` is the NSColor selector of the fill.
+fn drawBar(bounds: NSRect, fraction: f64, color: *u8) {
+    local x = bounds.x + bounds.width * BAR_LEFT
+    local y = bounds.y + bounds.height * BAR_BOTTOM
+    local width = bounds.width * BAR_WIDTH
+    local height = bounds.height * BAR_HEIGHT
+    send(send(cls("NSColor"), "darkGrayColor"), "setFill")
+    NSRectFill(nsRect(x, y, width, height))
+    send(send(cls("NSColor"), color), "setFill")
+    NSRectFill(nsRect(x, y, width * fraction, height))
+}

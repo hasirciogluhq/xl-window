@@ -1,0 +1,74 @@
+// Native dialogs: messages, choosing files and folders. Each call returns when the user closes the dialog.
+//
+// With a `parent` other than `RawWindowHandle.Unavailable` the dialog belongs to that window.
+
+from "std" import Vec, String, Option, Result
+from "../error" import OsError
+from "../handle" import RawWindowHandle
+#if os == "macos"
+import "macos" as backend
+#elif os == "windows"
+import "windows" as backend
+#elif os == "linux"
+import "linux" as backend
+#endif
+
+export enum MessageLevel: i32 { Info, Warning, Error }
+
+/// The buttons of a message, in the words of the platform.
+export enum MessageButtons: i32 { Ok, OkCancel, YesNo, YesNoCancel }
+
+/// What the user chose. Closing the dialog counts as `Cancel`, or as `Ok` when that is the only button.
+export enum MessageChoice: i32 { Ok, Cancel, Yes, No }
+
+export struct MessageDialog {
+    parent: RawWindowHandle
+    level: MessageLevel
+    title: str
+    text: str
+    buttons: MessageButtons
+}
+
+/// One entry of the file type list: a name and extensions without dots, "png,jpg".
+export struct FileFilter { name: str, extensions: str }
+
+/// The fields of the file dialogs. Start from `fileDialog()` and change fields.
+export struct FileDialog {
+    parent: RawWindowHandle
+    /// "" for the title of the platform.
+    title: str
+    /// The folder shown first, "" for the one the platform chooses.
+    folder: str
+    /// The file name `saveFile` proposes.
+    fileName: str
+    /// Empty for every file.
+    filters: []FileFilter
+}
+
+export fn fileDialog() -> FileDialog {
+    return FileDialog { parent: RawWindowHandle.Unavailable, title: "", folder: "", fileName: "", filters: [] }
+}
+
+export fn showMessage(dialog: *MessageDialog) -> Result<MessageChoice, OsError> { return backend.showMessage(dialog) }
+
+/// The path of one existing file; `None` when the user cancelled.
+export fn openFile(dialog: *FileDialog) -> Result<Option<String>, OsError> { return first(backend.openFiles(dialog, false)) }
+
+/// The paths of one or more existing files; empty when the user cancelled.
+export fn openFiles(dialog: *FileDialog) -> Result<Vec<String>, OsError> { return backend.openFiles(dialog, true) }
+
+/// The path of an existing folder; `None` when the user cancelled.
+export fn openFolder(dialog: *FileDialog) -> Result<Option<String>, OsError> { return backend.openFolder(dialog) }
+
+/// A path to write to; the platform has asked before an existing file is chosen. `None` when the user cancelled.
+export fn saveFile(dialog: *FileDialog) -> Result<Option<String>, OsError> { return backend.saveFile(dialog) }
+
+fn first(paths: Result<Vec<String>, OsError>) -> Result<Option<String>, OsError> {
+    switch paths {
+        case Result.Ok(list) {
+            if list.isEmpty() { return Result.Ok(Option.None) }
+            return Result.Ok(Option.Some(list.get(0).clone()))
+        }
+        case Result.Err(e) { return Result.Err(e) }
+    }
+}

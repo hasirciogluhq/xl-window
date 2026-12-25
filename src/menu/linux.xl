@@ -1,0 +1,17 @@
+// Menus on Linux: X11 has none, a toolkit draws them. Every function refuses.
+
+from "../dpi" import Position
+from "../handle" import RawWindowHandle
+from "index" import Menu
+
+export fn setAppMenu(menu: *Menu) -> bool { return false }
+
+export fn setWindowMenu(window: RawWindowHandle, menu: *Menu) -> bool { return false }
+
+export fn showContextMenu(window: RawWindowHandle, menu: *Menu, position: Position) -> bool { return false }
+
+export fn setItemEnabled(id: u32, enabled: bool) -> bool { return false }
+
+export fn setItemChecked(id: u32, checked: bool) -> bool { return false }
+
+export fn setItemTitle(id: u32, title: str) -> bool { return false }

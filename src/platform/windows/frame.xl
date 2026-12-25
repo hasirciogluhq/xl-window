@@ -1,0 +1,258 @@
+// The frame of a Windows window: its styles and sizes, fullscreen, the z order, the layered and DWM attributes and
+// the window buttons. The window backend and the message handlers call these with the record of an open window.
+//
+// A window without decorations, or with a hidden title bar, keeps the styles of a framed one, so snapping, the
+// minimize animation and the system menu work. Its frame goes away because WM_NCCALCSIZE gives the client area the
+// whole window (window/windows_nonclient.xl).
+
+from "std" import Option
+from "../../dpi" import Size, sizeToPhysical
+from "../../window" import Fullscreen, WindowLevel, BackgroundMaterial, BUTTON_CLOSE, BUTTON_MINIMIZE, BUTTON_MAXIMIZE
+from "../../window/windows_geometry" import Extent, pixels, clampExtent
+from "../../event" import Theme
+from "state" import WinState, scaleOf, clientSize, dpiOf, zeroRect
+from "display" import readSystemTheme, monitorInfoOf
+import * from "win32"
+
+@library("user32") declare fn GetMenu(hwnd: *void) -> *void
+@library("gdi32") declare fn CreateRectRgn(left: i32, top: i32, right: i32, bottom: i32) -> *void
+@library("dwmapi") declare fn DwmEnableBlurBehindWindow(hwnd: *void, blur: *BlurBehind) -> i32
+
+/// DWM_BLURBEHIND (dwmapi.h).
+@repr(c)
+struct BlurBehind { flags: u32, enable: i32, region: *void, transitionOnMaximized: i32 }
+
+const DWM_BB_ENABLE: u32 = 1
+const DWM_BB_BLURREGION: u32 = 2
+
+/// The style bits that are state, not decoration.
+const STATE_STYLES: u32 = WS_VISIBLE | WS_MAXIMIZE | WS_MINIMIZE
+
+/// Changes no position, no order and no activation in SetWindowPos.
+const SWP_KEEP: u32 = SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE
+
+/// True in fullscreen, whichever of its modes.
+export fn isFullscreen(st: *WinState) -> bool { return st.fullscreen != Fullscreen.Windowed }
+
+/// The client area covers the whole window: no decorations, or a hidden title bar. Fullscreen has no frame of its own.
+export fn isFrameless(st: *WinState) -> bool { return !isFullscreen(st) && (!st.decorations || st.titlebarHidden) }
+
+/// The window has a menu bar.
+export fn hasMenuBar(hwnd: *void) -> bool { return GetMenu(hwnd) != nil }
+
+/// The style of the window now (GWL_STYLE).
+fn currentStyle(hwnd: *void) -> u32 { return GetWindowLongPtrW(hwnd, GWL_STYLE) as u32 }
+
+/// The extended style of the window now (GWL_EXSTYLE).
+fn currentExStyle(hwnd: *void) -> u32 { return GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32 }
+
+/// The window style that the attributes of `st` ask for, without the state bits.
+export fn computeStyle(st: *WinState) -> u32 {
+    if isFullscreen(st) { return WS_POPUP | WS_CLIPCHILDREN }
+    local s: u32 = WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN
+    if !st.resizable { s = s & ~(WS_THICKFRAME | WS_MAXIMIZEBOX) }
+    if (st.buttons & BUTTON_MINIMIZE) == 0 { s = s & ~WS_MINIMIZEBOX }
+    if (st.buttons & BUTTON_MAXIMIZE) == 0 { s = s & ~WS_MAXIMIZEBOX }
+    return s
+}
+
+/// The size of the window for a client area of `client` pixels at `dpi`.
+export fn outerSizeFor(st: *WinState, client: Extent, dpi: u32) -> Extent {
+    if isFrameless(st) { return client }
+    local r = WinRect { left: 0, top: 0, right: client.w, bottom: client.h }
+    AdjustWindowRectExForDpi(&r, currentStyle(st.hwnd), hasMenuBar(st.hwnd) ? 1 : 0, currentExStyle(st.hwnd), dpi)
+    return Extent { w: r.right - r.left, h: r.bottom - r.top }
+}
+
+/// Resizes a window that is neither minimized, maximized nor fullscreen so that its client area has the size `client`.
+/// `frameChanged` makes Windows compute the frame again after a style change.
+export fn setClientSize(st: *WinState, client: Extent, frameChanged: bool) {
+    local outer = outerSizeFor(st, client, dpiOf(st.hwnd))
+    SetWindowPos(st.hwnd, 0, 0, 0, outer.w, outer.h, frameChanged ? SWP_KEEP | SWP_FRAMECHANGED : SWP_KEEP)
+    // A narrow window breaks its menu bar into lines, which AdjustWindowRectExForDpi does not count.
+    local missing = client.h - (clientSize(st.hwnd).height as i32)
+    if missing > 0 && !isFrameless(st) && hasMenuBar(st.hwnd) {
+        SetWindowPos(st.hwnd, 0, 0, 0, outer.w, outer.h + missing, SWP_KEEP)
+    }
+}
+
+/// The client area of the window now.
+export fn clientExtent(st: *WinState) -> Extent {
+    local size = clientSize(st.hwnd)
+    return Extent { w: size.width as i32, h: size.height as i32 }
+}
+
+/// `size` in pixels at `scale`; zeros for `None`.
+export fn extentOf(size: Option<Size>, scale: f64) -> Extent {
+    switch size {
+        case Option.Some(s) {
+            local p = sizeToPhysical(s, scale)
+            return Extent { w: pixels(p.width), h: pixels(p.height) }
+        }
+        case Option.None { return Extent { w: 0, h: 0 } }
+    }
+}
+
+/// The window has its normal size: a size can be set at once.
+export fn hasNormalSize(st: *WinState) -> bool {
+    return !isFullscreen(st) && IsIconic(st.hwnd) == 0 && IsZoomed(st.hwnd) == 0
+}
+
+/// Applies `computeStyle`, the window buttons and the frame, and keeps the size of the client area. Nothing changes in
+/// fullscreen: `leaveFullscreen` applies the style.
+export fn applyStyle(st: *WinState) {
+    if isFullscreen(st) { return }
+    local client = clientExtent(st)
+    local state = currentStyle(st.hwnd) & STATE_STYLES
+    SetWindowLongPtrW(st.hwnd, GWL_STYLE, (computeStyle(st) | state) as isize)
+    if hasNormalSize(st) {
+        setClientSize(st, client, true)
+    } else {
+        SetWindowPos(st.hwnd, 0, 0, 0, 0, 0, SWP_KEEP | SWP_NOSIZE | SWP_FRAMECHANGED)
+    }
+    applyEnabledButtons(st)
+    applyFrameMargins(st)
+}
+
+/// Greys the close button and its menu item when the enabled buttons lack BUTTON_CLOSE.
+export fn applyEnabledButtons(st: *WinState) {
+    local menu = GetSystemMenu(st.hwnd, 0)
+    if menu == nil { return }
+    local flags: u32 = (st.buttons & BUTTON_CLOSE) == 0 ? MF_GRAYED : MF_ENABLED
+    EnableMenuItem(menu, SC_CLOSE, flags | MF_BYCOMMAND)
+}
+
+/// Brings the client area inside the minimum and maximum inner sizes. A minimized, maximized or fullscreen window gets
+/// them from WM_GETMINMAXINFO when it takes its normal size again.
+export fn clampToLimits(st: *WinState) {
+    if !hasNormalSize(st) { return }
+    local scale = scaleOf(st.hwnd)
+    local now = clientExtent(st)
+    local held = clampExtent(now, extentOf(st.minInner, scale), extentOf(st.maxInner, scale))
+    if held.w != now.w || held.h != now.h { setClientSize(st, held, false) }
+}
+
+/// The after-value of SetWindowPos for a window level.
+fn levelAfter(l: WindowLevel) -> isize {
+    switch l {
+        case WindowLevel.AlwaysOnTop { return HWND_TOPMOST }
+        case WindowLevel.AlwaysOnBottom { return HWND_BOTTOM }
+        case WindowLevel.Normal { return HWND_NOTOPMOST }
+    }
+}
+
+/// Puts the window at its level in the z order. WM_WINDOWPOSCHANGING keeps an AlwaysOnBottom window there.
+export fn applyLevel(st: *WinState) {
+    SetWindowPos(st.hwnd, levelAfter(st.level), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)
+}
+
+/// Enters fullscreen `mode` (Borderless or Simple): a window without a frame that covers the monitor it is on.
+export fn enterFullscreen(st: *WinState, mode: Fullscreen) {
+    if !isFullscreen(st) {
+        if IsIconic(st.hwnd) != 0 && IsWindowVisible(st.hwnd) != 0 { ShowWindow(st.hwnd, SW_RESTORE) }
+        GetWindowPlacement(st.hwnd, &st.savedPlacement)
+        local maximized = st.pendingMaximized || IsZoomed(st.hwnd) != 0
+        st.savedPlacement.showCmd = maximized ? SW_SHOWMAXIMIZED : SW_SHOWNORMAL
+        st.pendingMaximized = false
+    }
+    st.fullscreen = mode
+    // Without WS_MAXIMIZE: a maximized window would not take the size of the whole monitor.
+    local visible = currentStyle(st.hwnd) & WS_VISIBLE
+    SetWindowLongPtrW(st.hwnd, GWL_STYLE, (computeStyle(st) | visible) as isize)
+    applyFrameMargins(st)
+    coverMonitor(st)
+}
+
+/// Gives a fullscreen window the size of the monitor it is on.
+export fn coverMonitor(st: *WinState) {
+    local mon = monitorInfoOf(MonitorFromWindow(st.hwnd, MONITOR_DEFAULTTONEAREST))
+    SetWindowPos(st.hwnd, HWND_TOP, mon.position.x, mon.position.y, pixels(mon.size.width), pixels(mon.size.height),
+        SWP_NOACTIVATE | SWP_FRAMECHANGED)
+}
+
+/// Leaves fullscreen: the frame and the placement come back. A hidden window stays hidden.
+export fn leaveFullscreen(st: *WinState) {
+    if !isFullscreen(st) { return }
+    if IsIconic(st.hwnd) != 0 && IsWindowVisible(st.hwnd) != 0 { ShowWindow(st.hwnd, SW_RESTORE) }
+    st.fullscreen = Fullscreen.Windowed
+    local visible = currentStyle(st.hwnd) & WS_VISIBLE
+    SetWindowLongPtrW(st.hwnd, GWL_STYLE, (computeStyle(st) | visible) as isize)
+    if visible == 0 {
+        st.pendingMaximized = st.savedPlacement.showCmd == SW_SHOWMAXIMIZED
+        st.savedPlacement.showCmd = SW_HIDE
+    }
+    SetWindowPos(st.hwnd, 0, 0, 0, 0, 0, SWP_KEEP | SWP_NOSIZE | SWP_FRAMECHANGED)
+    SetWindowPlacement(st.hwnd, &st.savedPlacement)
+    applyEnabledButtons(st)
+    applyFrameMargins(st)
+    clampToLimits(st)
+}
+
+/// The layered attributes: the window is layered for its opacity and for a pass-through hit test, and only then.
+/// False when Windows refuses the opacity.
+export fn applyLayered(st: *WinState) -> bool {
+    local ex = currentExStyle(st.hwnd)
+    local layered = st.opacity < 1.0 || !st.hitTest
+    local want = ex & ~(WS_EX_LAYERED | WS_EX_TRANSPARENT)
+    if layered { want = want | WS_EX_LAYERED }
+    if !st.hitTest { want = want | WS_EX_TRANSPARENT }
+    if want != ex { SetWindowLongPtrW(st.hwnd, GWL_EXSTYLE, want as isize) }
+    if !layered { return true }
+    // A layered window shows nothing until it has an alpha value.
+    return SetLayeredWindowAttributes(st.hwnd, 0, (st.opacity * 255.0 + 0.5) as u8, LWA_ALPHA) != 0
+}
+
+/// Lets the alpha channel of the client area show what is behind the window, or ends that. The blur region lies outside
+/// the window, so nothing is blurred.
+export fn applyTransparent(st: *WinState) -> bool {
+    local blur = BlurBehind { flags: DWM_BB_ENABLE, enable: 0, region: nil, transitionOnMaximized: 0 }
+    if st.transparent {
+        blur.flags = DWM_BB_ENABLE | DWM_BB_BLURREGION
+        blur.enable = 1
+        blur.region = CreateRectRgn(0, 0, -1, -1)
+    }
+    local result = DwmEnableBlurBehindWindow(st.hwnd, &blur)
+    if blur.region != nil { DeleteObject(blur.region) }
+    return result >= 0
+}
+
+/// How far the DWM frame reaches into the client area: everywhere (-1) under a system backdrop, one pixel to give a
+/// window without a frame its shadow, else not at all.
+export fn applyFrameMargins(st: *WinState) -> bool {
+    local n: i32 = 0
+    if st.material != BackgroundMaterial.None {
+        n = -1
+    } else if isFrameless(st) && st.shadow {
+        n = 1
+    }
+    local m = MarginsW { cxLeftWidth: n, cxRightWidth: n, cyTopHeight: n, cyBottomHeight: n }
+    return DwmExtendFrameIntoClientArea(st.hwnd, &m) >= 0
+}
+
+/// The DWM_SYSTEMBACKDROP_TYPE of a material.
+fn backdropOf(material: BackgroundMaterial) -> u32 {
+    switch material {
+        case BackgroundMaterial.None { return DWMSBT_NONE }
+        case BackgroundMaterial.Window { return DWMSBT_MAINWINDOW }
+        case BackgroundMaterial.Sidebar { return DWMSBT_TABBEDWINDOW }
+        case BackgroundMaterial.Popover, BackgroundMaterial.Hud { return DWMSBT_TRANSIENTWINDOW }
+    }
+}
+
+/// Sets the system backdrop. False when Windows refuses, which it does before Windows 11; the window then has none.
+export fn applyMaterial(st: *WinState, material: BackgroundMaterial) -> bool {
+    local kind = backdropOf(material)
+    local taken = DwmSetWindowAttribute(st.hwnd, DWMWA_SYSTEMBACKDROP_TYPE, &kind, 4) >= 0
+    st.material = taken ? material : BackgroundMaterial.None
+    applyFrameMargins(st)
+    // No backdrop is what a system without backdrops has.
+    return taken || material == BackgroundMaterial.None
+}
+
+/// The theme the window uses: the preferred one, else the system theme (Light when unknown).
+export fn resolveTheme(st: *WinState) -> Theme {
+    switch st.preferredTheme {
+        case Option.Some(t) { return t }
+        case Option.None { return readSystemTheme().unwrapOr(Theme.Light) }
+    }
+}

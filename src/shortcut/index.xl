@@ -1,0 +1,23 @@
+// Global shortcuts: key combinations that reach the application while another one has the focus. They arrive as
+// `AppEvent.Shortcut(id, state)`.
+
+from "std" import Option
+from "../error" import OsError
+from "../input/accelerator" import Accelerator
+#if os == "macos"
+import "macos" as backend
+#elif os == "windows"
+import "windows" as backend
+#elif os == "linux"
+import "linux" as backend
+#endif
+
+/// Registers a shortcut under the application's own `id`, in place of an earlier one with that id. Gives the error when
+/// another program owns the combination or the key cannot be one. Windows sends only the press.
+export fn registerShortcut(id: u32, keys: Accelerator) -> Option<OsError> {
+    backend.unregister(id)
+    return backend.registerKey(id, keys)
+}
+
+/// False when `id` is not registered.
+export fn unregisterShortcut(id: u32) -> bool { return backend.unregister(id) }

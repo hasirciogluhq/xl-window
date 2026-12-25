@@ -1,0 +1,17 @@
+// Notifications of the Windows backend: the balloon of an icon in the notification area, which Windows 10 and later
+// draw as a toast. Toasts of their own need an installed application with an id in the Start menu, which a library
+// cannot give. The work is in tray/windows, because the balloon belongs to an icon.
+//
+// Limits: one notification at a time, a later one replaces it. The title is cut at 63 UTF-16 units and the text at 255.
+// `show` succeeds when Windows took the notification; focus assist may still hide it.
+
+from "std" import Option
+from "../error" import OsError
+from "../tray/windows" import showBalloon, removeBalloon
+from "index" import Notification
+
+export fn show(notification: *Notification) -> Option<OsError> {
+    return showBalloon(notification.id, notification.title, notification.body, notification.sound)
+}
+
+export fn remove(id: u32) -> bool { return removeBalloon(id) }

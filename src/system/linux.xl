@@ -1,0 +1,168 @@
+// X11 system services: `xdg-open` for URLs and paths, the bell, the language of the locale, and the idle time and the
+// keep-awake request of the MIT-SCREEN-SAVER extension (libXss, loaded with dlopen).
+
+from "std" import Option, String, Vec
+from "std/os/env" import get
+from "std/os/process" import Command, Stdio
+from "../image" import Color
+from "../platform/linux/dl" import openLibrary, symbolOf
+from "../platform/linux/state" import xs
+from "../platform/linux/text" import languageTag
+import "../platform/linux/wm" as wm
+from "../platform/linux/xlib" import XBell, XFree, XFlush, evU64
+
+/// XScreenSaverInfo (LP64): the idle time in milliseconds.
+const SAVER_IDLE = 24
+const NANOS_PER_MILLI = 1000000
+
+/// The programs that were started and not yet seen to end.
+class Children { running: Vec<*Command> }
+
+global gChildren: *Children = nil
+
+/// Collects the programs that ended; one that is not collected stays as a zombie. The loop calls it in each pump.
+export fn reapChildren() {
+    if gChildren == nil { return }
+    local running = &gChildren.running
+    local i: usize = 0
+    while i < running.length() {
+        local child = *running.get(i)
+        if child.isRunning() {
+            i += 1
+        } else {
+            running.swapRemove(i)
+            delete child
+        }
+    }
+}
+
+/// Starts `xdg-open` with one argument, without a shell. True when it started; whether it found a program for the
+/// argument is not known.
+fn launch(target: String) -> bool {
+    reapChildren()
+    local child = new Command(String("xdg-open"))
+    child.arg(target)
+    child.stdin(Stdio.Null)
+    child.stdout(Stdio.Null)
+    child.stderr(Stdio.Null)
+    if child.start().isSome() {
+        delete child
+        return false
+    }
+    if gChildren == nil { gChildren = new Children() }
+    gChildren.running.push(child)
+    return true
+}
+
+/// The URL starts with a scheme that `openUrl` allows, so it cannot be an option of the program.
+export fn open(url: str) -> bool { return launch(String(url)) }
+
+/// The argument for a path: one that begins with "-" would be an option.
+export fn pathArgument(path: str) -> String {
+    local out = String(path.len != 0 && path[0] == b'-' ? "./" : "")
+    out.append(path)
+    return out
+}
+
+export fn openPath(path: str) -> bool { return launch(pathArgument(path)) }
+
+/// The folder that holds `path`.
+export fn folderOf(path: str) -> String {
+    local end = path.len
+    // The slashes at the end of a folder's own path do not count.
+    while end > 1 && path[end - 1] == b'/' { end -= 1 }
+    while end > 0 && path[end - 1] != b'/' { end -= 1 }
+    if end == 0 { return String(".") }
+    while end > 1 && path[end - 1] == b'/' { end -= 1 }
+    return String(path).slice(0, end)
+}
+
+/// Opens the folder that holds the file; `xdg-open` cannot select a file in it.
+export fn reveal(path: str) -> bool { return launch(pathArgument(folderOf(path).asStr())) }
+
+export fn beep() {
+    local s = xs()
+    if s == nil { return }
+    // 0 is the volume the user set.
+    XBell(s.display, 0)
+    XFlush(s.display)
+}
+
+/// X11 has no such setting.
+export fn accentColor() -> Option<Color> { return Option.None }
+
+/// The language of the first locale variable that is set, in the order the C library reads them.
+export fn preferredLanguage() -> Option<String> {
+    local names = ["LC_ALL", "LC_MESSAGES", "LANG"]
+    for name in names {
+        local key = String(*name)
+        switch get(&key) {
+            case Option.Some(value) {
+                if value.length() == 0 { continue }
+                local tag = languageTag(value.asStr())
+                return tag.length() == 0 ? Option.None : Option.Some(tag)
+            }
+            case Option.None { }
+        }
+    }
+    return Option.None
+}
+
+/// The library with the screen saver functions, nil when it or the extension (version 1.1, which has the suspend
+/// request) is missing.
+fn saverLibrary() -> *void {
+    local lib = openLibrary("libXss.so.1")
+    local query = symbolOf(lib, "XScreenSaverQueryVersion")
+    if query == nil { return nil }
+    local major: i32 = 0
+    local minor: i32 = 0
+    if (query as fn(c)(*void, *i32, *i32) -> i32)(xs().display, &major, &minor) == 0 { return nil }
+    return major > 1 || (major == 1 && minor >= 1) ? lib : nil
+}
+
+export fn idleNanos() -> Option<i64> {
+    local s = xs()
+    if s == nil { return Option.None }
+    local lib = saverLibrary()
+    local alloc = symbolOf(lib, "XScreenSaverAllocInfo")
+    local query = symbolOf(lib, "XScreenSaverQueryInfo")
+    if alloc == nil || query == nil { return Option.None }
+    local info = (alloc as fn(c)() -> *u8)()
+    if info == nil { return Option.None }
+    local ok = (query as fn(c)(*void, u64, *u8) -> i32)(s.display, s.root, info) != 0
+    local idle = evU64(info, SAVER_IDLE)
+    XFree(info as *void)
+    return ok ? Option.Some(idle as i64 * NANOS_PER_MILLI) : Option.None
+}
+
+/// Suspends the screen saver and the power saving of the X server until the connection closes. `reason` has no place in
+/// the request. A desktop that turns the screen off by itself may not follow it.
+export fn keepAwake(awake: bool, reason: str) -> bool {
+    local s = xs()
+    if s == nil { return false }
+    local suspend = symbolOf(saverLibrary(), "XScreenSaverSuspend")
+    if suspend == nil { return false }
+    // The server counts the requests, so only a change is sent.
+    if s.awake != awake {
+        s.awake = awake
+        (suspend as fn(c)(*void, i32))(s.display, awake ? 1 : 0)
+        XFlush(s.display)
+    }
+    return true
+}
+
+/// Brings the newest window to the front. False when the program has none that is shown.
+export fn activate() -> bool {
+    local s = xs()
+    if s == nil { return false }
+    for i in 0..s.windows.length() {
+        local x = *s.windows.get(s.windows.length() - 1 - i)
+        if x.wantVisible && !x.dead {
+            wm.activate(x)
+            return true
+        }
+    }
+    return false
+}
+
+export fn hide() -> bool { return false }

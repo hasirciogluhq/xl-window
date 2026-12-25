@@ -1,0 +1,67 @@
+// The arithmetic of window sizes on Windows: limits, the snapping of a live resize and the resize edges of a window
+// without a frame. Pure code, so its tests run on any host. All numbers are physical pixels of the client area.
+
+/// No window is larger: the coordinates of the mouse messages are 16 bits.
+const LARGEST: u32 = 32767
+
+/// The values of WM_NCHITTEST (winuser.h) for the edges and the corners.
+const HIT_CLIENT: isize = 1
+const HIT_LEFT: isize = 10
+const HIT_RIGHT: isize = 11
+const HIT_TOP: isize = 12
+const HIT_TOPLEFT: isize = 13
+const HIT_TOPRIGHT: isize = 14
+const HIT_BOTTOM: isize = 15
+const HIT_BOTTOMLEFT: isize = 16
+const HIT_BOTTOMRIGHT: isize = 17
+
+/// A width and a height; 0 in a limit, a step or a ratio means that there is none.
+export struct Extent { w: i32, h: i32 }
+
+/// A pixel count as the `i32` Win32 takes, held to what a window can have.
+export fn pixels(n: u32) -> i32 { return (n > LARGEST ? LARGEST : n) as i32 }
+
+fn clamp(v: i32, lo: i32, hi: i32) -> i32 {
+    if hi > 0 && v > hi { v = hi }
+    return v < lo ? lo : v
+}
+
+/// `size` inside the limits; the minimum wins when they contradict each other.
+export fn clampExtent(size: Extent, lo: Extent, hi: Extent) -> Extent {
+    return Extent { w: clamp(size.w, lo.w, hi.w), h: clamp(size.h, lo.h, hi.h) }
+}
+
+/// The nearest multiple of `step`, at least one step.
+fn roundToStep(v: i32, step: i32) -> i32 {
+    if step <= 1 { return v }
+    local steps = (v + step / 2) / step
+    return (steps < 1 ? 1 : steps) * step
+}
+
+/// The size a live resize to `size` gives: steps first, then the ratio, then the limits. With a ratio one side follows
+/// the other: the width follows when `heightLeads`, else the height does; a limit that is hit moves both sides.
+export fn snapExtent(size: Extent, heightLeads: bool, step: Extent, ratio: Extent, lo: Extent, hi: Extent) -> Extent {
+    local s = Extent { w: roundToStep(size.w, step.w), h: roundToStep(size.h, step.h) }
+    s = clampExtent(s, lo, hi)
+    if ratio.w <= 0 || ratio.h <= 0 { return s }
+    local r = (ratio.w as f64) / (ratio.h as f64)
+    s = heightLeads ? withHeight(s.h, r) : withWidth(s.w, r)
+    if hi.w > 0 && s.w > hi.w { s = withWidth(hi.w, r) }
+    if hi.h > 0 && s.h > hi.h { s = withHeight(hi.h, r) }
+    if s.w < lo.w { s = withWidth(lo.w, r) }
+    if s.h < lo.h { s = withHeight(lo.h, r) }
+    return s
+}
+
+fn withWidth(w: i32, ratio: f64) -> Extent { return Extent { w: w, h: ((w as f64) / ratio + 0.5) as i32 } }
+
+fn withHeight(h: i32, ratio: f64) -> Extent { return Extent { w: ((h as f64) * ratio + 0.5) as i32, h: h } }
+
+/// The WM_NCHITTEST answer at (`x`, `y`) of a window of `size` whose outer `border` pixels resize it.
+export fn hitEdge(x: i32, y: i32, size: Extent, border: i32) -> isize {
+    local left = x < border
+    local right = x >= size.w - border
+    if y < border { return left ? HIT_TOPLEFT : right ? HIT_TOPRIGHT : HIT_TOP }
+    if y >= size.h - border { return left ? HIT_BOTTOMLEFT : right ? HIT_BOTTOMRIGHT : HIT_BOTTOM }
+    return left ? HIT_LEFT : right ? HIT_RIGHT : HIT_CLIENT
+}

@@ -1,0 +1,19 @@
+// The X11 system theme. X11 has no such setting. GTK_THEME, which names the theme of the desktop's programs
+// ("Adwaita:dark"), is the only thing this backend reads; the settings of GNOME and KDE are behind D-Bus.
+
+from "std" import Option, String
+from "std/os/env" import get
+from "../event" import Theme
+from "../platform/linux/text" import namesDarkTheme
+
+/// `None` when GTK_THEME is not set.
+export fn systemTheme() -> Option<Theme> {
+    local name = String("GTK_THEME")
+    switch get(&name) {
+        case Option.Some(value) {
+            if value.length() == 0 { return Option.None }
+            return Option.Some(namesDarkTheme(value.asStr()) ? Theme.Dark : Theme.Light)
+        }
+        case Option.None { return Option.None }
+    }
+}

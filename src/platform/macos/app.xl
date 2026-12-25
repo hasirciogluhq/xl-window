@@ -1,0 +1,156 @@
+// The NSApplication object, its delegate and what every macOS module shares: building Objective-C classes and
+// turning an `Image` into an NSImage. The delegate sends the `AppEvent`s that come from AppKit itself.
+
+from "std" import Option
+import "../../core" as core
+from "../../error" import OsError, osError
+from "../../event" import AppEvent
+from "../../image" import Image
+from "objc" import cls, sel, send, msgB, msgI, msgP, msgPB, msgPRetB, msgU, msgRetU, msgSize, msgOtherEvent, strOf, nsString, NSPoint, NSSize, NSApplicationLoad, objc_getClass, objc_allocateClassPair,
+    objc_registerClassPair, class_addMethod, objc_autoreleasePoolPush, objc_autoreleasePoolPop
+
+/// `NSEventTypeApplicationDefined`: the event `wakeUp` posts. The pump drops it.
+export const EVENT_APP_DEFINED = 15
+
+const POLICY_REGULAR = 0
+
+global gApp: *void = nil
+/// The menu above the standard items of the Dock icon, owned by src/dock/macos.xl; nil for none.
+global gDockMenu: *void = nil
+
+/// The shared NSApplication, nil before `initApp`.
+export fn app() -> *void { return gApp }
+
+/// Sets the NSMenu the Dock asks for; the caller keeps it alive until it sets another one.
+export fn setDockMenuObject(menu: *void) { gDockMenu = menu }
+
+// ---- classes ----------------------------------------------------------------------------------
+
+/// Makes the class `name` below `superName`, or gives nil when it exists already. The caller adds methods
+/// with `addMethod` and ends with `objc_registerClassPair`.
+export fn newClass(superName: *u8, name: *u8) -> *void {
+    return objc_allocateClassPair(objc_getClass(superName), name, 0)
+}
+
+/// Adds a method. `imp` is the address of a function whose first parameters are the object and the selector,
+/// `types` its Objective-C type encoding.
+export fn addMethod(c: *void, name: *u8, imp: usize, types: *u8) {
+    class_addMethod(c, sel(name), imp as *void, types)
+}
+
+// ---- application ------------------------------------------------------------------------------
+
+/// Cmd+Q, the Quit item and the Dock: ends the loop instead of the process.
+fn shouldTerminate(obj: *void, cmd: *void, sender: *void) -> u64 {
+    core.requestExit()
+    // The Dock asks through an Apple event, which AppKit handles without giving the pump an event.
+    wakeUp()
+    return 0
+}
+
+fn didBecomeActive(obj: *void, cmd: *void, note: *void) { core.appEvent(AppEvent.Activated) }
+
+fn didResignActive(obj: *void, cmd: *void, note: *void) { core.appEvent(AppEvent.Deactivated) }
+
+fn screensChanged(obj: *void, cmd: *void, note: *void) { core.appEvent(AppEvent.MonitorsChanged) }
+
+fn shouldReopen(obj: *void, cmd: *void, sender: *void, hasVisible: u8) -> u8 {
+    core.appEvent(AppEvent.Reopened(hasVisible != 0))
+    return 0
+}
+
+fn openUrls(obj: *void, cmd: *void, sender: *void, urls: *void) {
+    for i in 0..msgRetU(urls, sel("count")) {
+        local url = msgU(urls, sel("objectAtIndex:"), i)
+        core.appEvent(AppEvent.OpenUrl(core.intern(strOf(send(url, "absoluteString")))))
+    }
+}
+
+fn dockMenu(obj: *void, cmd: *void, sender: *void) -> *void { return gDockMenu }
+
+fn secureRestorableState(obj: *void, cmd: *void, sender: *void) -> u8 { return 1 }
+
+fn delegateClass() -> *void {
+    local c = newClass("NSObject", "XLAppDelegate")
+    if c == nil { return cls("XLAppDelegate") }
+    addMethod(c, "applicationShouldTerminate:", shouldTerminate as usize, "Q@:@")
+    addMethod(c, "applicationDidBecomeActive:", didBecomeActive as usize, "v@:@")
+    addMethod(c, "applicationDidResignActive:", didResignActive as usize, "v@:@")
+    addMethod(c, "applicationDidChangeScreenParameters:", screensChanged as usize, "v@:@")
+    addMethod(c, "applicationShouldHandleReopen:hasVisibleWindows:", shouldReopen as usize, "c@:@c")
+    addMethod(c, "application:openURLs:", openUrls as usize, "v@:@@")
+    addMethod(c, "applicationDockMenu:", dockMenu as usize, "@@:@")
+    addMethod(c, "applicationSupportsSecureRestorableState:", secureRestorableState as usize, "c@:@")
+    objc_registerClassPair(c)
+    return c
+}
+
+/// Makes the NSApplication with its delegate. It is not launched yet: the loop installs the menu bar and then sends
+/// `finishLaunching`. The delegate lives until the process ends.
+export fn initApp() -> Option<OsError> {
+    if gApp != nil { return Option.None }
+    NSApplicationLoad()
+    local a = send(cls("NSApplication"), "sharedApplication")
+    if a == nil { return Option.Some(osError("NSApplication is not available")) }
+    msgP(a, sel("setDelegate:"), send(send(delegateClass(), "alloc"), "init"))
+    // Regular: a Dock icon and a menu bar, even for a program started from a terminal.
+    msgI(a, sel("setActivationPolicy:"), POLICY_REGULAR)
+    gApp = a
+    return Option.None
+}
+
+/// Brings the application to the front. `activate` is macOS 14; before it, the older call has the same effect.
+export fn activateApp() -> bool {
+    if gApp == nil { return false }
+    if msgPRetB(gApp, sel("respondsToSelector:"), sel("activate")) != 0 {
+        send(gApp, "activate")
+    } else {
+        msgB(gApp, sel("activateIgnoringOtherApps:"), true)
+    }
+    return true
+}
+
+/// Makes the waiting pump return. Safe from any thread.
+export fn wakeUp() {
+    if gApp == nil { return }
+    local pool = objc_autoreleasePoolPush()
+    local event = msgOtherEvent(cls("NSEvent"),
+        sel("otherEventWithType:location:modifierFlags:timestamp:windowNumber:context:subtype:data1:data2:"),
+        EVENT_APP_DEFINED, NSPoint { x: 0.0, y: 0.0 }, 0, 0.0, 0, nil, 0, 0, 0)
+    msgPB(gApp, sel("postEvent:atStart:"), event, false)
+    objc_autoreleasePoolPop(pool)
+}
+
+// ---- images -----------------------------------------------------------------------------------
+
+/// `initWithBitmapDataPlanes:pixelsWide:pixelsHigh:bitsPerSample:samplesPerPixel:hasAlpha:isPlanar:
+/// colorSpaceName:bitmapFormat:bytesPerRow:bitsPerPixel:`.
+@library("objc") @mangle("objc_msgSend") declare fn msgInitBitmap(r: *void, s: *void, planes: **u8, w: i64,
+    h: i64, bps: i64, spp: i64, alpha: bool, planar: bool, space: *void, format: u64, rowBytes: i64,
+    bpp: i64) -> *void
+
+/// `NSBitmapFormatAlphaNonpremultiplied`.
+const FORMAT_STRAIGHT_ALPHA = 2
+
+/// An autoreleased NSBitmapImageRep with a copy of the pixels, nil when there is no memory for it.
+export fn bitmapOf(image: *Image) -> *void {
+    local rep = msgInitBitmap(send(cls("NSBitmapImageRep"), "alloc"),
+        sel("initWithBitmapDataPlanes:pixelsWide:pixelsHigh:bitsPerSample:samplesPerPixel:hasAlpha:isPlanar:colorSpaceName:bitmapFormat:bytesPerRow:bitsPerPixel:"),
+        nil, image.width as i64, image.height as i64, 8, 4, true, false, nsString("NSDeviceRGBColorSpace"),
+        FORMAT_STRAIGHT_ALPHA, (image.width as i64) * 4, 32)
+    if rep == nil { return nil }
+    local to = send(rep, "bitmapData") as *u8
+    if to != nil {
+        for p, i in image.pixels { to[i] = *p }
+    }
+    return send(rep, "autorelease")
+}
+
+/// An autoreleased NSImage of `width` x `height` points, nil when there is no memory for it.
+export fn nsImageOf(image: *Image, width: f64, height: f64) -> *void {
+    local rep = bitmapOf(image)
+    if rep == nil { return nil }
+    local out = msgSize(send(cls("NSImage"), "alloc"), sel("initWithSize:"), NSSize { width: width, height: height })
+    msgP(out, sel("addRepresentation:"), rep)
+    return send(out, "autorelease")
+}

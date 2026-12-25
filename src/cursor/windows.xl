@@ -1,0 +1,143 @@
+// The mouse cursor of a Windows window: the system cursor of each `CursorIcon`, image cursors, visibility, warping
+// and the grab. The window procedure calls `setCursorNow` on WM_SETCURSOR and `applyGrab` when the window moves,
+// resizes or gets focus.
+
+from "../dpi" import Position, positionToPhysical
+from "index" import CursorIcon, CursorGrabMode
+from "../image" import Image
+from "../platform/windows/state" import WinState, liveOf, scaleOf, zeroRect
+from "../platform/windows/icon" import iconOf
+import * from "../platform/windows/win32"
+
+@library("user32") declare fn GetCursorPos(pt: *WinPoint) -> i32
+
+/// The system cursor of a CursorIcon. Shapes Windows has no cursor for use the nearest one: ContextMenu, Alias,
+/// Copy, ZoomIn and ZoomOut show the arrow.
+export fn cursorHandleOf(icon: CursorIcon) -> *void {
+    local id: u32 = IDC_ARROW
+    switch icon {
+        case CursorIcon.Default, CursorIcon.ContextMenu, CursorIcon.Alias, CursorIcon.Copy { id = IDC_ARROW }
+        case CursorIcon.ZoomIn, CursorIcon.ZoomOut { id = IDC_ARROW }
+        case CursorIcon.Help { id = IDC_HELP }
+        case CursorIcon.Pointer, CursorIcon.Grab, CursorIcon.Grabbing { id = IDC_HAND }
+        case CursorIcon.Progress { id = IDC_APPSTARTING }
+        case CursorIcon.Wait { id = IDC_WAIT }
+        case CursorIcon.Cell, CursorIcon.Crosshair { id = IDC_CROSS }
+        case CursorIcon.Text, CursorIcon.VerticalText { id = IDC_IBEAM }
+        case CursorIcon.Move, CursorIcon.AllScroll { id = IDC_SIZEALL }
+        case CursorIcon.NoDrop, CursorIcon.NotAllowed { id = IDC_NO }
+        case CursorIcon.EResize, CursorIcon.WResize, CursorIcon.EwResize, CursorIcon.ColResize { id = IDC_SIZEWE }
+        case CursorIcon.NResize, CursorIcon.SResize, CursorIcon.NsResize, CursorIcon.RowResize { id = IDC_SIZENS }
+        case CursorIcon.NeResize, CursorIcon.SwResize, CursorIcon.NeswResize { id = IDC_SIZENESW }
+        case CursorIcon.NwResize, CursorIcon.SeResize, CursorIcon.NwseResize { id = IDC_SIZENWSE }
+    }
+    return LoadCursorW(nil, id as usize)
+}
+
+/// Shows the cursor of the window now: its image cursor or its CursorIcon, or none when hidden.
+export fn setCursorNow(st: *WinState) {
+    if !st.cursorVisible {
+        SetCursor(nil)
+        return
+    }
+    if st.customCursor != nil {
+        SetCursor(st.customCursor)
+        return
+    }
+    SetCursor(cursorHandleOf(st.cursorIcon))
+}
+
+/// Shows the arrow again when the window that goes away had its own cursor or none.
+export fn forgetCursor(st: *WinState) {
+    if st.input.cursorInside { SetCursor(cursorHandleOf(CursorIcon.Default)) }
+}
+
+/// Applies the cursor while it is over the client area.
+export fn applyCursor(st: *WinState) {
+    if st.input.cursorInside { setCursorNow(st) }
+}
+
+/// Clips the cursor to the client area for Confined, and to the pixel it is on for Locked; the motion then comes from
+/// the raw input. It does nothing without a grab, and while another window has the focus: that one may hold a clip of
+/// its own. A focus gain calls this again.
+export fn applyGrab(st: *WinState) {
+    if st.grab == CursorGrabMode.None || GetForegroundWindow() != st.hwnd || IsIconic(st.hwnd) != 0 { return }
+    local c = zeroRect()
+    GetClientRect(st.hwnd, &c)
+    if c.right <= 0 || c.bottom <= 0 { return }
+    local at = WinPoint { x: 0, y: 0 }
+    ClientToScreen(st.hwnd, &at)
+    local r = WinRect { left: at.x, top: at.y, right: at.x + c.right, bottom: at.y + c.bottom }
+    if st.grab == CursorGrabMode.Locked {
+        local now = WinPoint { x: r.left, y: r.top }
+        GetCursorPos(&now)
+        // A cursor outside the client area comes to its nearest pixel.
+        local x = now.x < r.left ? r.left : now.x >= r.right ? r.right - 1 : now.x
+        local y = now.y < r.top ? r.top : now.y >= r.bottom ? r.bottom - 1 : now.y
+        r = WinRect { left: x, top: y, right: x + 1, bottom: y + 1 }
+    }
+    ClipCursor(&r)
+}
+
+/// Lets the cursor go when the window holds it: before the window loses the focus or is destroyed.
+export fn releaseGrab(st: *WinState) {
+    if st.grab != CursorGrabMode.None { ClipCursor(nil) }
+}
+
+/// Sets the cursor shape of the window; it ends an image cursor.
+export fn setIcon(native: *void, icon: CursorIcon) {
+    local st = liveOf(native)
+    if st == nil { return }
+    local old = st.customCursor
+    st.customCursor = nil
+    st.cursorIcon = icon
+    applyCursor(st)
+    if old != nil { DestroyIcon(old) }
+}
+
+/// Uses `image` as the cursor, with its pixel (`hotX`, `hotY`) at the pointer. The image is copied; the old image
+/// cursor is freed once it is replaced.
+export fn setImage(native: *void, image: *Image, hotX: u32, hotY: u32) -> bool {
+    local st = liveOf(native)
+    if st == nil { return false }
+    local c = iconOf(image, true, hotX, hotY)
+    if c == nil { return false }
+    local old = st.customCursor
+    st.customCursor = c
+    applyCursor(st)
+    if old != nil { DestroyIcon(old) }
+    return true
+}
+
+/// Shows (true) or hides the cursor over the client area.
+export fn setVisible(native: *void, visible: bool) {
+    local st = liveOf(native)
+    if st == nil { return }
+    st.cursorVisible = visible
+    applyCursor(st)
+}
+
+/// Moves the cursor to a position in the client area. False when Windows refuses.
+export fn setPosition(native: *void, position: Position) -> bool {
+    local st = liveOf(native)
+    if st == nil { return false }
+    local pp = positionToPhysical(position, scaleOf(st.hwnd))
+    local pt = WinPoint { x: pp.x, y: pp.y }
+    ClientToScreen(st.hwnd, &pt)
+    // A locked cursor is clipped to one pixel, which would hold it there.
+    local locked = st.grab == CursorGrabMode.Locked && GetForegroundWindow() == st.hwnd
+    if locked { ClipCursor(nil) }
+    local moved = SetCursorPos(pt.x, pt.y) != 0
+    if locked { applyGrab(st) }
+    return moved
+}
+
+/// The grab of the cursor. Without the focus it takes effect once the window gets it.
+export fn setGrab(native: *void, mode: CursorGrabMode) -> bool {
+    local st = liveOf(native)
+    if st == nil { return false }
+    if GetForegroundWindow() == st.hwnd { releaseGrab(st) }
+    st.grab = mode
+    applyGrab(st)
+    return true
+}

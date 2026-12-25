@@ -1,0 +1,92 @@
+// macOS event loop: starts the application, takes its events one at a time and hands them on. The loop does
+// not call `[NSApp run]`: `pump` returns after the events that are ready, so the loop of `EventLoop` decides
+// when to stop.
+
+from "std" import Option
+import "../core" as core
+import "../platform/macos/app" as appkit
+import "../menu/macos" as menu
+from "../error" import OsError
+from "../handle" import RawDisplayHandle
+from "../input/macos" import deviceInput
+from "../platform/macos/objc" import cls, sel, send, msgP, msgD, msgNextEvent, msgRetU, nsString,
+    objc_autoreleasePoolPush, objc_autoreleasePoolPop, clock_gettime_nsec_np
+from "../window/macos_record" import freeDead, registry, setCursorHidden
+
+/// `CLOCK_UPTIME_RAW`: monotonic, and it does not count the time the machine sleeps.
+const CLOCK_UPTIME_RAW = 8
+
+/// `NSEventMaskAny`.
+const EVENT_MASK_ANY: u64 = 0xFFFFFFFFFFFFFFFF
+
+/// The autorelease pool of the loop: the objects of the events of one pump live until the next one.
+global gPool: *void = nil
+
+/// Makes the application and launches it: the menu bar is installed before `finishLaunching`, as AppKit expects.
+export fn init() -> Option<OsError> {
+    local failure = appkit.initApp()
+    if failure.isSome() { return failure }
+    menu.installDefaultMenu()
+    send(appkit.app(), "finishLaunching")
+    gPool = objc_autoreleasePoolPush()
+    registry().running = true
+    return Option.None
+}
+
+/// A monotonic clock in nanoseconds, the unit of `ControlFlow.WaitUntil`.
+export fn nowNanos() -> i64 { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW) as i64 }
+
+export fn rawDisplayHandle() -> RawDisplayHandle { return RawDisplayHandle.AppKit }
+
+/// Makes a waiting `pump` return. Safe from any thread.
+export fn wakeUp() { appkit.wakeUp() }
+
+/// Waits for the first event at most `timeoutNanos` (-1: no limit, 0: do not wait), then handles every event
+/// that is ready.
+export fn pump(timeoutNanos: i64) {
+    local r = registry()
+    if !r.running { return }
+    objc_autoreleasePoolPop(gPool)
+    local pool = objc_autoreleasePoolPush()
+    // Closed windows are freed here, after the events of the last pump were released with their pool.
+    freeDead()
+    local until: *void = nil
+    if timeoutNanos < 0 {
+        until = send(cls("NSDate"), "distantFuture")
+    } else if timeoutNanos == 0 {
+        until = send(cls("NSDate"), "distantPast")
+    } else {
+        until = msgD(cls("NSDate"), sel("dateWithTimeIntervalSinceNow:"), (timeoutNanos as f64) / 1.0e9)
+    }
+    local a = appkit.app()
+    local mode = nsString("kCFRunLoopDefaultMode")
+    local nextSel = sel("nextEventMatchingMask:untilDate:inMode:dequeue:")
+    local past = send(cls("NSDate"), "distantPast")
+    local event = msgNextEvent(a, nextSel, EVENT_MASK_ANY, until, mode, true)
+    while event != nil {
+        local inner = objc_autoreleasePoolPush()
+        // The wake-up event only ends the wait; it is not an input event.
+        if msgRetU(event, sel("type")) != appkit.EVENT_APP_DEFINED {
+            deviceInput(event)
+            msgP(a, sel("sendEvent:"), event)
+        }
+        objc_autoreleasePoolPop(inner)
+        if core.exitRequested() { break }
+        event = msgNextEvent(a, nextSel, EVENT_MASK_ANY, past, mode, true)
+    }
+    send(a, "updateWindows")
+    objc_autoreleasePoolPop(pool)
+    gPool = objc_autoreleasePoolPush()
+}
+
+/// Frees the closed windows and undoes what the backend holds: the hidden cursor and the autorelease pool.
+/// Every function stays callable afterwards and does nothing.
+export fn shutdown() {
+    local r = registry()
+    if !r.running { return }
+    r.running = false
+    setCursorHidden(false)
+    objc_autoreleasePoolPop(gPool)
+    gPool = nil
+    freeDead()
+}

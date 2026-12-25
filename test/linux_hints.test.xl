@@ -1,0 +1,49 @@
+// Unit tests of the X11 window property values. No OS call: they run on any host.
+
+from "std" import assert, Result
+from "../src/image" import Color, imageFromRgba
+from "../src/window/linux_hints" import motifFunctions, windowSide, premultipliedPixel, backgroundPixel, iconWords,
+    opacityValue
+
+@test fn functionsOfTheFrame() {
+    // Close 32, minimize 8, maximize 16, resize 2, move 4.
+    assert!(motifFunctions(7, true, true) == 62)
+    assert!(motifFunctions(0, false, false) == 0)
+    assert!(motifFunctions(1, true, false) == 34)
+    // A window that cannot be resized has no maximize button either.
+    assert!(motifFunctions(7, false, true) == 44)
+}
+
+@test fn sidesTheServerAccepts() {
+    assert!(windowSide(0) == 1)
+    assert!(windowSide(640) == 640)
+    assert!(windowSide(32767) == 32767 && windowSide(32768) == 32767)
+}
+
+@test fn pixels() {
+    assert!(premultipliedPixel(255, 128, 0, 255) == 0xFFFF8000)
+    assert!(premultipliedPixel(255, 255, 255, 0) == 0)
+    assert!(premultipliedPixel(255, 0, 100, 128) == 0x80800032)
+    local color = Color { r: 255, g: 0, b: 100, a: 128 }
+    assert!(backgroundPixel(color, true) == 0x80800032)
+    // Without an alpha channel the color is the pixel.
+    assert!(backgroundPixel(color, false) == 0x00FF0064)
+}
+
+@test fn iconHasTheSizeAndStraightAlpha() {
+    switch imageFromRgba(2, 1, "\x01\x02\x03\x04\xFF\xFE\xFD\xFC") {
+        case Result.Ok(image) {
+            local words = iconWords(&image)
+            assert!(words.length() == 4)
+            assert!(*words.get(0) == 2 && *words.get(1) == 1)
+            assert!(*words.get(2) == 0x04010203 && *words.get(3) == 0xFCFFFEFD)
+        }
+        case Result.Err(_) { assert!(false) }
+    }
+}
+
+@test fn opacities() {
+    assert!(opacityValue(0.0) == 0)
+    assert!(opacityValue(1.0) == 0xFFFFFFFF)
+    assert!(opacityValue(0.5) == 0x80000000)
+}

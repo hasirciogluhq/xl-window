@@ -1,0 +1,150 @@
+// X11 window geometry: sizes, limits, positions, the monitor under the window and the drag with the mouse. The server
+// and the window manager apply a change later; the ConfigureNotify that follows brings the new size and position.
+
+from "std" import Option
+from "../dpi" import PhysicalSize, PhysicalPosition, Size, Position, sizeToPhysical, positionToPhysical
+from "../monitor" import MonitorInfo
+from "../monitor/linux" import monitorAt
+from "../platform/linux/state" import XWin, Atom, xs, atomOf
+from "../platform/linux/wm" import sendRootMessage, wmPresent
+from "../platform/linux/xlib" import XResizeWindow, XMoveWindow, XUngrabPointer, XFlush, X_CURRENT_TIME
+from "linux_events" import clientPosition, framePosition
+from "linux_hints" import windowSide
+from "linux_lifecycle" import applyNormalHints, applyFrame, storeMin, storeMax
+
+/// The flags of `_NET_MOVERESIZE_WINDOW` (EWMH): StaticGravity (the position is that of the client area), the x and y
+/// fields count, and the request comes from an application.
+const MOVE_STATIC_XY = 10 | (1 << 8) | (1 << 9) | (1 << 12)
+
+/// `_NET_WM_MOVERESIZE_MOVE`: the direction that is a move.
+const DRAG_MOVE = 8
+
+/// The client area in physical pixels, as the server last reported it.
+export fn innerSize(native: *void) -> PhysicalSize {
+    local x = native as *XWin
+    return PhysicalSize { width: x.width, height: x.height }
+}
+
+export fn outerSize(native: *void) -> PhysicalSize {
+    local x = native as *XWin
+    return PhysicalSize {
+        width: x.width + (x.frameL + x.frameR) as u32,
+        height: x.height + (x.frameT + x.frameB) as u32
+    }
+}
+
+/// Always false: the size changes when the server answers.
+export fn requestInnerSize(native: *void, size: Size) -> bool {
+    local x = native as *XWin
+    local s = xs()
+    local p = sizeToPhysical(size, s.scale)
+    local w = windowSide(p.width)
+    local h = windowSide(p.height)
+    // The hints of a window with a fixed size name that size, so they have to allow the new one first.
+    if !x.resizable { applyNormalHints(x, w, h) }
+    XResizeWindow(s.display, x.win, w, h)
+    XFlush(s.display)
+    return false
+}
+
+export fn setMinInnerSize(native: *void, size: Option<Size>) {
+    local x = native as *XWin
+    storeMin(x, size, xs().scale)
+    applyNormalHints(x, x.width, x.height)
+}
+
+export fn setMaxInnerSize(native: *void, size: Option<Size>) {
+    local x = native as *XWin
+    storeMax(x, size, xs().scale)
+    applyNormalHints(x, x.width, x.height)
+}
+
+export fn setResizeIncrements(native: *void, step: Option<Size>) -> bool {
+    local x = native as *XWin
+    x.hasInc = step.isSome()
+    switch step {
+        case Option.Some(size) {
+            local p = sizeToPhysical(size, xs().scale)
+            x.incW = windowSide(p.width)
+            x.incH = windowSide(p.height)
+        }
+        case Option.None { }
+    }
+    applyNormalHints(x, x.width, x.height)
+    return true
+}
+
+export fn setAspectRatio(native: *void, ratio: Option<Size>) -> bool {
+    local x = native as *XWin
+    x.hasAspect = ratio.isSome()
+    switch ratio {
+        case Option.Some(size) {
+            local p = sizeToPhysical(size, xs().scale)
+            x.aspectW = windowSide(p.width)
+            x.aspectH = windowSide(p.height)
+        }
+        case Option.None { }
+    }
+    applyNormalHints(x, x.width, x.height)
+    return true
+}
+
+export fn innerPosition(native: *void) -> PhysicalPosition { return clientPosition(native as *XWin) }
+
+export fn outerPosition(native: *void) -> PhysicalPosition { return framePosition(native as *XWin) }
+
+/// Moves the frame to `position`. The window manager moves a window it shows; the position of a hidden one is a hint
+/// that counts when the window is shown.
+export fn setOuterPosition(native: *void, position: Position) {
+    local x = native as *XWin
+    local s = xs()
+    local p = positionToPhysical(position, s.scale)
+    x.hasPos = true
+    x.askedX = p.x
+    x.askedY = p.y
+    applyNormalHints(x, x.width, x.height)
+    if x.wantVisible && wmPresent() {
+        sendRootMessage(x.win, atomOf(Atom.NetMoveResizeWindow),
+            [MOVE_STATIC_XY, (p.x + x.frameL) as i64, (p.y + x.frameT) as i64, 0, 0])
+        return
+    }
+    XMoveWindow(s.display, x.win, p.x, p.y)
+    XFlush(s.display)
+}
+
+/// The monitor under the centre of the client area, the primary one when the centre is off the desktop.
+export fn currentMonitor(native: *void) -> Option<MonitorInfo> {
+    local x = native as *XWin
+    local at = clientPosition(x)
+    return monitorAt(at.x + (x.width / 2) as i32, at.y + (x.height / 2) as i32)
+}
+
+export fn setResizable(native: *void, resizable: bool) {
+    local x = native as *XWin
+    x.resizable = resizable
+    applyNormalHints(x, x.width, x.height)
+    applyFrame(x)
+}
+
+export fn isResizable(native: *void) -> bool { return (native as *XWin).resizable }
+
+/// Tells the window manager not to offer the move. Some still let the user move the window with a modifier key.
+export fn setMovable(native: *void, movable: bool) -> bool {
+    local x = native as *XWin
+    x.movable = movable
+    applyFrame(x)
+    return true
+}
+
+/// Hands the pressed left button to the window manager, which moves the window with it until the release; that release
+/// does not reach the application. False when the button is not down or no window manager runs.
+export fn dragWindow(native: *void) -> bool {
+    local x = native as *XWin
+    if !x.leftDown || !wmPresent() { return false }
+    x.leftDown = false
+    // The press grabbed the pointer for this window; the window manager needs it.
+    XUngrabPointer(xs().display, X_CURRENT_TIME)
+    // The root position of the press, the direction, the button and the source (an application).
+    sendRootMessage(x.win, atomOf(Atom.NetWmMoveResize), [x.pressRootX as i64, x.pressRootY as i64, DRAG_MOVE, 1, 1])
+    return true
+}

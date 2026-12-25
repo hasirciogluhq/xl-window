@@ -1,0 +1,91 @@
+// Icons and cursors made from an `Image`: the HICON that the window class, `WM_SETICON` and `SetCursor` take.
+//
+// The colour bitmap is 32-bit BGRA with the alpha of the image, which gives the shape. Windows takes an alpha channel
+// that is zero everywhere for a missing one and uses the AND mask then, so the mask names the transparent pixels too.
+
+from "std" import Vec
+from "../../image" import Image
+import * from "win32"
+
+/// An HICON, or an HCURSOR with its hotspot at (`hotX`, `hotY`) when `cursor` is true. The caller owns it and calls
+/// `DestroyIcon`. Nil when Windows refuses or the image is empty. `image.pixels` must hold `width * height * 4` bytes,
+/// which `imageFromRgba` ensures.
+export fn iconOf(image: *Image, cursor: bool, hotX: u32, hotY: u32) -> *void {
+    if image.width == 0 || image.height == 0 { return nil }
+    local header = BitmapInfoHeader {
+        biSize: 40,
+        biWidth: image.width as i32,
+        // A negative height stores the rows from the top, as `Image` does.
+        biHeight: -(image.height as i32),
+        biPlanes: 1,
+        biBitCount: 32,
+        biCompression: BI_RGB,
+        biSizeImage: 0,
+        biXPelsPerMeter: 0,
+        biYPelsPerMeter: 0,
+        biClrUsed: 0,
+        biClrImportant: 0
+    }
+    local bits: *void = nil
+    local color = CreateDIBSection(nil, &header, DIB_RGB_COLORS, &bits, nil, 0)
+    if color == nil || bits == nil {
+        if color != nil { DeleteObject(color) }
+        return nil
+    }
+    copyBgra(image, bits as *u8)
+
+    local shape = transparentMask(image)
+    local mask = CreateBitmap(image.width as i32, image.height as i32, 1, 1, shape.get(0) as *void)
+    if mask == nil {
+        DeleteObject(color)
+        return nil
+    }
+
+    local info = IconInfoW {
+        fIcon: cursor ? 0 : 1,
+        xHotspot: hotX,
+        yHotspot: hotY,
+        hbmMask: mask,
+        hbmColor: color
+    }
+    // CreateIconIndirect copies both bitmaps, so they go now.
+    local icon = CreateIconIndirect(&info)
+    DeleteObject(mask)
+    DeleteObject(color)
+    return icon
+}
+
+/// The AND mask: one bit per pixel from the left, set where the image is transparent, each row padded to 16 bits.
+export fn transparentMask(image: *Image) -> Vec<u8> {
+    local src = image.pixels.asSlice()
+    local width = image.width as usize
+    local height = image.height as usize
+    local mask = Vec<u8>()
+    mask.reserve(((width + 15) / 16) * 2 * height)
+    for y in 0..height {
+        for column in 0..((width + 15) / 16) * 2 {
+            local byte: u8 = 0
+            for bit in 0..8 as usize {
+                local x = column * 8 + bit
+                if x < width && src[(y * width + x) * 4 + 3] == 0 { byte = byte | (0x80 as u8 >> bit) }
+            }
+            mask.push(byte)
+        }
+    }
+    return mask
+}
+
+/// Writes the pixels of `image` to `dst` as BGRA, rows from the top, alpha unchanged. A transparent pixel becomes
+/// black: any other colour under the AND mask would invert the screen.
+fn copyBgra(image: *Image, dst: *u8) {
+    local src = image.pixels.asSlice()
+    local n = (image.width as usize) * (image.height as usize)
+    for i in 0..n {
+        local p = i * 4
+        local seen = src[p + 3] != 0
+        dst[p] = seen ? src[p + 2] : 0
+        dst[p + 1] = seen ? src[p + 1] : 0
+        dst[p + 2] = seen ? src[p] : 0
+        dst[p + 3] = src[p + 3]
+    }
+}

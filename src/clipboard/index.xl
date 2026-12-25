@@ -1,0 +1,27 @@
+// The system clipboard. Call these on the thread of the event loop, after `EventLoop()`.
+
+from "std" import Vec, String, Option
+from "../image" import Image
+#if os == "macos"
+import "macos" as backend
+#elif os == "windows"
+import "windows" as backend
+#elif os == "linux"
+import "linux" as backend
+#endif
+
+/// The text, `None` when the clipboard holds none.
+export fn readClipboardText() -> Option<String> { return backend.readText() }
+
+/// Replaces the content of the clipboard. False when another program holds it.
+export fn writeClipboardText(text: str) -> bool { return backend.writeText(text) }
+
+/// The image, `None` when the clipboard holds none or the platform cannot read it.
+export fn readClipboardImage() -> Option<Image> { return backend.readImage() }
+
+export fn writeClipboardImage(image: *Image) -> bool { return backend.writeImage(image) }
+
+/// The paths of copied files; empty when there are none.
+export fn readClipboardFiles() -> Vec<String> { return backend.readFiles() }
+
+export fn clearClipboard() -> bool { return backend.clear() }

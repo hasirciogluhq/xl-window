@@ -1,0 +1,171 @@
+// The native record of each macOS window and the registry of the records, shared by the window, cursor,
+// input and loop modules. A closed window stays in `dead` until the next pump or the shutdown frees it: a
+// callback of that window may still be running when it closes, so its record must outlive the callback.
+
+from "std" import Vec, String
+from "../cursor" import CursorIcon
+from "../event" import Theme
+from "../input" import InputState
+from "index" import TitlebarStyle, BackgroundMaterial, Fullscreen
+from "../platform/macos/objc" import NSRect, send, cls
+
+/// One window of this backend. `ns`, `view` and `delegate` are nil once the window is closed.
+export class MacWindow {
+    id: u64
+    /// The NSWindow.
+    ns: *void
+    /// The XLView, the drawing view that `rawWindowHandle` returns.
+    view: *void
+    delegate: *void
+    /// The NSVisualEffectView the view sits in while a background material is set; nil otherwise.
+    effect: *void
+    /// Keyboard, mouse and focus state; closed with the window.
+    input: *InputState
+    closed: bool
+    title: String
+    /// The scale factor the sizes below were measured at.
+    scale: f64
+    lastWidth: u32
+    lastHeight: u32
+    lastX: i32
+    lastY: i32
+    resizable: bool
+    decorated: bool
+    buttons: u32
+    titlebar: TitlebarStyle
+    material: BackgroundMaterial
+    transparent: bool
+    /// The NSColor set by `setBackgroundColor`, nil for the system color.
+    background: *void
+    fullscreen: Fullscreen
+    /// The frame and window level saved while the window covers the screen without a frame (`Simple`).
+    savedFrame: NSRect
+    savedLevel: i64
+    /// Where the close button was placed by `setButtonsPosition`, in logical units of the client area.
+    buttonsSet: bool
+    buttonsX: f64
+    buttonsY: f64
+    occluded: bool
+    theme: Theme
+    cursorIcon: CursorIcon
+    /// The NSCursor of `setCursorImage`, nil while an icon is used.
+    cursorImage: *void
+    cursorVisible: bool
+    cursorInside: bool
+    imeAllowed: bool
+    /// The text being composed by the input method ("" when none) and its UTF-16 length.
+    marked: String
+    markedUtf16: u64
+    /// Set while keyDown runs interpretKeyEvents: text the input method passes back belongs to the key event, not to a
+    /// composition.
+    inKeyDown: bool
+    keyText: String
+    hasKeyText: bool
+    /// The IME candidate area, in logical units from the top-left of the client area.
+    imeX: f64
+    imeY: f64
+    imeW: f64
+    imeH: f64
+    /// The `NSRequestUserAttentionType` request still running, 0 for none.
+    attention: i64
+    /// False when the window was created without `active`: showing it must not take the focus.
+    activates: bool
+    /// The cursor is locked to this window (CGAssociate off) until focus is lost or the window closes.
+    locked: bool
+
+    fn drop(self) {
+        if self.input != nil { delete self.input }
+    }
+}
+
+/// The state of the whole backend: the classes, the windows and the cursor and presentation state shared by them.
+export class Registry {
+    /// The live windows, in creation order.
+    windows: Vec<*MacWindow>
+    /// Closed windows, freed by the next `freeDead`.
+    dead: Vec<*MacWindow>
+    /// True from `init` until `shutdown`.
+    running: bool
+    windowClass: *void
+    viewClass: *void
+    delegateClass: *void
+    /// The byte offsets of the instance variables that hold the `MacWindow` in XLView and XLWindowDelegate objects.
+    viewIvar: usize
+    delegateIvar: usize
+    /// The window whose cursor is locked, nil for none.
+    locked: *MacWindow
+    /// True while the backend has hidden the cursor (`NSCursor hide`), so the counted calls stay balanced.
+    cursorHidden: bool
+    /// The window in simple fullscreen and the application's presentation options before it; nil for none.
+    simple: *MacWindow
+    presentation: u64
+}
+
+global gRegistry: *Registry = nil
+
+/// The registry, made on first use.
+export fn registry() -> *Registry {
+    if gRegistry == nil { gRegistry = new Registry() }
+    return gRegistry
+}
+
+/// Hides or shows the cursor once for the backend: a hide that is already in effect is not counted again.
+export fn setCursorHidden(hide: bool) {
+    local r = registry()
+    if hide && !r.cursorHidden {
+        send(cls("NSCursor"), "hide")
+        r.cursorHidden = true
+    } else if !hide && r.cursorHidden {
+        send(cls("NSCursor"), "unhide")
+        r.cursorHidden = false
+    }
+}
+
+/// Adds a window to the live list.
+export fn addWindow(w: *MacWindow) { registry().windows.push(w) }
+
+/// Moves a closed window from the live list to the dead list. Nothing else refers to it afterwards.
+export fn retireWindow(w: *MacWindow) {
+    local r = registry()
+    for i in 0..r.windows.length() {
+        if *r.windows.get(i) == w {
+            r.windows.remove(i)
+            break
+        }
+    }
+    r.dead.push(w)
+}
+
+/// Frees the closed windows. Called by the pump at its start and by the shutdown.
+export fn freeDead() {
+    local r = registry()
+    while r.dead.length() > 0 {
+        local w = r.dead.pop()
+        delete w
+    }
+}
+
+// ---- the record behind an Objective-C object ----------------------------------------------------
+
+/// The record an object of the class at `offset` (an instance variable) holds, nil when none or when the
+/// window is closed.
+fn recordAt(obj: *void, offset: usize) -> *MacWindow {
+    if obj == nil { return nil }
+    local slot = ((obj as usize) + offset) as **void
+    local w = *slot as *MacWindow
+    if w == nil || w.closed { return nil }
+    return w
+}
+
+/// The window of an XLView object, nil once it is closed.
+export fn viewState(view: *void) -> *MacWindow { return recordAt(view, registry().viewIvar) }
+
+/// The window of an XLWindowDelegate object, nil once it is closed.
+export fn delegateState(d: *void) -> *MacWindow { return recordAt(d, registry().delegateIvar) }
+
+/// Stores `w` in the instance variable at `offset` of `obj`; nil clears it, which ends the callbacks of a
+/// closed window.
+export fn setRecordAt(obj: *void, offset: usize, w: *MacWindow) {
+    local slot = ((obj as usize) + offset) as **void
+    *slot = w as *void
+}

@@ -9,10 +9,9 @@ from "std" import println, print, Option, Result, String
 from "std/str" import eq, fromC
 from "std/str/num" import toI64
 from "../src" import EventLoop, ActiveEventLoop, ApplicationHandler, Window, WindowId, WindowEvent,
-    DeviceEvent, DeviceId, StartCause, windowAttributes, logical, Key, NamedKey, PhysicalKey, KeyCode,
-    ElementState, MouseButton, MouseScrollDelta, TouchPhase, Ime, ControlFlow, Fullscreen, CursorIcon,
-    CursorGrabMode, Theme, Modifiers, RawWindowHandle, MonitorInfo, keyCodeName, namedKeyName,
-    mouseButtonName, windowEventName
+    DeviceEvent, DeviceId, AppEvent, StartCause, windowAttributes, logical, Key, PhysicalKey, KeyCode, ElementState,
+    MouseScrollDelta, Ime, ControlFlow, Fullscreen, CursorIcon, CURSOR_ICON_COUNT, CursorGrabMode, Theme, RawWindowHandle,
+    appEventName, keyCodeName, namedKeyName, mouseButtonName
 
 class Logger : ApplicationHandler {
     window: *Window
@@ -28,8 +27,7 @@ class Logger : ApplicationHandler {
     override fn newEvents(self, el: *ActiveEventLoop, cause: StartCause) {
         switch cause {
             case StartCause.Init { println("[loop] newEvents Init") }
-            case StartCause.ResumeTimeReached(_) { }
-            default { }
+            case StartCause.ResumeTimeReached, StartCause.WaitCancelled, StartCause.Poll { }
         }
     }
 
@@ -144,7 +142,7 @@ class Logger : ApplicationHandler {
                 } else if c == KeyCode.KeyF {
                     w.setFullscreen(w.fullscreen() == Fullscreen.Windowed ? Fullscreen.Borderless : Fullscreen.Windowed)
                 } else if c == KeyCode.KeyC {
-                    self.cursorIcon = (self.cursorIcon + 1) % 34
+                    self.cursorIcon = (self.cursorIcon + 1) % CURSOR_ICON_COUNT
                     w.setCursorIcon(self.cursorIcon as CursorIcon)
                     println("cursor icon {}", self.cursorIcon as i64)
                 } else if c == KeyCode.KeyH {
@@ -177,6 +175,8 @@ class Logger : ApplicationHandler {
             default { }
         }
     }
+
+    override fn appEvent(self, el: *ActiveEventLoop, ev: *AppEvent) { println("[app] {}", appEventName(ev)) }
 
     override fn aboutToWait(self, el: *ActiveEventLoop) {
         if self.deadline > 0 {

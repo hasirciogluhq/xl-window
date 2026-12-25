@@ -1,0 +1,220 @@
+// X11 monitors through XRandR 1.5 (libXrandr, loaded with dlopen): the rectangles from XRRGetMonitors, the refresh rate
+// from the mode of the first output, the work area from the window manager and the scale from Xft.dpi. Without XRandR
+// 1.5 the whole screen is the one monitor.
+
+from "std" import Vec, Option
+from "../core" import appEvent
+from "../dpi" import PhysicalPosition, PhysicalSize
+from "../event" import AppEvent
+from "../platform/linux/dl" import openLibrary, symbolOf
+from "../platform/linux/state" import Atom, xs, atomOf
+from "../platform/linux/wm" import propLongs, currentDesktop
+from "../platform/linux/xlib" import XDisplayWidth, XDisplayHeight, XFlush, evU64, evI32, evU32, XA_CARDINAL
+from "index" import MonitorInfo
+
+/// XRRMonitorInfo (LP64, 56 bytes).
+const RRM_PRIMARY = 8
+const RRM_NOUTPUT = 16
+const RRM_X = 20
+const RRM_Y = 24
+const RRM_WIDTH = 28
+const RRM_HEIGHT = 32
+const RRM_OUTPUTS = 48
+const RRM_SIZE = 56
+
+/// XRRScreenResources: the modes; XRROutputInfo: the CRTC; XRRCrtcInfo: the mode (LP64 offsets).
+const RRS_NMODE = 48
+const RRS_MODES = 56
+const RRO_CRTC = 8
+const RRC_MODE = 24
+
+/// XRRModeInfo (LP64, 80 bytes), and the flags that change the number of lines of a frame.
+const MODE_ID = 0
+const MODE_DOT_CLOCK = 16
+const MODE_H_TOTAL = 32
+const MODE_V_TOTAL = 48
+const MODE_FLAGS = 72
+const MODE_SIZE = 80
+const FLAG_INTERLACE = 0x10
+const FLAG_DOUBLE_SCAN = 0x20
+
+/// RRScreenChangeNotifyMask.
+const SCREEN_CHANGE_MASK = 1
+
+/// The most desktops whose work area is read.
+const MAX_DESKTOPS = 32
+
+/// The XRandR functions the monitors need. The `XRRFree...` functions of the infos take any one of them.
+struct Randr {
+    getMonitors: *void
+    freeMonitors: *void
+    getResources: *void
+    freeResources: *void
+    getOutput: *void
+    freeOutput: *void
+    getCrtc: *void
+    freeCrtc: *void
+}
+
+/// Asks for `MonitorsChanged` events. Without XRandR 1.5 there are none.
+export fn watchMonitors() {
+    local s = xs()
+    local lib = openLibrary("libXrandr.so.2")
+    local query = symbolOf(lib, "XRRQueryExtension")
+    local version = symbolOf(lib, "XRRQueryVersion")
+    local select = symbolOf(lib, "XRRSelectInput")
+    if query == nil || version == nil || select == nil { return }
+    local event: i32 = 0
+    local err: i32 = 0
+    if (query as fn(c)(*void, *i32, *i32) -> i32)(s.display, &event, &err) == 0 { return }
+    local major: i32 = 0
+    local minor: i32 = 0
+    if (version as fn(c)(*void, *i32, *i32) -> i32)(s.display, &major, &minor) == 0 { return }
+    if major < 1 || (major == 1 && minor < 5) { return }
+    (select as fn(c)(*void, u64, i32))(s.display, s.root, SCREEN_CHANGE_MASK)
+    // RRScreenChangeNotify is the first event of the extension.
+    s.randrEvent = event
+    XFlush(s.display)
+}
+
+/// RRScreenChangeNotify: Xlib updates its screen size from the event, then the application hears of it.
+export fn onMonitorEvent(ev: *u8) {
+    local update = symbolOf(openLibrary("libXrandr.so.2"), "XRRUpdateConfiguration")
+    if update != nil { (update as fn(c)(*u8) -> i32)(ev) }
+    appEvent(AppEvent.MonitorsChanged)
+}
+
+/// Finds the functions; `None` when `watchMonitors` found no XRandR 1.5 or the library lacks one.
+fn randr() -> Option<Randr> {
+    if xs().randrEvent < 0 { return Option.None }
+    local lib = openLibrary("libXrandr.so.2")
+    local r = Randr {
+        getMonitors: symbolOf(lib, "XRRGetMonitors"), freeMonitors: symbolOf(lib, "XRRFreeMonitors"),
+        getResources: symbolOf(lib, "XRRGetScreenResourcesCurrent"),
+        freeResources: symbolOf(lib, "XRRFreeScreenResources"),
+        getOutput: symbolOf(lib, "XRRGetOutputInfo"), freeOutput: symbolOf(lib, "XRRFreeOutputInfo"),
+        getCrtc: symbolOf(lib, "XRRGetCrtcInfo"), freeCrtc: symbolOf(lib, "XRRFreeCrtcInfo")
+    }
+    if r.getMonitors == nil || r.freeMonitors == nil { return Option.None }
+    if r.getResources == nil || r.freeResources == nil { return Option.None }
+    if r.getOutput == nil || r.freeOutput == nil || r.getCrtc == nil || r.freeCrtc == nil { return Option.None }
+    return Option.Some(r)
+}
+
+/// The refresh rate of a mode in millihertz, 0 when its timings are not set. `clock` is in Hz.
+export fn refreshMillihertz(clock: u64, hTotal: u32, vTotal: u32, flags: u32) -> u32 {
+    // Lines are drawn twice with double scan; an interlaced frame is two fields of half the lines.
+    local lines = vTotal as u64
+    if (flags & FLAG_DOUBLE_SCAN) != 0 { lines *= 2 }
+    if (flags & FLAG_INTERLACE) != 0 { lines /= 2 }
+    local dots = hTotal as u64 * lines
+    return dots == 0 ? 0 : ((clock * 1000 + dots / 2) / dots) as u32
+}
+
+/// The number at `offset` of the info of an output or a CRTC, 0 when the server does not give the info.
+fn fieldOf(get: *void, free: *void, res: *void, id: u64, offset: usize) -> u64 {
+    local info = (get as fn(c)(*void, *void, u64) -> *u8)(xs().display, res, id)
+    if info == nil { return 0 }
+    local value = evU64(info, offset)
+    (free as fn(c)(*u8))(info)
+    return value
+}
+
+/// The refresh rate of the mode `output` shows, 0 when unknown.
+fn refreshOf(r: *Randr, res: *void, output: u64) -> u32 {
+    if res == nil || output == 0 { return 0 }
+    local crtc = fieldOf(r.getOutput, r.freeOutput, res, output, RRO_CRTC)
+    if crtc == 0 { return 0 }
+    local mode = fieldOf(r.getCrtc, r.freeCrtc, res, crtc, RRC_MODE)
+    local modes = evU64(res as *u8, RRS_MODES) as usize
+    for i in 0..evI32(res as *u8, RRS_NMODE) as usize {
+        local m = (modes + i * MODE_SIZE) as *u8
+        if evU64(m, MODE_ID) == mode {
+            return refreshMillihertz(evU64(m, MODE_DOT_CLOCK), evU32(m, MODE_H_TOTAL), evU32(m, MODE_V_TOTAL),
+                evU32(m, MODE_FLAGS))
+        }
+    }
+    return 0
+}
+
+/// The common part of the ranges [a0, a1) and [b0, b1), the first range when they have none.
+export fn overlap(a0: i32, a1: i32, b0: i64, b1: i64) -> (i32, i32) {
+    local low = b0 > a0 as i64 ? b0 : a0 as i64
+    local high = b1 < a1 as i64 ? b1 : a1 as i64
+    return low < high ? (low as i32, high as i32) : (a0, a1)
+}
+
+/// The record of a monitor. `_NET_WORKAREA` has one rectangle for each desktop (x, y, width, height), not for each
+/// monitor, so the work area is the part of it on this monitor.
+fn monitorOf(x: i32, y: i32, width: i32, height: i32) -> MonitorInfo {
+    local areas: [i64; MAX_DESKTOPS * 4] = [0; MAX_DESKTOPS * 4]
+    local n = propLongs(xs().root, atomOf(Atom.NetWorkArea), XA_CARDINAL, &areas[0], MAX_DESKTOPS * 4)
+    local at = currentDesktop() as usize * 4
+    // An empty rectangle, for a window manager that gives none, covers nothing and leaves the whole monitor.
+    if at + 4 > n { at = 0 }
+    local (left, right) = overlap(x, x + width, areas[at], areas[at] + areas[at + 2])
+    local (top, bottom) = overlap(y, y + height, areas[at + 1], areas[at + 1] + areas[at + 3])
+    return MonitorInfo {
+        position: PhysicalPosition { x: x, y: y },
+        size: PhysicalSize { width: width as u32, height: height as u32 },
+        workPosition: PhysicalPosition { x: left, y: top },
+        workSize: PhysicalSize { width: (right - left) as u32, height: (bottom - top) as u32 },
+        scaleFactor: xs().scale,
+        refreshRateMillihertz: 0,
+        primary: false,
+        native: 0
+    }
+}
+
+/// The monitors XRandR reports, the primary one first.
+fn fromRandr(r: *Randr) -> Vec<MonitorInfo> {
+    local s = xs()
+    local out = Vec<MonitorInfo>()
+    local count: i32 = 0
+    local list = (r.getMonitors as fn(c)(*void, u64, i32, *i32) -> *u8)(s.display, s.root, 1, &count)
+    if list == nil { return out }
+    local res = (r.getResources as fn(c)(*void, u64) -> *void)(s.display, s.root)
+    for i in 0..count as usize {
+        local p = (list as usize + i * RRM_SIZE) as *u8
+        local m = monitorOf(evI32(p, RRM_X), evI32(p, RRM_Y), evI32(p, RRM_WIDTH), evI32(p, RRM_HEIGHT))
+        m.primary = evI32(p, RRM_PRIMARY) != 0
+        if evI32(p, RRM_NOUTPUT) > 0 { m.native = evU64(evU64(p, RRM_OUTPUTS) as *u8, 0) }
+        m.refreshRateMillihertz = refreshOf(r, res, m.native)
+        if m.primary { out.insert(0, m) } else { out.push(m) }
+    }
+    if res != nil { (r.freeResources as fn(c)(*void))(res) }
+    (r.freeMonitors as fn(c)(*u8))(list)
+    return out
+}
+
+export fn all() -> Vec<MonitorInfo> {
+    local out = Vec<MonitorInfo>()
+    local s = xs()
+    if s == nil { return out }
+    switch randr() {
+        case Option.Some(r) { out = fromRandr(&r) }
+        case Option.None { }
+    }
+    if out.isEmpty() {
+        out.push(monitorOf(0, 0, XDisplayWidth(s.display, s.screen), XDisplayHeight(s.display, s.screen)))
+        out.get(0).primary = true
+    }
+    return out
+}
+
+/// The primary monitor, or the first one when the user chose none.
+export fn primary() -> Option<MonitorInfo> {
+    local list = all()
+    return list.isEmpty() ? Option.None : Option.Some(*list.get(0))
+}
+
+/// The monitor with the point (`px`, `py`) of the desktop, else the primary one.
+export fn monitorAt(px: i32, py: i32) -> Option<MonitorInfo> {
+    local list = all()
+    for m in list {
+        local dx = px as i64 - m.position.x as i64
+        local dy = py as i64 - m.position.y as i64
+        if dx >= 0 && dy >= 0 && dx < m.size.width as i64 && dy < m.size.height as i64 { return Option.Some(*m) }
+    }
+    return list.isEmpty() ? Option.None : Option.Some(*list.get(0))
+}

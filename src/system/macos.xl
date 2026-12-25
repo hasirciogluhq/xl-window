@@ -1,0 +1,129 @@
+// macOS desktop services: NSWorkspace for URLs, paths and the Finder, NSBeep, the accent color, the language, the idle time,
+// keeping the display awake (IOPMAssertion) and the application's front and hide.
+//
+// The index has checked the URL scheme of `openUrl`; `open` gets only URLs that the index let through.
+
+from "std" import Option, String
+from "../image" import Color
+from "../platform/macos/objc" import cls, sel, send, send1, msgP, msgPRetB, msgRetD, msgRetU, msgU, strOf, nsString,
+    objc_autoreleasePoolPush, objc_autoreleasePoolPop
+from "../platform/macos/app" import app, activateApp
+
+/// `kCGEventSourceStateHIDSystemState`: the hardware input, not what the programs posted.
+const EVENT_SOURCE_HID_SYSTEM_STATE: i32 = 1
+/// `kCGAnyInputEventType`: any kind of input.
+const EVENT_TYPE_ANY_INPUT: u32 = 0xFFFFFFFF
+/// `kIOPMAssertionLevelOn`.
+const ASSERTION_LEVEL_ON: u32 = 255
+/// `kIOPMAssertPreventUserIdleDisplaySleep`.
+const ASSERTION_TYPE_DISPLAY = "PreventUserIdleDisplaySleep"
+
+@library("AppKit") declare fn NSBeep()
+@library("CoreGraphics") declare fn CGEventSourceSecondsSinceLastEventType(source: i32, eventType: u32) -> f64
+@library("IOKit") declare fn IOPMAssertionCreateWithName(kind: *void, level: u32, name: *void, id: *u32) -> i32
+@library("IOKit") declare fn IOPMAssertionRelease(id: u32) -> i32
+
+/// The assertion `keepAwake` holds, valid while `awake`.
+global gAwake: bool = false
+global gAssertion: u32 = 0
+
+fn workspace() -> *void { return send(cls("NSWorkspace"), "sharedWorkspace") }
+
+/// Hands `url` to the program the user chose for it.
+fn openNsUrl(url: *void) -> bool {
+    return url != nil && msgPRetB(workspace(), sel("openURL:"), url) != 0
+}
+
+export fn open(url: str) -> bool {
+    local pool = objc_autoreleasePoolPush()
+    defer objc_autoreleasePoolPop(pool)
+    return openNsUrl(send1(cls("NSURL"), "URLWithString:", nsString(url)))
+}
+
+export fn openPath(path: str) -> bool {
+    local pool = objc_autoreleasePoolPush()
+    defer objc_autoreleasePoolPop(pool)
+    return openNsUrl(send1(cls("NSURL"), "fileURLWithPath:", nsString(path)))
+}
+
+export fn reveal(path: str) -> bool {
+    local pool = objc_autoreleasePoolPush()
+    defer objc_autoreleasePoolPop(pool)
+    local url = send1(cls("NSURL"), "fileURLWithPath:", nsString(path))
+    if url == nil { return false }
+    send1(workspace(), "activateFileViewerSelectingURLs:", send1(cls("NSArray"), "arrayWithObject:", url))
+    return true
+}
+
+export fn beep() {
+    NSBeep()
+}
+
+/// The sRGB channel of `value`, 0.0 to 1.0, as a byte.
+fn channel(value: f64) -> u8 {
+    local scaled = value * 255.0 + 0.5
+    if scaled <= 0.0 { return 0 }
+    if scaled >= 255.0 { return 255 }
+    return scaled as u8
+}
+
+/// The accent color in sRGB. `None` before macOS 10.14, which has no accent color, or when the color has no sRGB form.
+export fn accentColor() -> Option<Color> {
+    local pool = objc_autoreleasePoolPush()
+    defer objc_autoreleasePoolPop(pool)
+    local nsColor = cls("NSColor")
+    if msgPRetB(nsColor, sel("respondsToSelector:"), sel("controlAccentColor")) == 0 { return Option.None }
+    local accent = send(nsColor, "controlAccentColor")
+    local srgb = send1(accent, "colorUsingColorSpace:", send(cls("NSColorSpace"), "sRGBColorSpace"))
+    if srgb == nil { return Option.None }
+    return Option.Some(Color {
+        r: channel(msgRetD(srgb, sel("redComponent"))),
+        g: channel(msgRetD(srgb, sel("greenComponent"))),
+        b: channel(msgRetD(srgb, sel("blueComponent"))),
+        a: 255,
+    })
+}
+
+/// The first preferred language of the user, a BCP 47 tag.
+export fn preferredLanguage() -> Option<String> {
+    local pool = objc_autoreleasePoolPush()
+    defer objc_autoreleasePoolPop(pool)
+    local languages = send(cls("NSLocale"), "preferredLanguages")
+    if languages == nil || msgRetU(languages, sel("count")) == 0 { return Option.None }
+    local first = msgU(languages, sel("objectAtIndex:"), 0)
+    return Option.Some(String(strOf(first)))
+}
+
+/// The time since the last hardware input, in nanoseconds. Reading it needs no permission.
+export fn idleNanos() -> Option<i64> {
+    local seconds = CGEventSourceSecondsSinceLastEventType(EVENT_SOURCE_HID_SYSTEM_STATE, EVENT_TYPE_ANY_INPUT)
+    if seconds < 0.0 { return Option.None }
+    return Option.Some((seconds * 1000000000.0) as i64)
+}
+
+/// Holds or releases the display-awake assertion. A second `true` replaces the first one, so only one is ever held.
+export fn keepAwake(awake: bool, reason: str) -> bool {
+    local pool = objc_autoreleasePoolPush()
+    defer objc_autoreleasePoolPop(pool)
+    if gAwake {
+        IOPMAssertionRelease(gAssertion)
+        gAwake = false
+    }
+    if !awake { return true }
+    local id: u32 = 0
+    local status = IOPMAssertionCreateWithName(nsString(ASSERTION_TYPE_DISPLAY), ASSERTION_LEVEL_ON, nsString(reason), &id)
+    if status != 0 { return false }
+    gAssertion = id
+    gAwake = true
+    return true
+}
+
+export fn activate() -> bool { return activateApp() }
+
+/// Hides every window of the application.
+export fn hide() -> bool {
+    local ns = app()
+    if ns == nil { return false }
+    msgP(ns, sel("hide:"), nil)
+    return true
+}

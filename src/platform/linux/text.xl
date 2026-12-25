@@ -1,0 +1,112 @@
+// Text the X11 backend converts: Latin-1 and UTF-8, keysyms, the X resource database and locale names. No OS call, so
+// the tests run on every host.
+
+from "std" import String
+from "std/str" import view, startsWith
+
+/// The dots per inch of scale factor 1.0.
+const BASE_DPI = 96.0
+
+/// Appends the UTF-8 form of a code point.
+export fn appendCodePoint(out: *String, c: u32) {
+    if c < 0x80 {
+        out.push(c as u8)
+    } else if c < 0x800 {
+        out.push((0xC0 | (c >> 6)) as u8)
+        out.push((0x80 | (c & 0x3F)) as u8)
+    } else if c < 0x10000 {
+        out.push((0xE0 | (c >> 12)) as u8)
+        out.push((0x80 | ((c >> 6) & 0x3F)) as u8)
+        out.push((0x80 | (c & 0x3F)) as u8)
+    } else {
+        out.push((0xF0 | (c >> 18)) as u8)
+        out.push((0x80 | ((c >> 12) & 0x3F)) as u8)
+        out.push((0x80 | ((c >> 6) & 0x3F)) as u8)
+        out.push((0x80 | (c & 0x3F)) as u8)
+    }
+}
+
+/// The X type STRING is Latin-1, where every byte is its code point.
+export fn latin1ToUtf8(text: str) -> String {
+    local out = String()
+    for b in text { appendCodePoint(&out, b as u32) }
+    return out
+}
+
+/// The Latin-1 form of UTF-8 text; a character Latin-1 does not have becomes "?".
+export fn utf8ToLatin1(text: str) -> String {
+    local out = String()
+    local i: usize = 0
+    while i < text.len {
+        local b = text[i]
+        i += 1
+        if b < 0x80 {
+            out.push(b)
+            continue
+        }
+        // Only the lead bytes C2 and C3 encode U+0080 to U+00FF.
+        local latin = (b == 0xC2 || b == 0xC3) && i < text.len && (text[i] & 0xC0) == 0x80
+        out.push(latin ? ((b & 3) << 6) | (text[i] & 0x3F) : b'?')
+        while i < text.len && (text[i] & 0xC0) == 0x80 { i += 1 }
+    }
+    return out
+}
+
+/// The character of a keysym (keysymdef.h): Latin-1 keysyms are their code point, and 0x01000000 plus the code point
+/// stands for the rest of Unicode. 0 for a keysym of another table or of no character.
+export fn keysymCodePoint(keysym: u32) -> u32 {
+    if (keysym >= 0x20 && keysym <= 0x7E) || (keysym >= 0xA0 && keysym <= 0xFF) { return keysym }
+    if keysym >= 0x01000100 && keysym <= 0x0110FFFF { return keysym - 0x01000000 }
+    return 0
+}
+
+/// True for text a key types: not empty and no control character (Ctrl+C, Tab and Return have none).
+export fn isTypedText(text: str) -> bool { return text.len != 0 && text[0] >= 0x20 && text[0] != 0x7F }
+
+/// The scale factor of the `Xft.dpi` line of the X resource database (dpi / 96), 0.0 when there is no such line or
+/// it is no positive number.
+export fn parseXftDpi(database: str) -> f64 {
+    local key = "Xft.dpi:"
+    local at: usize = 0
+    while at < database.len {
+        local line = view(database, at, database.len - at)
+        if startsWith(line, key) { return positiveNumber(view(line, key.len, line.len - key.len)) / BASE_DPI }
+        while at < database.len && database[at] != b'\n' { at += 1 }
+        at += 1
+    }
+    return 0.0
+}
+
+/// The decimal number `text` starts with, after blanks; 0.0 when there is none.
+fn positiveNumber(text: str) -> f64 {
+    local i: usize = 0
+    while i < text.len && (text[i] == b' ' || text[i] == b'\t') { i += 1 }
+    local value = 0.0
+    while i < text.len && text[i] >= b'0' && text[i] <= b'9' {
+        value = value * 10.0 + ((text[i] - b'0') as f64)
+        i += 1
+    }
+    if i >= text.len || text[i] != b'.' { return value }
+    i += 1
+    local unit = 0.1
+    while i < text.len && text[i] >= b'0' && text[i] <= b'9' {
+        value += ((text[i] - b'0') as f64) * unit
+        unit *= 0.1
+        i += 1
+    }
+    return value
+}
+
+/// The BCP 47 tag of a locale name ("tr_TR.UTF-8" is "tr-TR"), "" for "C", "POSIX" and an empty name.
+export fn languageTag(locale: str) -> String {
+    local tag = String()
+    for c in locale {
+        if c == b'.' || c == b'@' { break }
+        tag.push(c == b'_' ? b'-' : c)
+    }
+    if tag.equals("C") || tag.equals("POSIX") { return String() }
+    return tag
+}
+
+/// True when `text` contains "dark" in any case: the name of a dark GTK theme.
+export fn namesDarkTheme(text: str) -> bool { return String(text).toLowerAscii().contains("dark") }

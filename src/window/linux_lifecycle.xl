@@ -1,0 +1,284 @@
+// X11 window lifecycle: the creation of the native window, the properties that are written again when the application
+// changes them (title, size hints, frame), showing and hiding, and the destruction.
+
+from "std" import Option, Result
+from "../dpi" import Size, sizeToPhysical, positionToPhysical, logical
+from "../error" import OsError, osError
+from "../event" import Theme
+from "../handle" import RawWindowHandle
+from "../cursor/linux" import applyCursor, freeCursors, releaseGrab
+from "../platform/linux/state" import X11State, XWin, Atom, xs, atomOf, retireWin
+from "../platform/linux/wm" import putLongs, setNetState, setNetStatePair, activate
+from "../platform/linux/xlib" import XSetWindowAttributes, XSizeHints, XClassHint, XCreateWindow, XMapWindow,
+    XMapRaised, XWithdrawWindow, XDestroyWindow, XSetWMProtocols, XSetWMNormalHints, XSetClassHint, XStoreName,
+    XChangeProperty, XDeleteProperty, XFlush, XCreateColormap, XFreeColormap, XMatchVisualInfo, XCreateIC, XDestroyIC,
+    evU64, X_TRUE_COLOR, X_INPUT_OUTPUT, X_ALLOC_NONE, X_CW_BACK_PIXEL, X_CW_BORDER_PIXEL, X_CW_EVENT_MASK,
+    X_CW_COLORMAP, X_PROP_MODE_REPLACE, XA_ATOM, XA_CARDINAL, XIM_STYLE_NOTHING, MASK_KEY_PRESS, MASK_KEY_RELEASE,
+    MASK_BUTTON_PRESS, MASK_BUTTON_RELEASE, MASK_ENTER_WINDOW, MASK_LEAVE_WINDOW, MASK_POINTER_MOTION, MASK_EXPOSURE,
+    MASK_VISIBILITY_CHANGE, MASK_STRUCTURE_NOTIFY, MASK_FOCUS_CHANGE, MASK_PROPERTY_CHANGE
+from "linux_hints" import MWM_HINTS_FUNCTIONS, MWM_HINTS_DECORATIONS, SIZE_US_POSITION, SIZE_P_SIZE, SIZE_P_MIN_SIZE,
+    SIZE_P_MAX_SIZE, SIZE_P_RESIZE_INC, SIZE_P_ASPECT, motifFunctions, windowSide
+from "index" import WindowAttributes, Fullscreen, WindowLevel, TitlebarStyle, BUTTONS_ALL
+
+/// The events every window selects.
+const INPUT_MASK = MASK_KEY_PRESS | MASK_KEY_RELEASE | MASK_BUTTON_PRESS | MASK_BUTTON_RELEASE | MASK_POINTER_MOTION
+const CHANGE_MASK = MASK_ENTER_WINDOW | MASK_LEAVE_WINDOW | MASK_FOCUS_CHANGE | MASK_EXPOSURE | MASK_VISIBILITY_CHANGE
+const EVENT_MASK = INPUT_MASK | CHANGE_MASK | MASK_STRUCTURE_NOTIFY | MASK_PROPERTY_CHANGE
+
+/// The client area of a window created without a size, in logical units.
+const DEFAULT_WIDTH = 800.0
+const DEFAULT_HEIGHT = 600.0
+
+/// The version of the XDND protocol the window speaks.
+const XDND_VERSION = 5
+
+// ---- creation -----------------------------------------------------------------------------------
+
+/// Creates the native window of `attrs` and, when it is to be visible, shows it. Sends no event: the input opens last.
+export fn create(attrs: *WindowAttributes, id: u64) -> Result<*void, OsError> {
+    local s = xs()
+    if s == nil { return Result.Err(osError("the X11 connection is not open")) }
+    local x = new XWin(id, attrs.title)
+    readAttributes(x, attrs, s.scale)
+    openNative(s, x)
+    if x.win == 0 {
+        if x.colormap != 0 { XFreeColormap(s.display, x.colormap) }
+        delete x
+        return Result.Err(osError("XCreateWindow failed"))
+    }
+    s.windows.push(x)
+
+    applyTitle(x)
+    local protocols: [u64; 2] = [atomOf(Atom.WmDeleteWindow), atomOf(Atom.NetWmPing)]
+    XSetWMProtocols(s.display, x.win, &protocols[0], 2)
+    local hint = XClassHint { resName: "xl-window", resClass: "xl-window" }
+    XSetClassHint(s.display, x.win, &hint)
+    local xdnd: [i64; 1] = [XDND_VERSION]
+    putLongs(x.win, atomOf(Atom.XdndAware), XA_ATOM, &xdnd[0], 1)
+    applyNormalHints(x, x.width, x.height)
+    applyFrame(x)
+    applyThemeVariant(x)
+    applyCursor(x)
+    // The window is not shown yet, so these go into its property, which the window manager reads first.
+    if attrs.maximized { setNetStatePair(x, Atom.StateMaxVert, Atom.StateMaxHorz, true) }
+    if attrs.fullscreen != Fullscreen.Windowed { setNetState(x, Atom.StateFullscreen, true) }
+    switch attrs.windowLevel {
+        case WindowLevel.AlwaysOnTop { setNetState(x, Atom.StateAbove, true) }
+        case WindowLevel.AlwaysOnBottom { setNetState(x, Atom.StateBelow, true) }
+        case WindowLevel.Normal { }
+    }
+    if s.im != nil { x.ic = XCreateIC(s.im, "inputStyle", XIM_STYLE_NOTHING, "clientWindow", x.win, nil) }
+    if attrs.visible { show(x) }
+    XFlush(s.display)
+    x.input.open()
+    return Result.Ok(x as *void)
+}
+
+/// Copies the attributes into the record, in physical pixels.
+fn readAttributes(x: *XWin, attrs: *WindowAttributes, scale: f64) {
+    local size = logical(DEFAULT_WIDTH, DEFAULT_HEIGHT)
+    switch attrs.innerSize {
+        case Option.Some(asked) { size = asked }
+        case Option.None { }
+    }
+    local p = sizeToPhysical(size, scale)
+    x.width = windowSide(p.width)
+    x.height = windowSide(p.height)
+    switch attrs.position {
+        case Option.Some(at) {
+            local corner = positionToPhysical(at, scale)
+            x.hasPos = true
+            x.askedX = corner.x
+            x.askedY = corner.y
+        }
+        case Option.None { }
+    }
+    storeMin(x, attrs.minInnerSize, scale)
+    storeMax(x, attrs.maxInnerSize, scale)
+    x.resizable = attrs.resizable
+    x.buttons = attrs.enabledButtons & BUTTONS_ALL
+    x.decorated = attrs.decorations
+    x.titlebarHidden = attrs.titlebar == TitlebarStyle.Hidden
+    x.transparent = attrs.transparent
+    x.takesFocus = attrs.active
+    x.theme = attrs.preferredTheme
+    x.cursorIcon = attrs.cursor
+}
+
+/// Creates the server's window; `x.win` stays 0 when that fails. An opaque window has the visual of the root window. A
+/// transparent one needs a 32-bit ARGB visual, with its own colormap; a server without one gives an opaque window.
+fn openNative(s: *X11State, x: *XWin) {
+    local attrs = XSetWindowAttributes {
+        backgroundPixmap: 0, backgroundPixel: 0, borderPixmap: 0, borderPixel: 0, bitGravity: 0, winGravity: 0,
+        backingStore: 0, backingPlanes: 0, backingPixel: 0, saveUnder: 0, eventMask: EVENT_MASK, doNotPropagateMask: 0,
+        overrideRedirect: 0, colormap: 0, cursor: 0
+    }
+    local mask: u64 = X_CW_EVENT_MASK
+    local depth: i32 = 0
+    local visual: *void = nil
+    x.visualId = s.rootVisualId
+    // XVisualInfo is 64 bytes: visual at 0, visualid at 8.
+    local info: [u64; 8] = [0; 8]
+    local found = &info[0] as *u8
+    x.transparent = x.transparent && XMatchVisualInfo(s.display, s.screen, 32, X_TRUE_COLOR, found) != 0
+    if x.transparent {
+        visual = evU64(found, 0) as *void
+        depth = 32
+        x.visualId = evU64(found, 8)
+        x.colormap = XCreateColormap(s.display, s.root, visual, X_ALLOC_NONE)
+        attrs.colormap = x.colormap
+        mask |= X_CW_BACK_PIXEL | X_CW_BORDER_PIXEL | X_CW_COLORMAP
+    }
+    x.win = XCreateWindow(s.display, s.root, x.askedX, x.askedY, x.width, x.height, 0, depth, X_INPUT_OUTPUT, visual,
+        mask, &attrs)
+}
+
+// ---- properties ----------------------------------------------------------------------------------
+
+/// Stores the smallest client area; `None` removes the limit.
+export fn storeMin(x: *XWin, size: Option<Size>, scale: f64) {
+    x.hasMin = size.isSome()
+    switch size {
+        case Option.Some(limit) {
+            local p = sizeToPhysical(limit, scale)
+            x.minW = windowSide(p.width)
+            x.minH = windowSide(p.height)
+        }
+        case Option.None { }
+    }
+}
+
+/// Stores the largest client area; `None` removes the limit.
+export fn storeMax(x: *XWin, size: Option<Size>, scale: f64) {
+    x.hasMax = size.isSome()
+    switch size {
+        case Option.Some(limit) {
+            local p = sizeToPhysical(limit, scale)
+            x.maxW = windowSide(p.width)
+            x.maxH = windowSide(p.height)
+        }
+        case Option.None { }
+    }
+}
+
+/// Writes the title: `_NET_WM_NAME` in UTF-8, and `WM_NAME` for window managers without EWMH.
+export fn applyTitle(x: *XWin) {
+    local d = xs().display
+    XStoreName(d, x.win, x.title.cstr())
+    XChangeProperty(d, x.win, atomOf(Atom.NetWmName), atomOf(Atom.Utf8String), 8, X_PROP_MODE_REPLACE,
+        x.title.cstr() as *void, x.title.length() as i32)
+    XFlush(d)
+}
+
+/// Writes `_MOTIF_WM_HINTS`: what the user may do with the window, and whether it has a frame.
+export fn applyFrame(x: *XWin) {
+    // The property has five fields: flags, functions, decorations, input mode and status.
+    local hints: [i64; 5] = [0; 5]
+    hints[0] = MWM_HINTS_FUNCTIONS | MWM_HINTS_DECORATIONS
+    hints[1] = motifFunctions(x.buttons, x.resizable, x.movable)
+    hints[2] = x.decorated && !x.titlebarHidden ? 1 : 0
+    putLongs(x.win, atomOf(Atom.MotifWmHints), atomOf(Atom.MotifWmHints), &hints[0], 5)
+    XFlush(xs().display)
+}
+
+/// Writes `_GTK_THEME_VARIANT`, by which GNOME's window manager picks a light or dark frame; removed for the system's.
+export fn applyThemeVariant(x: *XWin) {
+    local d = xs().display
+    local variant = atomOf(Atom.GtkThemeVariant)
+    switch x.theme {
+        case Option.Some(theme) {
+            local name = theme == Theme.Dark ? "dark" : "light"
+            XChangeProperty(d, x.win, variant, atomOf(Atom.Utf8String), 8, X_PROP_MODE_REPLACE, name.ptr as *void,
+                name.len as i32)
+        }
+        case Option.None { XDeleteProperty(d, x.win, variant) }
+    }
+    XFlush(d)
+}
+
+/// Writes `WM_NORMAL_HINTS` for a client area of `w` x `h`: the position when one was asked for, the size limits, the
+/// resize steps and the aspect ratio. A window that cannot be resized gets that size as both limits.
+export fn applyNormalHints(x: *XWin, w: u32, h: u32) {
+    local s = xs()
+    local hints = XSizeHints {
+        flags: SIZE_P_SIZE, x: x.askedX, y: x.askedY, width: w as i32, height: h as i32,
+        minWidth: 0, minHeight: 0, maxWidth: 0, maxHeight: 0, widthInc: 0, heightInc: 0,
+        minAspectX: 0, minAspectY: 0, maxAspectX: 0, maxAspectY: 0, baseWidth: 0, baseHeight: 0, winGravity: 0
+    }
+    if x.hasPos { hints.flags |= SIZE_US_POSITION }
+    if x.hasMin || !x.resizable {
+        hints.flags |= SIZE_P_MIN_SIZE
+        hints.minWidth = (x.resizable ? x.minW : w) as i32
+        hints.minHeight = (x.resizable ? x.minH : h) as i32
+    }
+    if x.hasMax || !x.resizable {
+        hints.flags |= SIZE_P_MAX_SIZE
+        hints.maxWidth = (x.resizable ? x.maxW : w) as i32
+        hints.maxHeight = (x.resizable ? x.maxH : h) as i32
+    }
+    if x.hasInc {
+        hints.flags |= SIZE_P_RESIZE_INC
+        hints.widthInc = x.incW as i32
+        hints.heightInc = x.incH as i32
+    }
+    if x.hasAspect {
+        hints.flags |= SIZE_P_ASPECT
+        hints.minAspectX = x.aspectW as i32
+        hints.minAspectY = x.aspectH as i32
+        hints.maxAspectX = x.aspectW as i32
+        hints.maxAspectY = x.aspectH as i32
+    }
+    XSetWMNormalHints(s.display, x.win, &hints)
+    XFlush(s.display)
+}
+
+// ---- showing and destroying -----------------------------------------------------------------------
+
+/// Shows the window. One that does not take the focus says so with a `_NET_WM_USER_TIME` of 0 (EWMH).
+export fn show(x: *XWin) {
+    local d = xs().display
+    x.wantVisible = true
+    if x.takesFocus {
+        XMapRaised(d, x.win)
+        activate(x)
+    } else {
+        local noUse: [i64; 1] = [0]
+        putLongs(x.win, atomOf(Atom.NetWmUserTime), XA_CARDINAL, &noUse[0], 1)
+        XMapWindow(d, x.win)
+    }
+    XFlush(d)
+}
+
+/// Hides the window. Withdrawing also tells the window manager when the window is minimized, and so not mapped.
+export fn hide(x: *XWin) {
+    local s = xs()
+    x.wantVisible = false
+    XWithdrawWindow(s.display, x.win, s.screen)
+    XFlush(s.display)
+}
+
+/// Destroys the native window. Safe inside any callback: the record is freed at the next pump, not here.
+export fn destroy(native: *void) {
+    local s = xs()
+    local x = native as *XWin
+    if s == nil || !x.open { return }
+    x.input.close()
+    releaseGrab(x)
+    // The input context refers to the window, so it goes first.
+    if x.ic != nil { XDestroyIC(x.ic) }
+    x.ic = nil
+    freeCursors(x)
+    if !x.dead { XDestroyWindow(s.display, x.win) }
+    if x.colormap != 0 { XFreeColormap(s.display, x.colormap) }
+    XFlush(s.display)
+    retireWin(x)
+}
+
+/// The scale factor of the display: X11 has one for all monitors.
+export fn scaleFactor(native: *void) -> f64 { return xs().scale }
+
+/// The window the renderer draws into and its visual.
+export fn rawHandle(native: *void) -> RawWindowHandle {
+    local x = native as *XWin
+    return RawWindowHandle.Xlib(x.win, x.visualId)
+}

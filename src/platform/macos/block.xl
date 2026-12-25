@@ -1,0 +1,67 @@
+// Objective-C blocks built by hand, and the two calls that load a framework at run time.
+//
+// A block the program gives to AppKit or UserNotifications is a global block: it captures nothing, so the runtime never
+// copies or frees it and its literal can live in a `global`. Its `invoke` field is the address of a C-convention function
+// whose first parameter is the block itself. A block that the system hands to the program is called with `callBlock*`.
+// Layout: the Objective-C runtime's `Block_layout` and `Block_descriptor` (64-bit, without copy/dispose helpers).
+
+/// The first words of a block literal: isa, flags, reserved, invoke, descriptor.
+@repr(c) export struct BlockLiteral {
+    isa: *void
+    flags: i32
+    reserved: i32
+    invoke: usize
+    descriptor: *void
+}
+
+/// The descriptor of a block without copy and dispose helpers.
+@repr(c) export struct BlockDescriptor {
+    reserved: usize
+    size: usize
+}
+
+/// `BLOCK_IS_GLOBAL`: the block is in static storage and the runtime leaves it alone.
+const BLOCK_IS_GLOBAL = 0x10000000
+
+/// `RTLD_DEFAULT` on Darwin: the search starts in every loaded image.
+const RTLD_DEFAULT: usize = 0xFFFFFFFFFFFFFFFE
+/// `RTLD_LAZY`.
+const RTLD_LAZY = 1
+
+@library("System") export declare fn dlopen(path: *u8, mode: i32) -> *void
+@library("System") export declare fn dlsym(handle: *void, name: *u8) -> *void
+
+/// Fills a global block literal and its descriptor. `invoke` is the address of the function the block runs.
+/// The isa is the class the runtime knows global blocks by: the address of the `_NSConcreteGlobalBlock` symbol.
+export fn initGlobalBlock(b: *BlockLiteral, d: *BlockDescriptor, invoke: usize) {
+    d.reserved = 0
+    d.size = sizeOf(BlockLiteral)
+    b.isa = dlsym(RTLD_DEFAULT as *void, "_NSConcreteGlobalBlock".ptr)
+    b.flags = BLOCK_IS_GLOBAL
+    b.reserved = 0
+    b.invoke = invoke
+    b.descriptor = d as *void
+}
+
+/// The invoke address of a block, as the runtime stores it at offset 16.
+fn invokeOf(block: *void) -> usize {
+    local slot = ((block as usize) + 16) as *usize
+    return *slot
+}
+
+/// Calls a block that takes nothing, as the system gives it (`void (^)(void)`).
+export fn callBlock(block: *void) {
+    local f = invokeOf(block) as fn(c)(*void)
+    f(block)
+}
+
+/// Calls a block that takes one 64-bit value (`void (^)(NSInteger)`, `void (^)(NSUInteger)`).
+export fn callBlockU64(block: *void, arg: u64) {
+    local f = invokeOf(block) as fn(c)(*void, u64)
+    f(block, arg)
+}
+
+/// Loads a framework by its path, false when it is missing. A program that never calls it does not depend on it.
+export fn loadLibrary(path: str) -> bool {
+    return dlopen(path.ptr, RTLD_LAZY) != nil
+}

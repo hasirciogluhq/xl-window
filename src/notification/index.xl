@@ -1,0 +1,26 @@
+// Notifications of the system. A click on one arrives as `AppEvent.NotificationClicked(id)`.
+
+from "std" import Option
+from "../error" import OsError
+#if os == "macos"
+import "macos" as backend
+#elif os == "windows"
+import "windows" as backend
+#elif os == "linux"
+import "linux" as backend
+#endif
+
+export struct Notification {
+    /// The application's own id; a later notification with the same id replaces the earlier one.
+    id: u32
+    title: str
+    body: str
+    sound: bool
+}
+
+/// Shows a notification. macOS shows them only for a program in an application bundle, after the user allowed it; the first
+/// call asks. The result tells whether the request was handed over, not whether the user saw it.
+export fn showNotification(notification: *Notification) -> Option<OsError> { return backend.show(notification) }
+
+/// Takes a shown notification away. False when the platform cannot.
+export fn removeNotification(id: u32) -> bool { return backend.remove(id) }

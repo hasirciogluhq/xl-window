@@ -1,0 +1,135 @@
+// The input method (IMM32) of a Windows window: the composition messages and where the candidate list opens. The input
+// method is off until `allowIme`; the application then draws the composition itself, so Windows shows no window for it.
+
+from "std" import Vec, String, fromParts
+import "../core" as core
+from "../dpi" import Position, Size, positionToPhysical, sizeToPhysical
+from "../event" import Ime
+from "../platform/windows/state" import WinState, scaleOf, stillOpen
+from "../platform/windows/text" import utf16ToUtf8
+import * from "../platform/windows/win32"
+
+/// WM_IME_SETCONTEXT: Windows shows its own composition window (imm.h).
+const ISC_SHOWUICOMPOSITIONWINDOW: isize = 0x80000000
+
+/// Takes the input method away from a new window.
+export fn detachIme(st: *WinState) { ImmAssociateContextEx(st.hwnd, nil, 0) }
+
+/// Turns the input method on or off for the window: `Ime.Enabled` and `Ime.Disabled` are sent when it changes.
+export fn allowIme(st: *WinState, allowed: bool) {
+    if st.imeAllowed == allowed { return }
+    st.imeAllowed = allowed
+    if allowed {
+        // The flag gives the window the default input context back.
+        ImmAssociateContextEx(st.hwnd, nil, IACE_DEFAULT)
+        applyImeArea(st)
+        st.input.ime(Ime.Enabled)
+        return
+    }
+    // `Disabled` ends a running composition; it needs no `Preedit` of its own.
+    st.composing = false
+    detachIme(st)
+    st.input.ime(Ime.Disabled)
+}
+
+/// Where the composition text is, so that the candidate list opens next to it.
+export fn imeCursorArea(st: *WinState, position: Position, size: Size) {
+    local scale = scaleOf(st.hwnd)
+    local p = positionToPhysical(position, scale)
+    local s = sizeToPhysical(size, scale)
+    st.imeArea = WinRect { left: p.x, top: p.y, right: p.x + (s.width as i32), bottom: p.y + (s.height as i32) }
+    st.imeSet = true
+    applyImeArea(st)
+}
+
+/// Gives the input method the composition area of the window.
+fn applyImeArea(st: *WinState) {
+    if !st.imeSet { return }
+    local himc = ImmGetContext(st.hwnd)
+    if himc == nil { return }
+    local comp = CompositionFormW {
+        dwStyle: CFS_POINT,
+        ptCurrentPos: WinPoint { x: st.imeArea.left, y: st.imeArea.top },
+        rcArea: st.imeArea
+    }
+    ImmSetCompositionWindow(himc, &comp)
+    local cand = CandidateFormW {
+        dwIndex: 0,
+        dwStyle: CFS_EXCLUDE,
+        ptCurrentPos: WinPoint { x: st.imeArea.left, y: st.imeArea.top },
+        rcArea: st.imeArea
+    }
+    ImmSetCandidateWindow(himc, &cand)
+    ImmReleaseContext(st.hwnd, himc)
+}
+
+/// The lParam of WM_IME_SETCONTEXT as DefWindowProcW gets it: the candidate list stays, the composition window not.
+export fn imeContextFlags(lp: isize) -> isize { return lp & ~ISC_SHOWUICOMPOSITIONWINDOW }
+
+/// WM_IME_STARTCOMPOSITION.
+export fn handleImeStart(st: *WinState) { applyImeArea(st) }
+
+/// One string of the composition (`kind` GCS_*) in UTF-16.
+fn compositionString(himc: *void, kind: u32) -> Vec<u16> {
+    local units = Vec<u16>()
+    // The sizes are in bytes, a negative one is an error.
+    local bytes = ImmGetCompositionStringW(himc, kind, nil, 0)
+    if bytes < 2 { return units }
+    local count = (bytes as usize) / 2
+    units.reserve(count)
+    for i in 0..count { units.push(0) }
+    ImmGetCompositionStringW(himc, kind, units.get(0) as *void, (count * 2) as u32)
+    return units
+}
+
+/// The first `count` units as UTF-8.
+fn utf8Of(units: *Vec<u16>, count: usize) -> String {
+    if count == 0 { return String() }
+    // Three bytes per unit at most, and the NUL.
+    local cap = count * 3 + 1
+    local bytes = Vec<u8>()
+    bytes.reserve(cap)
+    for i in 0..cap { bytes.push(0) }
+    local n = utf16ToUtf8(units.get(0), count, bytes.get(0), cap)
+    return String(fromParts(bytes.get(0), n))
+}
+
+/// The composition text is gone: tells it once.
+fn endComposition(st: *WinState) {
+    if !st.composing { return }
+    st.composing = false
+    st.input.ime(Ime.Preedit("", -1, -1))
+}
+
+/// WM_IME_COMPOSITION: the finished text becomes a `Commit`, the text still being composed a `Preedit` with the caret.
+export fn handleImeComposition(st: *WinState, lp: isize) {
+    local himc = ImmGetContext(st.hwnd)
+    if himc == nil { return }
+    // Everything is read before the first event: a callback may close the window.
+    local hasResult = (lp & GCS_RESULTSTR) != 0
+    local hasText = (lp & (GCS_COMPSTR | GCS_CURSORPOS)) != 0
+    local result = Vec<u16>()
+    local units = Vec<u16>()
+    local caret: usize = 0
+    if hasResult { result = compositionString(himc, GCS_RESULTSTR) }
+    if hasText {
+        units = compositionString(himc, GCS_COMPSTR)
+        // The caret is a unit index in the low word; the event wants bytes.
+        local at = ImmGetCompositionStringW(himc, GCS_CURSORPOS, nil, 0)
+        caret = at < 0 ? units.length() : (at & 0xFFFF) as usize
+        if caret > units.length() { caret = units.length() }
+    }
+    ImmReleaseContext(st.hwnd, himc)
+
+    if hasResult || units.isEmpty() { endComposition(st) }
+    if hasResult && !result.isEmpty() {
+        st.input.ime(Ime.Commit(core.intern(utf8Of(&result, result.length()).asStr())))
+    }
+    if units.isEmpty() || !stillOpen(st) { return }
+    st.composing = true
+    local before = utf8Of(&units, caret).length() as i64
+    st.input.ime(Ime.Preedit(core.intern(utf8Of(&units, units.length()).asStr()), before, before))
+}
+
+/// WM_IME_ENDCOMPOSITION.
+export fn handleImeEnd(st: *WinState) { endComposition(st) }

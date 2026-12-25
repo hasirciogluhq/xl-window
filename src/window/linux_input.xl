@@ -1,0 +1,64 @@
+// X11 window settings for input: the hit test (an empty input region, from the SHAPE extension) and the input method.
+
+from "../dpi" import Position, Size, positionToPhysical, sizeToPhysical
+from "../event" import Ime
+from "../platform/linux/dl" import openLibrary, symbolOf
+from "../platform/linux/state" import XWin, xs
+from "../platform/linux/xlib" import XPoint, XVaCreateNestedList, XSetICValues, XFree, XFlush
+
+/// The input region (X11/extensions/shapeconst.h), which SHAPE has since 1.1, and the operation that replaces it.
+const SHAPE_INPUT = 2
+const SHAPE_SET = 0
+const SHAPE_UNSORTED = 0
+
+/// False lets the clicks go through the window. False is returned without libXext or without the extension.
+export fn setCursorHitTest(native: *void, hit: bool) -> bool {
+    local x = native as *XWin
+    local d = xs().display
+    // dlopen gives the same library each time, so it is not kept.
+    local lib = openLibrary("libXext.so.6")
+    local version = symbolOf(lib, "XShapeQueryVersion")
+    local rectangles = symbolOf(lib, "XShapeCombineRectangles")
+    local mask = symbolOf(lib, "XShapeCombineMask")
+    if version == nil || rectangles == nil || mask == nil { return false }
+    local major: i32 = 0
+    local minor: i32 = 0
+    if (version as fn(c)(*void, *i32, *i32) -> i32)(d, &major, &minor) == 0 { return false }
+    if major < 1 || (major == 1 && minor < 1) { return false }
+    if hit {
+        // The mask None restores the region of the whole window.
+        (mask as fn(c)(*void, u64, i32, i32, i32, u64, i32))(d, x.win, SHAPE_INPUT, 0, 0, 0, SHAPE_SET)
+    } else {
+        local combine = rectangles as fn(c)(*void, u64, i32, i32, i32, *void, i32, i32, i32)
+        combine(d, x.win, SHAPE_INPUT, 0, 0, nil, 0, SHAPE_SET, SHAPE_UNSORTED)
+    }
+    XFlush(d)
+    return true
+}
+
+/// Turns the `Ime` events on or off. The input method composes in both cases; when they are off, its text comes as key
+/// text.
+export fn setImeAllowed(native: *void, allowed: bool) {
+    local x = native as *XWin
+    if x.imeAllowed == allowed { return }
+    x.imeAllowed = allowed
+    x.input.ime(allowed ? Ime.Enabled : Ime.Disabled)
+}
+
+/// Tells the input method where the text is. XIM has one point for it, the baseline, and the candidate window opens
+/// below that point: the bottom left corner of the area keeps the text free.
+export fn setImeCursorArea(native: *void, position: Position, size: Size) {
+    local x = native as *XWin
+    if x.ic == nil { return }
+    local scale = xs().scale
+    local p = positionToPhysical(position, scale)
+    local bottom = p.y as i64 + sizeToPhysical(size, scale).height as i64
+    local spot = XPoint { x: coordinate(p.x as i64), y: coordinate(bottom) }
+    local list = XVaCreateNestedList(0, "spotLocation", &spot, nil)
+    if list == nil { return }
+    XSetICValues(x.ic, "preeditAttributes", list, nil)
+    XFree(list)
+}
+
+/// `v` held inside the 16 bits of an X coordinate.
+fn coordinate(v: i64) -> i16 { return v < -32768 ? -32768 : v > 32767 ? 32767 : v as i16 }

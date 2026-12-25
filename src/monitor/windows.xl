@@ -1,0 +1,14 @@
+// The Windows monitor backend: the monitors that EnumDisplayMonitors reports, through the display helpers.
+
+from "std" import Vec, Option
+from "../monitor" import MonitorInfo
+from "../platform/windows/display" import appendMonitors, primaryMonitor as primaryOf
+
+/// Every monitor, the primary one first.
+export fn all() -> Vec<MonitorInfo> {
+    local out = Vec<MonitorInfo>()
+    appendMonitors(&out)
+    return out
+}
+
+export fn primary() -> Option<MonitorInfo> { return primaryOf() }

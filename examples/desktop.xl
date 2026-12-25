@@ -1,0 +1,210 @@
+// The desktop around a window: a menu bar, a context menu, a tray icon, the Dock icon, the clipboard and a global shortcut.
+// Features the platform does not have are reported and skipped.
+//
+// Arguments: `--seconds N` exits after N seconds (for automated runs).
+
+from "std" import println, Option, Result, String, Vec
+from "std/str" import eq, fromC
+from "std/str/num" import toI64
+from "../src" import EventLoop, ActiveEventLoop, ApplicationHandler, Window, WindowId, WindowEvent, AppEvent, ControlFlow,
+    ElementState, MouseButton, PhysicalPositionF64, PhysicalPosition, Position, windowAttributes, logical, TitlebarStyle,
+    BackgroundMaterial, Menu, StandardAction, setAppMenu, setWindowMenu, showContextMenu, setMenuItemChecked, Image,
+    imageFromRgba, TrayIcon, createTrayIcon, Progress, setDockBadge, setDockProgress, parseAccelerator, registerShortcut,
+    unregisterShortcut, readClipboardText, accentColor, appEventName
+
+const ITEM_NEW = 1
+const ITEM_CHECK = 2
+const ITEM_PASTE = 3
+const SHORTCUT_SHOW = 1
+const TRAY_MAIN = 1
+const ICON_SIDE = 32
+
+/// A filled circle, black on transparent: a template image takes its color from the menu bar.
+fn circleIcon() -> Option<Image> {
+    local pixels = String()
+    local middle = ((ICON_SIDE - 1) as f64) / 2.0
+    for y in 0..ICON_SIDE {
+        for x in 0..ICON_SIDE {
+            local dx = (x as f64) - middle
+            local dy = (y as f64) - middle
+            local inside = dx * dx + dy * dy <= middle * middle
+            for i in 0..3 { pixels.push(0) }
+            pixels.push(inside ? 255 : 0)
+        }
+    }
+    switch imageFromRgba(ICON_SIDE, ICON_SIDE, pixels.asStr()) {
+        case Result.Ok(image) { return Option.Some(image) }
+        case Result.Err(e) {
+            println("icon: {}", e.message)
+            return Option.None
+        }
+    }
+}
+
+fn fileMenu() -> Menu {
+    local menu = Menu("File")
+    menu.add(ITEM_NEW, "New", "CmdOrCtrl+N")
+    menu.add(ITEM_CHECK, "Checked", "")
+    menu.add(ITEM_PASTE, "Print the clipboard", "CmdOrCtrl+Shift+V")
+    menu.separator()
+    menu.standard(StandardAction.CloseWindow)
+    return menu
+}
+
+/// The first menu of the bar is the application menu on macOS.
+fn menuBar() -> Menu {
+    local app = Menu("Desktop")
+    app.standard(StandardAction.About)
+    app.separator()
+    app.standard(StandardAction.Quit)
+    local bar = Menu("")
+    bar.submenu(app)
+    bar.submenu(fileMenu())
+    return bar
+}
+
+class Desktop : ApplicationHandler {
+    window: *Window
+    tray: *TrayIcon
+    cursor: PhysicalPositionF64
+    checked: bool
+    seconds: i64
+
+    override fn resumed(self, el: *ActiveEventLoop) {
+        local attrs = windowAttributes()
+        attrs.title = "xl-window: desktop (right-click for a menu)"
+        attrs.innerSize = Option.Some(logical(560.0, 360.0))
+        attrs.titlebar = TitlebarStyle.Overlay
+        attrs.transparent = true
+        switch el.createWindow(&attrs) {
+            case Result.Ok(w) { self.window = w }
+            case Result.Err(e) {
+                println("could not create the window: {}", e.message)
+                el.exit()
+                return
+            }
+        }
+        println("translucent background: {}", self.window.setBackgroundMaterial(BackgroundMaterial.Sidebar))
+        local bar = menuBar()
+        println("menu bar: {}", setAppMenu(&bar) || setWindowMenu(self.window.rawWindowHandle(), &bar))
+        self.addTray()
+        println("dock badge: {}", setDockBadge("3"))
+        println("progress: {}", setDockProgress(self.window.rawWindowHandle(), Progress.Normal(0.4)))
+        self.addShortcut()
+        switch accentColor() {
+            case Option.Some(c) { println("accent color: {} {} {}", c.r as u64, c.g as u64, c.b as u64) }
+            case Option.None { println("no accent color") }
+        }
+        if self.seconds > 0 { el.setControlFlow(ControlFlow.WaitUntil(el.nowNanos() + self.seconds * 1000000000)) }
+    }
+
+    fn addTray(self) {
+        switch circleIcon() {
+            case Option.Some(icon) {
+                switch createTrayIcon(TRAY_MAIN, &icon, true) {
+                    case Result.Ok(tray) {
+                        self.tray = tray
+                        tray.setTooltip("xl-window")
+                    }
+                    case Result.Err(e) { println("tray: {}", e.message) }
+                }
+            }
+            case Option.None { }
+        }
+    }
+
+    fn addShortcut(self) {
+        switch parseAccelerator("CmdOrCtrl+Alt+Shift+F9") {
+            case Option.Some(keys) {
+                switch registerShortcut(SHORTCUT_SHOW, keys) {
+                    case Option.Some(e) { println("shortcut: {}", e.message) }
+                    case Option.None { println("CmdOrCtrl+Alt+Shift+F9 brings the window to the front") }
+                }
+            }
+            case Option.None { }
+        }
+    }
+
+    override fn windowEvent(self, el: *ActiveEventLoop, id: WindowId, ev: *WindowEvent) {
+        switch *ev {
+            case WindowEvent.CloseRequested { el.exit() }
+            case WindowEvent.CursorMoved(_, at) { self.cursor = at }
+            case WindowEvent.MouseInput(_, state, button) {
+                switch button {
+                    case MouseButton.Right {
+                        if state == ElementState.Pressed { self.contextMenu() }
+                    }
+                    default { }
+                }
+            }
+            default { }
+        }
+    }
+
+    fn contextMenu(self) {
+        local menu = fileMenu()
+        local at = PhysicalPosition { x: self.cursor.x as i32, y: self.cursor.y as i32 }
+        showContextMenu(self.window.rawWindowHandle(), &menu, Position.Physical(at))
+    }
+
+    override fn appEvent(self, el: *ActiveEventLoop, ev: *AppEvent) {
+        println("[app] {}", appEventName(ev))
+        switch *ev {
+            case AppEvent.MenuItem(item) { self.choose(item) }
+            case AppEvent.Shortcut(_, state) {
+                if state == ElementState.Pressed { self.window.focus() }
+            }
+            case AppEvent.TrayClicked { self.window.focus() }
+            default { }
+        }
+    }
+
+    fn choose(self, item: u32) {
+        switch item {
+            case ITEM_CHECK {
+                self.checked = !self.checked
+                setMenuItemChecked(ITEM_CHECK, self.checked)
+            }
+            case ITEM_PASTE {
+                switch readClipboardText() {
+                    case Option.Some(text) { println("clipboard: {}", text) }
+                    case Option.None { println("the clipboard has no text") }
+                }
+            }
+            default { println("item {}", item) }
+        }
+    }
+
+    override fn aboutToWait(self, el: *ActiveEventLoop) {
+        switch el.controlFlow() {
+            case ControlFlow.WaitUntil(deadline) {
+                if el.nowNanos() >= deadline { el.exit() }
+            }
+            case ControlFlow.Wait, ControlFlow.Poll { }
+        }
+    }
+
+    override fn exiting(self, el: *ActiveEventLoop) {
+        unregisterShortcut(SHORTCUT_SHOW)
+        if self.tray != nil { delete self.tray }
+        if self.window != nil { delete self.window }
+        self.tray = nil
+        self.window = nil
+    }
+}
+
+@entry fn main(argc: i32, argv: **u8) -> i32 {
+    local el = EventLoop()
+    if !el.isAvailable() {
+        println("no display")
+        return 1
+    }
+    local app = new Desktop()
+    defer delete app
+    if argc > 2 && eq(fromC(argv[1]), "--seconds") {
+        local text = String(fromC(argv[2]))
+        local seconds: i64 = 0
+        if toI64(&text, &seconds) { app.seconds = seconds }
+    }
+    return el.runApp(app as *ApplicationHandler)
+}
