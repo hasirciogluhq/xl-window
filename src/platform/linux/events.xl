@@ -99,7 +99,7 @@ fn keyEvent(e: *u8, pressed: bool) {
         if pressed {
             s.sidesDown = s.sidesDown | side
         } else {
-            s.sidesDown = s.sidesDown & !side
+            s.sidesDown = s.sidesDown & ~side
         }
     }
     local mods = xStateToMods(state)
@@ -107,7 +107,7 @@ fn keyEvent(e: *u8, pressed: bool) {
         if (s.sidesDown & modFamilySides(bit)) != 0 {
             mods = mods | bit
         } else {
-            mods = mods & !bit
+            mods = mods & ~bit
         }
     }
     sendModifiers(s, x.id, mods)
