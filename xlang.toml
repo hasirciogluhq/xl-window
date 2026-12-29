@@ -1,6 +1,9 @@
 # The manifest of xl-window (https://hasirciogluhq.github.io/xlang/compiler/packages/).
 [package]
-name = "xl-window"
+name = "github.com/hasirciogluhq/xl-window"
+description = "Windows, input and desktop integration for macOS, Windows and Linux"
+keywords = ["window", "input", "desktop", "gui"]
+license = "Apache-2.0"
 root = "src"
 
 [dependencies]
