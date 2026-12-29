@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.1](https://github.com/hasirciogluhq/xl-window/compare/v0.3.0...v0.3.1) (2026-12-29)
+
+
+### Bug Fixes
+
+* **ci:** publish release tags to the package index ([2dcc5f0](https://github.com/hasirciogluhq/xl-window/commit/2dcc5f0d3bc01c85788caa2f984fdfe8882cbf92))
+
 ## [0.3.0](https://github.com/hasirciogluhq/xl-window/compare/v0.2.0...v0.3.0) (2026-12-29)
 
 
