@@ -1,5 +1,25 @@
 # Changelog
 
+## [0.3.0](https://github.com/hasirciogluhq/xl-window/compare/v0.2.0...v0.3.0) (2026-12-29)
+
+
+### ⚠ BREAKING CHANGES
+
+* add OLE drops, pen, per-mouse raw input, gamepads, exclusive fullscreen and sleep events on Windows
+* event payloads, attributes, menus, dialogs and errors hold a String. A function that only reads text takes *String, one that keeps it takes String. imageFromRgba takes a Vec<u8>.
+
+### Features
+
+* add OLE drops, pen, per-mouse raw input, gamepads, exclusive fullscreen and sleep events on Windows ([efeaf20](https://github.com/hasirciogluhq/xl-window/commit/efeaf20410dc7178f51c71e20f38bf32d82e8a54))
+* build with std v2.3.4 ([#9](https://github.com/hasirciogluhq/xl-window/issues/9)) ([846919d](https://github.com/hasirciogluhq/xl-window/commit/846919debd4a05817340e019bad1427b46145ca4))
+* take events with EventLoop.pollEvent and waitEvent ([dc2460e](https://github.com/hasirciogluhq/xl-window/commit/dc2460e8e0ecc360548b5375c7bc0f251bc50874))
+* use String for all text in the public API ([0ca6828](https://github.com/hasirciogluhq/xl-window/commit/0ca6828d5dec4d2abfe2b841691eccfbf7bf2225))
+
+
+### Bug Fixes
+
+* **windows:** a posted key release no longer types the character again ([d1ed8b1](https://github.com/hasirciogluhq/xl-window/commit/d1ed8b1b85337b983eeeee178e36301261982838))
+
 ## [0.2.0](https://github.com/hasirciogluhq/xl-window/compare/v0.1.0...v0.2.0) (2026-12-25)
 
 
