@@ -2,6 +2,6 @@
 
 [[package]]
 name = "github.com/hasirciogluhq/xl-std"
-version = "v1.11.0"
-commit = "dbae96b72345b80fbe15609b2d8b87aadbfabd72"
+version = "v2.3.4"
+commit = "50f582f7abb84d1714f21b76bfc3a7720676f091"
 source = "https://github.com/hasirciogluhq/xl-std.git"
