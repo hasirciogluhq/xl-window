@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.2](https://github.com/hasirciogluhq/xl-window/compare/v0.3.1...v0.3.2) (2026-12-29)
+
+
+### Bug Fixes
+
+* name the package by its address, with a description and the Apache-2.0 license ([83b7dec](https://github.com/hasirciogluhq/xl-window/commit/83b7dec8f09591eaaa0928c4514a1ff318f4fdc8))
+
 ## [0.3.1](https://github.com/hasirciogluhq/xl-window/compare/v0.3.0...v0.3.1) (2026-12-29)
 
 
